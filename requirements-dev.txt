@@ -6,15 +6,15 @@ backports-tarfile==1.2.0
     # via jaraco-context
 beautifulsoup4==4.15.0
     # via lighthouse-cli (pyproject.toml)
-certifi==2026.10.23
+certifi==2026.11.20
     # via requests
 cffi==2.1.1
     # via cryptography
 cfgv==3.5.0
     # via pre-commit
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
-click==8.5.0
+click==8.5.1
     # via
     #   lighthouse-cli (pyproject.toml)
     #   deptry
