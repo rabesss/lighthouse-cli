@@ -1,0 +1,512 @@
+namespace lh.reads
+
+pub enum ReadResult {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+pub enum ResolveValue {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+pub const API_LE: str = "/d2l/api/le/1.93"
+
+priv fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn strv(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn intv(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn run_value(cfg: lh.transport.Config, path: str) -> lh.api.ValueResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    lh.api.get_value(mut api, path)
+}
+
+priv fn run_paged(cfg: lh.transport.Config, path: str, key: str) -> lh.api.ListResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    lh.api.get_paged(mut api, path, key)
+}
+
+pub fn semesters(cfg: lh.transport.Config) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let value = match run_value(cfg, lh.api.SEMESTERS_PATH) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    if !value.is_array() {
+        return .Err("Semester response has an invalid shape.")
+    }
+    let out = Vec.new<std.json.Value>()
+    let count = value.len()
+    let i: u64 = 0
+    while i < count {
+        let item = value.at(i) ?? break
+        if item.is_object() {
+            if item.get_view("OrgUnitId") is .Some(idn) {
+                if lh.api.positive_id_value(idn.clone()) is .Some(id) {
+                    let name = if item.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                    let code = if item.get_view("Code") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                    let o = obj()
+                    o.push("OrgUnitId", intv(id))
+                    o.push("Name", strv(name))
+                    o.push("Code", strv(code))
+                    out.push(o.finish())
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(std.json.Value.List { items: out })
+}
+
+pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: bool) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let list = match lh.api.enrolled_courses(mut api) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let tracked = lh.courseconf.load_entries()
+    let out = Vec.new<std.json.Value>()
+    for course in list {
+        let sem = lh.courseconf.semester_for(tracked.clone(), course.id)
+        if tracked_only && !lh.courseconf.is_tracked(tracked.clone(), course.id) {
+            continue
+        }
+        if !semester_filter.is_empty() && !std.text.eq_ignore_ascii_case(sem.clone(), semester_filter.trim().clone()) {
+            continue
+        }
+        let o = obj()
+        o.push("OrgUnitId", intv(course.id))
+        o.push("Name", strv(course.name.clone()))
+        o.push("Code", strv(course.code.clone()))
+        o.push("IsActive", .Bool { value: course.active })
+        o.push("semester", strv(sem.clone()))
+        o.push("semester_source", strv(if sem.is_empty() { "unmapped".clone() } else { "config".clone() }))
+        out.push(o.finish())
+    }
+    if (tracked_only || !semester_filter.is_empty()) && tracked.is_empty() {
+        return .Err("No course config found. Run: lh config course setup")
+    }
+    if !semester_filter.is_empty() && out.is_empty() {
+        return .Err("No tracked courses mapped to the requested semester. Run: lh config course setup")
+    }
+    .Ok(std.json.Value.List { items: out })
+}
+
+priv fn project_content_modules(value: std.json.Value, depth: u64) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !value.is_array() || depth > 8 {
+        return out
+    }
+    let count = value.len()
+    let i: u64 = 0
+    while i < count && out.len() < 500 {
+        let item = value.at(i) ?? break
+        i += 1
+        if !item.is_object() {
+            continue
+        }
+        let o = obj()
+        let id = if item.get_view("ModuleId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+        let title = if item.get_view("Title") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+        match id {
+            .Some(n) => o.push("ModuleId", intv(n)),
+            .None => o.push("ModuleId", .Null),
+        }
+        o.push("Title", strv(title))
+        let topics_out = Vec.new<std.json.Value>()
+        if item.get_view("Topics") is .Some(topics) {
+            if topics.is_array() {
+                let tc = topics.len()
+                let ti: u64 = 0
+                while ti < tc {
+                    let topic = topics.at(ti) ?? break
+                    ti += 1
+                    if !topic.is_object() {
+                        continue
+                    }
+                    let to = obj()
+                    let tid = if topic.get_view("TopicId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+                    match tid {
+                        .Some(n) => to.push("TopicId", intv(n)),
+                        .None => to.push("TopicId", .Null),
+                    }
+                    let ttitle = if topic.get_view("Title") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                    to.push("Title", strv(ttitle))
+                    let type_id = if topic.get_view("TypeIdentifier") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                    to.push("TypeIdentifier", strv(type_id))
+                    let url = if topic.get_view("Url") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                    if url.is_empty() {
+                        to.push("Url", .Null)
+                    } else {
+                        to.push("Url", strv(url))
+                    }
+                    topics_out.push(to.finish())
+                }
+            }
+        }
+        o.push("Topics", std.json.Value.List { items: topics_out })
+        let modules_out = if item.get_view("Modules") is .Some(children) {
+            project_content_modules(children.clone(), depth + 1)
+        } else {
+            Vec.new()
+        }
+        o.push("Modules", std.json.Value.List { items: modules_out })
+        out.push(o.finish())
+    }
+    out
+}
+
+pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let course = match lh.api.resolve_course(mut api, course_selector) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let value = match run_value(cfg, "${API_LE}/${course}/content/toc") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    if !value.is_object() {
+        return .Err("Content response has an invalid shape.")
+    }
+    let modules = if value.get_view("Modules") is .Some(m) {
+        project_content_modules(m.clone(), 0)
+    } else {
+        return .Err("Content response has an invalid shape.")
+    };
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push("modules", std.json.Value.List { items: modules })
+    .Ok(o.finish())
+}
+
+priv fn rich_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) {
+        return text.clone()
+    }
+    if value.is_object() {
+        if value.get_view("Html") is .Some(v) {
+            if v.as_str() is .Some(text) {
+                if !text.is_empty() {
+                    return text.clone()
+                }
+            }
+        }
+        if value.get_view("Text") is .Some(v) {
+            if v.as_str() is .Some(text) {
+                return text.clone()
+            }
+        }
+    }
+    "".clone()
+}
+
+fn strip_html(text: str) -> str {
+    let out = ""
+    let inside = false
+    for c in text.chars() {
+        if c == '<' {
+            inside = true
+        } else if c == '>' {
+            inside = false
+        } else if !inside {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn course_collection(
+    cfg: lh.transport.Config,
+    course_selector: str,
+    kind: str,
+) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    if course_selector.is_empty() {
+        let list = match lh.api.enrolled_courses(mut api) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        };
+        let results = Vec.new<std.json.Value>()
+        for course in list {
+            let data = match collection_for_course(cfg.clone(), course.id, kind.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    let o = obj()
+                    o.push("course_id", intv(course.id))
+                    let key = if kind == "events" { "events".clone() } else if kind == "quizzes" { "quizzes".clone() } else { "${kind}s" }
+                    o.push(key, .List { items: Vec.new() })
+                    o.push("error", strv(msg))
+                    o.finish()
+                },
+            };
+            results.push(data)
+        }
+        return .Ok(.List { items: results })
+    }
+    let course = match lh.api.resolve_course(mut api, course_selector) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    collection_for_course(cfg, course, kind)
+}
+
+priv fn collection_for_course(
+    cfg: lh.transport.Config,
+    course: u64,
+    kind: str,
+) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if kind == "grades" {
+        let schema = match run_value(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/grades/") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        };
+        let values = match run_paged(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/grades/values/myGradeValues/", "Objects") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        };
+        let out = Vec.new<std.json.Value>()
+        if schema.is_array() {
+            let count = schema.len()
+            let i: u64 = 0
+            while i < count {
+                let g = schema.at(i) ?? break
+                i += 1
+                if !g.is_object() {
+                    continue
+                }
+                let id = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+                let id = id ?? continue
+                let name = if g.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                let weight = if g.get_view("Weight") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                let gtype = if g.get_view("GradeType") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                let max_points = if g.get_view("MaxPoints") is .Some(v) { v.as_f64() } else { .None }
+                let num = lh.api.positive_id_value(.Null)
+                let _ = num
+                let o = obj()
+                o.push("name", strv(name))
+                o.push("weight", strv(weight))
+                o.push("grade", strv("–/${max_points ?? 0}"))
+                o.push("type", strv(gtype))
+                out.push(o.finish())
+            }
+        }
+        let o = obj()
+        o.push("course_id", intv(course))
+        o.push("grades", .List { items: out })
+        return .Ok(o.finish())
+    }
+    if kind == "assignments" {
+        let folders = match run_paged(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/dropbox/folders/", "Objects") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        };
+        let out = Vec.new<std.json.Value>()
+        for f in folders {
+            if !f.is_object() {
+                continue
+            }
+            let id = if f.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+            let id = id ?? continue
+            let name = if f.get_view("Name") is .Some(v) { strip_html(lh.api.safe_text(v.clone(), "")) } else { "".clone() }
+            let due = if f.get_view("DueDate") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+            let sub = if f.get_view("SubmissionType") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let sub_label = if sub == 0 { "File submission".clone() } else if sub == 1 { "Text submission".clone() } else if sub == 2 { "On paper submission".clone() } else if sub == 3 { "Observed in person".clone() } else if sub == 4 { "File or text submission".clone() } else { "".clone() }
+            let o = obj()
+            o.push("folder_id", intv(id))
+            o.push("name", strv(name))
+            o.push("due_date", strv(due))
+            o.push("attachment_count", intv(0))
+            o.push("attachments", .List { items: Vec.new() })
+            o.push("custom_instructions", .Null)
+            o.push("custom_instructions_preview", .Null)
+            o.push("submission_type", strv(sub_label))
+            o.push("availability", .Null)
+            out.push(o.finish())
+        }
+        let o = obj()
+        o.push("course_id", intv(course))
+        o.push("assignments", .List { items: out })
+        return .Ok(o.finish())
+    }
+    let (path, key, list_key) = if kind == "announcements" {
+        ("${API_LE}/${course}/news/", "Objects", "announcements")
+    } else if kind == "events" {
+        ("${API_LE}/${course}/calendar/events/", "Objects", "events")
+    } else if kind == "quizzes" {
+        ("${API_LE}/${course}/quizzes/", "Objects", "quizzes")
+    } else {
+        ("", "", kind.clone())
+    };
+    let items = match run_paged(lh.transport.clone_config(cfg.clone()), path, key) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let out = Vec.new<std.json.Value>()
+    for item in items {
+        if !item.is_object() {
+            continue
+        }
+        let o = obj()
+        if kind == "announcements" {
+            if item.get_view("Id") is .Some(v) {
+                if lh.api.positive_id_value(v.clone()) is .Some(id) { o.push("Id", intv(id)) }
+            }
+            if item.get_view("Title") is .Some(v) { o.push("Title", strv(lh.api.safe_text(v.clone(), ""))) }
+            if item.get_view("Body") is .Some(v) { o.push("Body", strv(lh.api.safe_text(.Str { value: rich_text(v.clone()) }, ""))) }
+            if item.get_view("CreatedDate") is .Some(v) { o.push("CreatedDate", strv(lh.api.safe_text(v.clone(), ""))) }
+        } else if kind == "events" {
+            for k in ["CalendarEventId", "Id", "Title", "OrgUnitName", "StartDateTime", "EndDateTime"] {
+                if item.get_view(k) is .Some(v) {
+                    o.push(k, strv(lh.api.safe_text(v.clone(), "")))
+                }
+            }
+        } else {
+            if item.get_view("QuizId") is .Some(v) {
+                if lh.api.positive_id_value(v.clone()) is .Some(id) { o.push("QuizId", intv(id)) }
+            }
+            for k in ["Name", "StartDate", "EndDate"] {
+                if item.get_view(k) is .Some(v) { o.push(k, strv(lh.api.safe_text(v.clone(), ""))) }
+            }
+            if item.get_view("IsActive") is .Some(v) { o.push("IsActive", .Bool { value: v.as_bool() ?? false }) }
+        }
+        out.push(o.finish())
+    }
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push(list_key, .List { items: out })
+    .Ok(o.finish())
+}
+
+pub fn quiz_show(cfg: lh.transport.Config, course_selector: str, quiz_id: u64) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let course = match lh.api.resolve_course(mut api, course_selector) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let quiz = match run_value(cfg, "${API_LE}/${course}/quizzes/${quiz_id}") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    if !quiz.is_object() {
+        return .Err("Quiz response has an invalid shape.")
+    }
+    let o = obj()
+    let qid = if quiz.get_view("QuizId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+    match qid {
+        .Some(n) => o.push("QuizId", intv(n)),
+        .None => o.push("QuizId", .Null),
+    }
+    let name = if quiz.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "Quiz") } else { "Quiz".clone() }
+    o.push("Name", strv(name))
+    for k in ["IsActive", "Shuffle", "PreventMovingBackwards", "IsSingleSession", "AllowHints", "AutoExportToGrades"] {
+        let val = if quiz.get_view(k) is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+        o.push(k, .Bool { value: val })
+    }
+    for k in ["StartDate", "EndDate", "DueDate"] {
+        let val = if quiz.get_view(k) is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+        if val.is_empty() { o.push(k, .Null) } else { o.push(k, strv(val)) }
+    }
+    let attempts = obj()
+    let unlimited = if quiz.get_view("AttemptsAllowed") is .Some(a) {
+        if a.get_view("IsUnlimited") is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+    } else { false }
+    attempts.push("IsUnlimited", .Bool { value: unlimited })
+    o.push("AttemptsAllowed", attempts.finish())
+    let time_limit = obj()
+    let enforced = if quiz.get_view("SubmissionTimeLimit") is .Some(t) {
+        if t.get_view("IsEnforced") is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+    } else { false }
+    time_limit.push("IsEnforced", .Bool { value: enforced })
+    o.push("SubmissionTimeLimit", time_limit.finish())
+    for k in ["Description", "Instructions"] {
+        if quiz.get_view(k) is .Some(v) {
+            let text = rich_text(v.clone())
+            o.push(k, strv(lh.api.safe_text(.Str { value: strip_html(text) }, "")))
+        }
+    }
+    let nav = obj()
+    let prevent = if quiz.get_view("PreventMovingBackwards") is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+    let paging = if quiz.get_view("PagingTypeId") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    nav.push("layout", strv(if paging == 1 { "one-way".clone() } else { "all".clone() }))
+    nav.push("prevent_moving_backwards", .Bool { value: prevent })
+    o.push("Navigation", nav.finish())
+    o.push("PagingTypeId", intv(paging))
+    let outer = obj()
+    outer.push("course_id", intv(course))
+    outer.push("quiz", o.finish())
+    .Ok(outer.finish())
+}

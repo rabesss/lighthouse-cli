@@ -1,0 +1,113 @@
+namespace lh.courseconf
+
+@derive(std.Json)
+pub struct Entry {
+    pub id: str
+    pub name: str
+    pub semester: str
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    lh.store.config_path("course-config.json")
+}
+
+pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
+    let entries = Vec.new<Entry>()
+    let path = config_path()
+    if lh.store.has_symlink_component(path) {
+        return entries
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 262144)?
+    } catch {
+        std.sys.IoError { .. } => return entries,
+    }
+    let text = raw.to_str() ?? return entries
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    try {
+        let kind = cursor.kind()?
+        if !(kind is .Object) {
+            return entries
+        }
+        let tracked = cursor.get_field("tracked_courses") ?? return entries
+        let tkind = tracked.kind()? ?? return entries
+        if !(tkind is .Object) {
+            return entries
+        }
+        loop {
+            let field_opt = tracked.next_field() ?? return entries
+            if field_opt is .None {
+                break
+            }
+            let key = field_opt.key_str() ?? continue
+            let value = field_opt.value
+            let value_kind = value.kind() ?? continue
+            if !(value_kind is .Object) {
+                continue
+            }
+            let name_opt = value.opt_str("name") ?? .None
+            let sem_opt = value.opt_str("semester") ?? .None
+            let name = match name_opt {
+                .Some(v) => v.clone(),
+                .None => "".clone(),
+            }
+            let sem = match sem_opt {
+                .Some(v) => v.clone(),
+                .None => "".clone(),
+            }
+            entries.push(Entry { id: key, name: name, semester: sem })
+        }
+    } catch {
+        std.json.Bad { .. } => return entries,
+    }
+    entries
+}
+
+pub fn is_tracked(entries: Vec<Entry>, id: u64) -> bool {
+    let wanted = "$id"
+    for e in entries {
+        if e.id == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn semester_for(entries: Vec<Entry>, id: u64) -> str {
+    let wanted = "$id"
+    for e in entries {
+        if e.id == wanted {
+            return e.semester.clone()
+        }
+    }
+    "".clone()
+}
+
+pub fn save_entries(entries: Vec<Entry>) -> bool needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    if !lh.store.ensure_dir_ready() {
+        return false
+    }
+    let path = config_path()
+    if lh.store.has_symlink_component(path) {
+        return false
+    }
+    let tracked = std.json.object()
+    for e in entries {
+        let item = std.json.object()
+        item.push("name", .Str { value: e.name.clone() })
+        item.push("semester", .Str { value: e.semester.clone() })
+        tracked.push(e.id.clone(), item.finish())
+    }
+    let root = std.json.object()
+    root.push("tracked_courses", tracked.finish())
+    let encoded = std.json.encode(root.finish())
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, bytes) ?? return false
+    let path_bytes = std.bytes.of_str(path)
+    let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
+    true
+}

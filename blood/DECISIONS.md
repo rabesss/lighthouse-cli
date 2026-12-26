@@ -374,3 +374,14 @@ milestone.
   the sign-in lock when a key source exists, preserving `extracted_at_unix`;
   without a key source they stay byte-for-byte unchanged and warn. Old Python
   CLI state directories and files are never read.
+
+## Draft checkpoint (API/read modules)
+
+Work-in-progress modules `api`, `courseconf` and `reads` are committed
+unwired as the start of the read-command batch. `api` holds session loading,
+bounded GET retries/401-403 recovery and same-origin pagination; `courseconf`
+holds the new-root `course-config.json` tracking store; `reads` holds semester/
+course/content/grades/announcements/calendar/assignments/quizzes/quiz-show
+projection drafts. They are not yet dispatched from the CLI and must be
+typechecked/wired and finished with download/sync plus CLI help/usage tests
+before any coverage credit.
