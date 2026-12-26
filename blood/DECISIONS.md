@@ -1,0 +1,333 @@
+# Blood rewrite decisions
+
+Status: map milestone recorded before implementation starts. This file records the
+approved scope, resolved design choices, and open items. It is checked against
+the actual CLI and guide before delivery (TASK-6).
+
+Reference: local `lighthouse-cli` at `b0eccdf2ea84061781d15314956d44770803164d`.
+Target: Linux x86-64 (Ubuntu 24.04 build host). Toolchain: verified Blood 0.0.23
+(`#304e45c1`). Full rewrite steps 1, 3 and 4 are approved; TASK-3 independent
+review is assigned separately by the orchestrator.
+
+## Decisions
+
+### D-01 — Full scope and side-by-side delivery
+
+**Decision:** Implement every workflow represented in [`coverage.md`](coverage.md),
+including experimental instructor previews, graded learner attempts, draft-only
+feedback, hidden assessment creation, auth/MFA/renewal, course configuration,
+downloads and incremental sync. Deliver an `lh` executable and Blood/C sources
+inside `blood/` in this checkout, plus a downloadable package in the shared
+space. Do not replace or modify the Python CLI, its state or its tests.
+
+**Reason:** The user approved the full rewrite, not a reduced read-first
+delivery. The old CLI stays usable alongside the new one.
+
+### D-02 — Verified toolchain and isolated native build
+
+**Decision:** Use Blood 0.0.23 from the verified private toolchain tree
+(`/tmp/lh-blood-6d94a11b` during development; rebuildable from the official
+release and checksum). Build with Clang 18 using the staged-header/library
+approach proven in step 2: Blood rejects absolute/symlinked include and library
+paths, so `blood/build.sh` copies regular headers and `.so` files into a
+private package staging area and runs one worker
+(`BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1 BLOOD_DAEMON=0
+BLOOD_CACHE_MAX_GB=1`, pinned with `taskset -c 0`). Keep at least 6 GB free
+before each build and clean task-owned temporary processes.
+
+**Reason:** Only 0.0.23 is verified in this environment; the old plan text's
+0.0.22 is superseded by step 2 and shared task instructions.
+
+### D-03 — Blood application logic, narrow C bindings
+
+**Decision:** Application decisions, command/help handling, workflow state,
+projections, validation, JSON and errors stay in Blood. C is restricted to
+native library bindings, reusing the stack proven in step 2:
+
+- **libsoup 3 / GLib / GIO** for certificate-verified HTTPS (system trust
+  store, no redirects, no proxy for local CDP), local CDP WebSocket and
+  loopback HTTP discovery.
+- **OpenSSL libcrypto** for AES-256-GCM sealed envelopes, PBKDF2-HMAC-SHA256
+  passphrase keys, CSPRNG bytes and constant-time helpers.
+- **libsecret / Secret Service** for the opt-in OS keyring key source.
+- **libxml2** for HTML/DOM parsing and XPath without executing page scripts.
+- **Blood standard library** for JSON, strings, filesystem, arguments and
+  process I/O.
+
+No Python, Node, old CLI or Python sidecar runs as part of the new CLI.
+`auth refresh` uses direct loopback CDP discovery and WebSocket extraction
+instead of spawning the optional old `browser-harness` helper. The executable
+has no subprocess fallback.
+
+**Reason:** The plan's native-library list is illustrative; step 2 proved this
+exact stack end-to-end, including untrusted-certificate rejection, AES-GCM,
+libsecret, libxml2 and CDP-style WebSocket. Keeping application logic in Blood
+matches the promise.
+
+### D-04 — New `lh` command interface
+
+**Decision:** The executable is `lh`. Commands are grouped by the object or
+workflow, with risky role-specific actions under explicit `instructor` and
+`student` groups. The full old-to-new mapping is in [`coverage.md`](coverage.md).
+The planned groups are:
+
+```
+lh auth login|verify|mfa-methods|status|refresh|import-session|totp setup|totp remove
+lh config course setup|list|add|remove|reset
+lh semester list
+lh course list|sections|group-categories|groups
+lh content show|download|sync
+lh grade list
+lh announcement list
+lh calendar list
+lh quiz list|show
+lh assignment list|show|submit
+lh survey list|show
+lh checklist list|show|items
+lh discussion forums|topics|posts|post
+lh classlist
+lh student assignment history
+lh student attempt start|page|answer|next|previous|submit|verify|forget|images|status
+lh instructor quiz questions|attempts|create
+lh instructor assignment create|submissions|feedback draft
+lh instructor preview start|page|reconcile|status|answer|next|submit|abandon
+```
+
+Shared role-neutral reads (for example `quiz show`, `assignment list`,
+`classlist`, `discussion posts`) replace duplicated `student`/`instructor`
+read spellings. Role groups do not grant permissions; Brightspace enforces
+the account's actual role. No aliases for old spellings are added; the usage
+guide maps every old workflow. Help marks each leaf as read, local write, or
+remote write, and documents guarded remote writes.
+
+**Reason:** The user asked for a discoverable redesigned interface without
+requiring old script compatibility. Objects stay together and risky actions
+stay role-explicit.
+
+### D-05 — Separate state, download root and environment
+
+**Decision:**
+
+- Config/state root: `~/.config/lh`, override `LH_CONFIG_DIR`. Use private
+  `0700` directory and `0600` sealed/config files. New files live only under
+  this root (`session.json`, `credentials.json`, `mfa_pending.json`,
+  `authenticator.json`, `course-config.json`, renewal state and per-quiz
+  attempt/preview cursor files).
+- Default download root: `~/Downloads/lh`. New manifest file:
+  `.lh-manifest.json` in each course directory, with equivalent metadata
+  semantics to the old `.lighthouse.json` manifest and its own schema/version.
+- Never silently read, migrate, overwrite or delete old state: old config dir
+  `~/.config/lighthouse-cli`, old download root `~/Downloads/lighthouse`, old
+  `.lighthouse.json` manifests, old cookies/credentials/pending MFA/TOTP
+  secrets, course config, attempts, previews and receipts stay untouched. If a
+  legacy `.lighthouse.json` is detected in a target course directory, fail
+  closed and tell the user to choose a new output directory.
+- New environment names use `LH_`: `LH_USERNAME`, `LH_PASSWORD`,
+  `LH_MFA_METHOD`, `LH_SECRETS_PASSPHRASE`, `LH_CONFIG_DIR`, `LH_CDP_PORT`,
+  `LH_MAX_DOWNLOAD_BYTES`, `LH_DEBUG_FLOW`. Old `LIGHTHOUSE_*` variables are
+  ignored so a user's old environment cannot silently point the new CLI at old
+  state. `LH_PASSWORD` is an environment option only; passwords are never
+  accepted on the command line.
+
+**Reason:** The promise allows separate state and forbids silently importing or
+overwriting old state. Separate filenames and environment names make that
+boundary testable.
+
+### D-06 — Human output, JSON contract and exits
+
+**Decision:**
+
+- Every leaf accepts `--json` as a leaf option. Human output is concise and
+  uses aligned plain-text tables; there is no optional Rich dependency.
+- With `--json`, stdout contains exactly one valid JSON document on success or
+  failure. Prompts, confirmations, progress, warnings and diagnostics go to
+  stderr. `--help` remains human-readable.
+- Success envelope: `{"ok":true,"data":...}`.
+- Failure envelope: `{"ok":false,"error":{"code":"<stable_code>",
+  "message":"<safe_message>"}}`, with optional `"details":{...}` for
+  structured non-secret fields such as unanswered questions, opening time or
+  cancellation/outcome status. Stable codes cover usage, validation, storage,
+  auth/MFA, session expired, permission, network, refused, cancelled and
+  unknown write outcome.
+- Exit 0 on success, 1 on failure. Human usage errors exit 2 with diagnostics
+  on stderr. JSON usage errors exit 1 with a generic parseable error and never
+  echo the rejected value. Runtime errors never print tracebacks.
+- JSON is strict: no NaN/Infinity, bounded safe strings, allowlisted fields,
+  never secrets. All old automation capabilities (IDs, counts, paths,
+  outcomes, recovery fields) are preserved under the new envelope; the guide
+  maps old shapes to new shapes.
+
+**Reason:** The user asked for documented machine-readable output on success
+and failure with distinct exits; this keeps old JSON safety contracts while
+using the approved envelope shape.
+
+### D-07 — Fail-closed opt-in gates for high-risk real writes
+
+**Decision:** Three real-write families require a clearly named CLI opt-in
+flag, default OFF:
+
+- Real file submission: `lh assignment submit ... --allow-real-submission`
+- Real assessment shell creation: `lh instructor quiz create ...` and
+  `lh instructor assignment create ... --allow-real-assessment-create`
+- Real graded attempt state changes: `lh student attempt start|answer|next|previous|submit ... --allow-real-graded-attempt`
+
+Rules:
+
+- Without the named flag, the real action fails with a safe error before
+  reading the submission file, opening credentials, touching cursor state or
+  sending a network request.
+- `--dry-run` still works without the opt-in flag and performs no remote write
+  or local state mutation. Read-only commands (`page`, `verify`, `status`,
+  `images`) and local-only `attempt forget` do not require the opt-in flag.
+- Existing confirmations remain: non-TTY real writes also require `--yes`
+  (or interactive TTY confirmation on stderr); `--yes` alone does not satisfy
+  the opt-in gate. Dry runs need no `--yes`.
+- There is no environment variable, config key, URL redirect, hidden default or
+  runtime bypass for these gates. Shipped help must name the flags.
+- Experimental instructor previews and draft-only assignment feedback keep
+  their existing role, confirmation, `--yes`, dry-run, preflight, readback and
+  no-replay guards. They are not graded attempts, real submissions or
+  assessment-definition creation, so no extra opt-in flag is added now; this
+  is recorded as a reviewable choice.
+
+**Reason:** The user's hard limit requires fail-closed opt-in for these three
+dangerous categories while preserving confirmations and dry runs.
+
+### D-08 — Preserved safety invariants
+
+**Decision:** Preserve and port the following behavior, not just command
+shapes:
+
+- Origin-bound sealed cookies, exact cookie names, private files, symlink
+  rejection, passphrase or keyring key source selection, legacy safe handling
+  only in new state, read-only clients never migrating/renewing/writing.
+- Pure-HTTP Microsoft SSO (with optional loopback CDP refresh), method-specific
+  MFA semantics: SMS/WhatsApp server-sent two-step checkpoints, offline app
+  TOTP, codeless voice/push polling, stored `PhoneAppOTP` opt-in renewal with
+  breaker, cross-process lock, step reservation and no reused TOTP steps.
+- Only replay-safe reads on the built-in connection recover from expiry; POST
+  and assessment writes never replay; CSRF protection from the homepage; one
+  write attempt and unknown-outcome reporting after dispatch.
+- Bounded projections, strict finite JSON, redaction of secret-shaped text and
+  URLs, fixed safe local errors.
+- Downloads/sync: fail-closed trustworthy semester scope when course omitted,
+  path traversal/symlink/bounds safety, max download bytes, atomic writes,
+  manifests, orphan reporting without deletion, incremental skip checks that
+  rehash local bytes, dry-run writes nothing, force semantics.
+- Assignment submission: folder type refusal before reading the file,
+  resolution/confirmation rules, multipart single send, unknown outcome.
+- Assignment feedback: strict UTF-8/65536-char input, individual unpublished
+  target preflight, draft-only payload, re-preflight after confirmation,
+  readback verification, draft never published or shown to learner, comment
+  never printed.
+- Instructor preview and learner attempt: sealed account-and-origin-bound
+  cursors, one active preview per quiz, reconcile/recovery, one operation at a
+  time, actual page/script-derived form and RPC requests without executing
+  scripts, readback verification, forward-only/previous rules, timed attempt
+  countdown/server clock/auto-submit behavior, question media rules, and no
+  automatic replay of uncertain writes.
+- Roles remain permissions enforced by Brightspace; selecting a group never
+  grants a role; 403 stays a permission/closed error, not an empty success.
+
+### D-09 — Synthetic validation boundary
+
+**Decision:** All validation is offline and synthetic. No real accounts,
+Microsoft, Brightspace, personal keyring, existing browser or live targets are
+used. The test harness may use Python only to run the reference CLI and
+fixtures, never at new-CLI runtime.
+
+- Fixtures include a local HTTPS server with a test CA, local fake D2L and
+  Microsoft response scripts, a local CDP WebSocket, a private D-Bus session
+  with an ephemeral keyring, and isolated `HOME`/`LH_CONFIG_DIR`/output
+  directories.
+- Production sources hardcode the built-in origins and expose no base-URL,
+  redirect or TLS-verification override. Side-by-side tests compile the same
+  Blood sources with a test-only fixture entry point that injects the local
+  test origin/transport at module construction; that fixture entry is not part
+  of the shipped executable. Production startup/build tests verify no such
+  override exists in the shipped binary, environment or help.
+- Every map row marked `done` must reference an executed passing comparison
+  against the Python reference on the same synthetic inputs. Python may run
+  the reference in tests only. Gaps requiring a real tenant/browser/keyring
+  are documented as not live-tested rather than claimed as proven.
+
+**Reason:** The promise requires side-by-side validation with synthetic inputs
+and forbids using real services or Python at runtime. Dependency-injected
+test entry points keep the shipped binary free of redirects.
+
+### D-10 — Storage and crypto formats
+
+**Decision:** Use Blood/C primitives with explicitly versioned formats:
+AES-256-GCM authenticated envelopes with random nonce and authenticated
+associated data tying each artifact to its purpose and origin; passphrase key
+derivation PBKDF2-HMAC-SHA256 with random salt and bounded recorded iteration
+count; keyring entry stores a random key protected by Secret Service; cookie
+metadata allowlisted; MFA pending and attempt/preview cursors versioned and
+sealed with the same store key. Strict finite JSON parsing and owner-only
+atomic writes apply to all state. TOTP uses RFC 6238/4226 rules with secret
+validation and no echo. Keep secret values out of error strings, logs, JSON and
+filenames.
+
+**Reason:** Mirrors reference cryptographic and storage safeguards using the
+proven OpenSSL/libsecret stack while allowing a clean new format/version.
+
+### D-11 — Packaging and review handoff
+
+**Decision:** Package the Linux executable, Blood/C sources, build script,
+tests/tooling and usage guide together, with native runtime dependency
+instructions. Publish a ZIP only in the shared space if it contains multiple
+files or the executable; keep the guide separately readable as a document.
+Refresh `rewrite/blood-step2.bundle.zip` after every local commit with a
+verified `git bundle` of `blood-step2`, including the original ref `b0eccdf`
+and shallow-boundary preservation (temporary bare repository import; no remote
+fetch), and refresh `rewrite/coverage.md` and `rewrite/decisions.md`. Do not
+push, open a PR or contact upstream. TASK-3 independent review is assigned by
+the orchestrator after packaging.
+
+**Reason:** Shared task requirements TASK-4/TASK-8/TASK-9.
+
+## Proposed modular boundaries (for independent test/review help)
+
+Exact file names can shift as Blood module support is exercised, but these
+responsibilities and seams are the intended boundaries:
+
+| Module boundary | Responsibility | Key test seam |
+|---|---|---|
+| `cli` / `help` | argument parsing, help labels, JSON envelope, exit codes, secret-safe errors | CLI contract fixture matrix |
+| `native` (Blood FFI declarations + `native.c`) | narrow bindings only: libsoup HTTPS/WebSocket/loopback HTTP, OpenSSL crypto/random, libsecret, libxml2, filesystem mode/lock helpers | local TLS server, fake keyring/D-Bus, local CDP, HTML fixtures |
+| `store` | config paths, sealed artifacts, passphrase/keyring preflight, symlink/permission checks, strict JSON, atomic writes | isolated `LH_CONFIG_DIR`; symlink/failure matrix |
+| `transport` | origin policy, redirects, retries (GET only), response limits, pagination, CSRF bootstrap, cookie jar | local HTTP test routes; fault injection |
+| `auth` | MS SSO flow parsing/protocol, MFA selection/pending verify, import-session, refresh via CDP, status | scripted synthetic SSO pages/JSON; local CDP |
+| `renewal` | stored authenticator opt-in, TOTP reservation, breaker, lock, automatic read recovery | clock fixture, multiprocess lock fixture |
+| `courses` | course config, catalog/semester resolution, shared course/role reads, projections | synthetic catalog/read JSON fixtures |
+| `content` / `download` | TOC projection, HTML extraction, download/sync engine, manifest, path safety, assignments attachments | local file server + temporary output roots |
+| `writes` | submission, assessment creation, draft feedback, CSRF/no-replay helpers, preflight/readback | synthetic folder/submission/feedback responses |
+| `quiz_page` | shared HTML page/media parser, question normalization, LaTeX/images, form/RPC protocol rules | archived synthetic HTML pages (preview and learner) |
+| `preview` | instructor preview state machine, reconcile, cursor sealing, receipts | scripted preview server pages + cursor fixtures |
+| `attempt` | learner attempt state machine, timer/countdown, save/readback, submit/verify, images | scripted learner server pages + clock/cursor fixtures |
+| `tests/` (not shipped) | coverage checker, reference Pearson/Click harness, differential runner, package/executable independence checks | Python reference allowed here only |
+
+Current baseline before implementation: 142 Blood program lines, 16 Blood manifest
+lines, 171 C lines, 170 JavaScript fixture lines, 26 shell build lines (525
+total including blank lines). Blood and C counts are reported again at each
+milestone.
+
+## Open items and limits
+
+- **Live tenant compatibility is not validated** by synthetic fixtures:
+  Microsoft/Brightspace responses, a real browser CDP session, a real desktop
+  keyring and production security still need owner-run live checks documented
+  in the guide.
+- **Blood toolchain limits:** single-worker builds and the unresolved
+  `blood test` private `LD_LIBRARY_PATH` issue from step 2 mean integration
+  tests run the compiled executable directly; pure Blood unit tests run in the
+  VM where possible.
+- **Module support:** Blood 0.0.23 source layout for multiple modules will be
+  confirmed while implementing the shared layer; if multi-file imports have a
+  limitation, boundaries will be kept within package namespaces without moving
+  application logic into C.
+- **Packaging dependencies:** libsoup3/GLib/GIO with TLS modules, OpenSSL,
+  libsecret and libxml2 must be present on target Linux; the guide documents
+  runtime packages and the build stages private copies.
+- **Review:** independent review (TASK-3) is not started by this session and
+  will be assigned by the orchestrator once a package exists.
