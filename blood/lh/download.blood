@@ -1,0 +1,1449 @@
+namespace lh.download
+
+@derive(std.Json)
+priv struct ErrorObj {
+    code: str
+    message: str
+}
+
+pub enum Mode {
+    Sync
+    Download
+    Force
+    Plan
+}
+
+struct Opts {
+    json_output: bool
+    course: Option<str>
+    output_dir: Option<str>
+    dry_run: bool
+    force: bool
+    types: str
+    semester: Option<str>
+    also: Vec<str>
+    include_assignments: bool
+    assignment: Option<u64>
+    attachment: Option<u64>
+}
+
+enum TextResult {
+    Ok(str)
+    Err(str)
+}
+
+enum ParseOutcome {
+    Ok(Opts)
+    Usage
+}
+
+struct MEntry {
+    key: str
+    value: std.json.Value
+}
+
+struct Manifest {
+    entries: Vec<MEntry>
+}
+
+pub enum ManifestLoad {
+    Ok(Manifest)
+    Corrupt
+}
+
+struct Topic {
+    topic_id: Option<u64>
+    title: str
+    type_name: str
+    path: str
+    last_modified: std.json.Value
+    valid_record: bool
+    invalid_message: str
+}
+
+struct FlatResult {
+    topics: Vec<Topic>
+    errors: Vec<ErrRec>
+}
+
+struct ErrRec {
+    message: str
+    error_type: str
+    topic_id: Option<str>
+    folder_id: Option<u64>
+    file_id: Option<u64>
+}
+
+struct EntryRec {
+    topic_id: str
+    filename: str
+    path: str
+    size: u64
+    sha256: str
+    kind: str
+}
+
+struct AssignmentEntryRec {
+    file_id: u64
+    folder_id: u64
+    filename: str
+    path: str
+    size_kb: f64
+}
+
+struct AssignmentErrRec {
+    message: str
+    error_type: str
+    folder_id: Option<u64>
+    file_id: Option<u64>
+}
+
+struct PathOwner {
+    path: str
+    topic_id: str
+}
+
+struct CourseRun {
+    org_id: u64
+    mode: Mode
+    course_name: str
+    dest: str
+    manifest_path: str
+    topic_count: u64
+    planned: Vec<Topic>
+    downloaded: Vec<EntryRec>
+    skipped: Vec<EntryRec>
+    updated: Vec<EntryRec>
+    duplicates: Vec<DupRec>
+    orphaned: Vec<OrphanRec>
+    errors: Vec<ErrRec>
+    warnings: Vec<str>
+    a_downloaded: Vec<AssignmentEntryRec>
+    a_skipped: Vec<AssignmentEntryRec>
+    a_updated: Vec<AssignmentEntryRec>
+    a_errors: Vec<AssignmentErrRec>
+    manifest_total: u64
+    saved: bool
+    empty: bool
+    started: bool
+}
+
+struct DupRec {
+    topic_id: str
+    filename: str
+    sha256: str
+}
+
+struct OrphanRec {
+    topic_id: Option<str>
+    size: u64
+    sha256: str
+}
+
+struct AssignmentOwners {
+    path: str
+    key: str
+    owner_contested: bool
+}
+
+struct Ctx {
+    api: lh.api.Api
+    courses_loaded: bool
+    courses: Vec<lh.api.CourseHit>
+    courses_error: str
+    has_courses_error: bool
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn ok_envelope(data_json: str) -> str {
+    "{\"ok\":true,\"data\":$data_json}"
+}
+
+priv fn fail_envelope(code: str, message: str) -> str {
+    let error_obj = ErrorObj { code: code.clone(), message: message.clone() }
+    let error_json = std.json.encode(error_obj)
+    "{\"ok\":false,\"error\":$error_json}"
+}
+
+priv fn fail_envelope_details(code: str, message: str, details_json: str) -> str {
+    let error_obj = ErrorObj { code: code.clone(), message: message.clone() }
+    let error_json = std.json.encode(error_obj)
+    "{\"ok\":false,\"error\":$error_json,\"details\":$details_json}"
+}
+
+priv fn jstr(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn jint(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let encoded = std.json.object()
+    let _ = encoded
+    let text = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            text.push(",")
+        }
+        let item = items.get(i) ?? break
+        text.push(std.json.encode(item))
+        i += 1
+    }
+    text.push("]")
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+priv fn is_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_positive_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if !is_digits(trimmed.clone()) || trimmed.len() > 10 {
+        return .None
+    }
+    let n = std.num.parse_u64(trimmed) ?? return .None
+    if n == 0 {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn has_flag(args: Vec<str>, from: u64, name: str) -> bool {
+    let i = from
+    while i < args.len() {
+        if args[i] == "--" {
+            return false
+        }
+        if args[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn usage(args: Vec<str>, path: str) -> u8 needs { std.sys.Stdio } {
+    let json_requested = has_flag(args.clone(), 2, "--json")
+    emit_err("Usage: $path [OPTIONS] [COURSE_ID]\nTry '$path --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if json_requested {
+        emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
+        1
+    } else {
+        2
+    }
+}
+
+pub fn download_help() -> str {
+    "Usage: lh content download [OPTIONS] [COURSE_ID]\n\n  Download course content files and assignment attachments.\n\nOptions:\n  -o, --output-dir PATH\n  --dry-run\n  --force\n  --types TEXT\n  -s, --semester TEXT\n  --also TEXT\n  --include-assignments\n  --assignment INTEGER\n  --attachment INTEGER\n  --json\n  --help\n"
+}
+
+pub fn sync_help() -> str {
+    "Usage: lh content sync [OPTIONS] [COURSE_ID]\n\n  Incrementally sync course content files and assignment attachments.\n\nOptions:\n  -o, --output-dir PATH\n  --force\n  --types TEXT\n  -s, --semester TEXT\n  --also TEXT\n  --include-assignments\n  --json\n  --help\n"
+}
+
+priv fn take_value(args: Vec<str>, mut i: u64, option: str) -> Option<str> {
+    if i + 1 >= args.len() {
+        return .None
+    }
+    i += 1
+    .Some(args[i].clone())
+}
+
+priv fn parse_opts(args: Vec<str>, is_sync: bool) -> ParseOutcome {
+    let opts = Opts {
+        json_output: false,
+        course: .None,
+        output_dir: .None,
+        dry_run: false,
+        force: false,
+        types: "file".clone(),
+        semester: .None,
+        also: Vec.new<str>(),
+        include_assignments: false,
+        assignment: .None,
+        attachment: .None,
+    }
+    let i: u64 = 2
+    let positional_seen = false
+    let after_dash = false
+    while i < args.len() {
+        let arg = args[i]
+        if !after_dash && arg == "--" {
+            after_dash = true
+            i += 1
+            continue
+        }
+        if !after_dash && arg == "--help" {
+            return .Usage
+        }
+        if !after_dash && arg == "--json" {
+            opts.json_output = true
+            i += 1
+            continue
+        }
+        if !after_dash && arg == "--dry-run" {
+            if is_sync {
+                return .Usage
+            }
+            opts.dry_run = true
+            i += 1
+            continue
+        }
+        if !after_dash && arg == "--force" {
+            opts.force = true
+            i += 1
+            continue
+        }
+        if !after_dash && arg == "--include-assignments" {
+            opts.include_assignments = true
+            i += 1
+            continue
+        }
+        if !after_dash && (arg == "-o" || arg == "--output-dir") {
+            let value = take_value(args.clone(), i, arg) ?? return .Usage
+            opts.output_dir = .Some(value)
+            i += 2
+            continue
+        }
+        if !after_dash && (arg == "-s" || arg == "--semester") {
+            let value = take_value(args.clone(), i, arg) ?? return .Usage
+            opts.semester = .Some(value)
+            i += 2
+            continue
+        }
+        if !after_dash && arg == "--also" {
+            let value = take_value(args.clone(), i, arg) ?? return .Usage
+            opts.also.push(value)
+            i += 2
+            continue
+        }
+        if !after_dash && arg == "--types" {
+            let value = take_value(args.clone(), i, arg) ?? return .Usage
+            opts.types = value
+            i += 2
+            continue
+        }
+        if !after_dash && arg == "--assignment" {
+            if is_sync {
+                return .Usage
+            }
+            let value = take_value(args.clone(), i, arg) ?? return .Usage
+            let parsed = parse_positive_u64(value) ?? return .Usage
+            opts.assignment = .Some(parsed)
+            i += 2
+            continue
+        }
+        if !after_dash && arg == "--attachment" {
+            if is_sync {
+                return .Usage
+            }
+            let value = take_value(args.clone(), i, arg) ?? return .Usage
+            let parsed = parse_positive_u64(value) ?? return .Usage
+            opts.attachment = .Some(parsed)
+            i += 2
+            continue
+        }
+        if !after_dash && arg.starts_with("-") {
+            return .Usage
+        }
+        if positional_seen {
+            return .Usage
+        }
+        opts.course = .Some(arg.clone())
+        positional_seen = true
+        i += 1
+    }
+    .Ok(opts)
+}
+
+priv fn raw_size_limit() -> u64 needs { std.sys.Env, lh.native.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let raw = std.sys.Env.var_non_empty("LH_MAX_DOWNLOAD_BYTES")
+    if raw is .None {
+        return 134217728
+    }
+    let text = raw ?? return 134217728
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return 134217728
+    }
+    if !is_digits(trimmed.clone()) || trimmed.len() > 10 {
+        return 0
+    }
+    let value = std.num.parse_u64(trimmed) ?? return 0
+    if value == 0 || value > 1073741824 {
+        return 0
+    }
+    value
+}
+
+priv fn valid_sha_text(raw: str) -> bool {
+    if raw.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn normalize_sha(raw: str) -> str {
+    if !valid_sha_text(raw.clone()) {
+        return ""
+    }
+    std.text.ascii_lower_str(raw.clone())
+}
+
+priv fn sha256_hex(data: Vec<u8>) -> str needs { lh.native.Native } {
+    let out = Vec.filled<u8>(32, 0)
+    if lh.native.Native.sha256(data, mut out) != 1 {
+        return ""
+    }
+    let text = ""
+    let i: u64 = 0
+    while i < out.len() {
+        let b = out[i].to_u64()
+        text.push(std.text.from_utf8_slice([std.enc.hex_digit_lower(b >> 4)]) ?? "")
+        let lo = b & 15
+        text.push(std.text.from_utf8_slice([std.enc.hex_digit_lower(lo)]) ?? "")
+        i += 1
+    }
+    text
+}
+
+priv fn user_error(raw: str) -> str {
+    let text = raw.trim()
+    let lower = std.text.lower(text.clone())
+    if text.is_empty() {
+        return "Command failed."
+    }
+    if lower.starts_with("session expired") {
+        return "Session expired. Run: lighthouse auth login"
+    }
+    if lower.starts_with("no cookies found") {
+        return "No cookies found. Run: lighthouse auth login"
+    }
+    if lower.starts_with("no trustworthy local semester configuration") {
+        return "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lighthouse config courses"
+    }
+    if lower.starts_with("output directory contains a symlinked path") {
+        return "Output directory contains a symlinked path. Choose a real directory."
+    }
+    if lower.starts_with("output directory contains unsafe text") {
+        return "Output directory contains unsafe text. Choose a neutral directory name."
+    }
+    if lower.starts_with("output directory is not a directory") {
+        return "Output directory is not a directory. Choose a directory path."
+    }
+    if lower.starts_with("unable to validate output directory") {
+        return "Unable to validate output directory. Choose a real directory."
+    }
+    if lower == "binary download exceeds the configured size limit." {
+        return "Binary download exceeds the configured size limit."
+    }
+    if lower == "binary download size limit is invalid." {
+        return "Binary download size limit is invalid."
+    }
+    if lower == "the server returned an unexpected redirect." {
+        return "The server returned an unexpected redirect."
+    }
+    if lower.starts_with("--attachment requires --assignment") {
+        return "--attachment requires --assignment"
+    }
+    if lower == "--assignment must be a positive integer" {
+        return "--assignment must be a positive integer"
+    }
+    if lower == "--attachment must be a positive integer" {
+        return "--attachment must be a positive integer"
+    }
+    if lower.starts_with("course_id is required when using --assignment") {
+        return "COURSE_ID is required when using --assignment or --attachment"
+    }
+    if lower.starts_with("--dry-run cannot be used with --assignment") {
+        return "--dry-run cannot be used with --assignment"
+    }
+    if lower.starts_with("--semester and --also are only supported") {
+        return "--semester and --also are only supported when COURSE_ID is omitted"
+    }
+    if lower == "permission denied." {
+        return "Permission denied."
+    }
+    if lower == "file or resource not found." {
+        return "File or resource not found."
+    }
+    if lower.starts_with("no course config found") {
+        return "No course config found. Run: lighthouse config courses"
+    }
+    if lower.starts_with("no semester matching") {
+        return "No matching semester. Run: lighthouse semesters"
+    }
+    if lower.starts_with("no semesters found") {
+        return "No semesters found. Run: lighthouse semesters"
+    }
+    if lower.starts_with("no courses to ") {
+        return "No courses available for this operation."
+    }
+    if lower.starts_with("course not found") {
+        return "Course not found. Run: lighthouse courses"
+    }
+    if lower.starts_with("command failed. run: lh course list") {
+        return "Command failed. Run: lighthouse courses"
+    }
+    if lower.starts_with("ambiguous") {
+        return "Ambiguous course match. Use a numeric OrgUnitId for an exact match."
+    }
+    if lower.starts_with("requested assignment folder was not found") {
+        return "Assignment folder not found. Run: lighthouse assignments"
+    }
+    if lower.starts_with("dropbox folder") && lower.contains("not found") {
+        return "Dropbox folder not found. Run: lighthouse assignments"
+    }
+    if lower.starts_with("folder ") && lower.contains(" not found") {
+        return "Dropbox folder not found. Run: lighthouse assignments"
+    }
+    if lower.starts_with("failed attachment") {
+        return "Assignment attachment download failed."
+    }
+    if lower.starts_with("assignment attachments have an invalid response shape") ||
+       lower.starts_with("assignment folders have an invalid response shape") ||
+       lower.starts_with("assignment response has an invalid shape") {
+        return "Assignment response has an invalid shape."
+    }
+    if lower.starts_with("assignment record has an invalid identifier") {
+        return "Assignment record has an invalid identifier."
+    }
+    if lower == "invalid semester response." {
+        return "Semester response has an invalid shape."
+    }
+    if lower == "invalid course enrollment response." {
+        return "Course enrollment response has an invalid shape."
+    }
+    if lower == "invalid content response." {
+        return "Content response has an invalid shape."
+    }
+    if lower == "resolved semester has an invalid identifier." {
+        return "Resolved semester has an invalid identifier."
+    }
+    if lower.starts_with("course destination is a symlink") {
+        return "Course destination is a symlink; no files were written."
+    }
+    if lower.starts_with("course destination escapes the output root") {
+        return "Course destination escapes the output root; no files were written."
+    }
+    if lower.starts_with("course destination is not a directory") {
+        return "Course destination is not a directory; no files were written."
+    }
+    if lower.starts_with("course manifest is a symlinked path") {
+        return "Course manifest is a symlinked path; no files were written."
+    }
+    if lower.starts_with("topic path contains a symlinked course directory") {
+        return "Topic path contains a symlinked course directory."
+    }
+    if lower.starts_with("topic filename is a symlink") {
+        return "Topic filename is a symlink; no files were written."
+    }
+    if lower.starts_with("topic file path escapes the course root") {
+        return "Topic file path escapes the course root (symlink or traversal)."
+    }
+    if lower.starts_with("assignment attachment path is symlinked") {
+        return "Assignment attachment path is symlinked or escapes the course root."
+    }
+    if lower.starts_with("assignment folder is a symlink") {
+        return "Assignment folder is a symlink or escapes the course root."
+    }
+    if lower.starts_with("remote server error") ||
+       lower.starts_with("permission denied (http 403)") ||
+       lower.starts_with("rate limited (http") ||
+       lower.starts_with("network error.") ||
+       lower.starts_with("not found (http") ||
+       lower.starts_with("http error (http") ||
+       lower.starts_with("bad request (http") ||
+       lower.starts_with("conflict (http") ||
+       lower.starts_with("gone (http") ||
+       lower.starts_with("unprocessable entity (http") {
+        return text.clone()
+    }
+    if lower.starts_with("course is not in your tracked courses") {
+        return "Course is not in your tracked courses."
+    }
+    "Command failed."
+}
+
+priv fn error_code(message: str) -> str {
+    if message.starts_with("Invalid command arguments.") {
+        return "usage"
+    }
+    if message.starts_with("Session expired.") || message.starts_with("No cookies found.") {
+        return "session_expired"
+    }
+    if message.starts_with("Permission denied (HTTP 403)") {
+        return "permission"
+    }
+    if message.starts_with("Remote server error") ||
+       message.starts_with("Rate limited (HTTP") ||
+       message.starts_with("Network error.") ||
+       message.starts_with("The server returned an unexpected redirect.") ||
+       message.starts_with("Binary download") {
+        return "network"
+    }
+    if message.starts_with("Not found (HTTP") {
+        return "not_found"
+    }
+    if message == "Command failed." || message == "Assignment attachment download failed." {
+        return "storage"
+    }
+    "validation"
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn has_symlink_component(path: str) -> bool needs { std.sys.Fs } {
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    for part in path.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if prefix.is_empty() {
+            prefix = part.clone()
+        } else if prefix == "/" {
+            prefix = "/$part"
+        } else {
+            prefix = "$prefix/$part"
+        }
+        let st = lstat_opt(prefix.clone()) ?? continue
+        if st.kind is .Symlink {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_symlink_between(path: str, root: str) -> bool needs { std.sys.Fs } {
+    let relative = relative_under(root.clone(), path.clone()) ?? return false
+    if relative.is_empty() {
+        return false
+    }
+    let prefix = root.clone()
+    for part in relative.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if prefix == "/" {
+            prefix = "/$part"
+        } else {
+            prefix = "$prefix/$part"
+        }
+        let st = lstat_opt(prefix.clone()) ?? continue
+        if st.kind is .Symlink {
+            return true
+        }
+    }
+    false
+}
+
+priv fn relative_under(root: str, path: str) -> Option<str> {
+    if root == "/" {
+        if path == "/" {
+            return .Some("".clone())
+        }
+        if path.starts_with("/") {
+            return .Some(path[1..].clone())
+        }
+        return .None
+    }
+    if path == root {
+        return .Some("".clone())
+    }
+    let prefix = "$root/"
+    if path.starts_with(prefix.clone()) {
+        return .Some(path[prefix.len()..].clone())
+    }
+    .None
+}
+
+priv fn expand_tilde(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if raw == "~" {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return raw.clone()
+        return home
+    }
+    if raw.starts_with("~/") {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return raw.clone()
+        return "${home}${raw[1..]}"
+    }
+    raw.clone()
+}
+
+priv fn absolute_lexical(raw: str) -> str needs { std.sys.Fs } {
+    let full = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { .. } => "/",
+        }
+        "${cwd}/${raw}"
+    }
+    let out = if full.starts_with("/") { "/" } else { "" }
+    for part in full.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if out.is_empty() {
+            out.push(part.clone())
+        } else if out == "/" {
+            out.push("$part")
+        } else {
+            out.push("/$part")
+        }
+    }
+    if out.is_empty() {
+        return "/"
+    }
+    out
+}
+
+priv fn ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let ok = true
+        while j < needle.len() {
+            let a = haystack.byte(i + j)
+            let b = needle.byte(j)
+            let al = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+            let bl = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if al != bl {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn word_at(lower: str, start: u64, key: str) -> bool {
+    if start + key.len() > lower.len() {
+        return false
+    }
+    if start > 0 && ascii_alnum(lower.byte(start - 1)) {
+        return false
+    }
+    let j: u64 = 0
+    while j < key.len() {
+        if lower.byte(start + j) != key.byte(j) {
+            return false
+        }
+        j += 1
+    }
+    let after = start + key.len()
+    if after < lower.len() && ascii_alnum(lower.byte(after)) {
+        return false
+    }
+    true
+}
+
+priv fn value_token_matches(token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    let has_digit = false
+    let has_alpha = false
+    let has_upper = false
+    let has_lower = false
+    let i: u64 = 0
+    while i < token.len() {
+        let c = token.byte(i)
+        if c >= '0' && c <= '9' {
+            has_digit = true
+        } else if c >= 'a' && c <= 'z' {
+            has_alpha = true
+            has_lower = true
+        } else if c >= 'A' && c <= 'Z' {
+            has_alpha = true
+            has_upper = true
+        }
+        i += 1
+    }
+    if has_digit && token.len() >= 1 {
+        return true
+    }
+    if token.byte(0) >= 'a' && token.byte(0) <= 'z' && token.len() >= 8 {
+        return true
+    }
+    if token.len() >= 2 && !has_lower {
+        return true
+    }
+    false
+}
+
+priv fn secret_key_at(lower: str, key: str) -> bool {
+    if key.len() > lower.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + key.len() <= lower.len() {
+        if word_at(lower.clone(), i, key.clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn unsafe_path_text(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 4096 {
+        return true
+    }
+    for c in raw.chars() {
+        let cp: u32 = c
+        if cp < 32 || cp == 127 {
+            return true
+        }
+    }
+    let decoded = raw.clone()
+    let step: u64 = 0
+    while step < 4 {
+        let next = lh.display.unquote_percent(decoded.clone())
+        if next == decoded {
+            break
+        }
+        decoded = next
+        step += 1
+    }
+    let lower = std.text.lower(decoded.clone())
+    let always = Vec.new<str>()
+    always.push("sessionval".clone())
+    always.push("sessionvalue".clone())
+    always.push("sessiontoken".clone())
+    always.push("sessionid".clone())
+    always.push("d2lsession".clone())
+    always.push("d2lsecuresession".clone())
+    always.push("samesitecanary".clone())
+    always.push("apicanary".clone())
+    always.push("sctx".clone())
+    always.push("sft".clone())
+    always.push("flowtoken".clone())
+    always.push("flow_token".clone())
+    always.push("opostparams".clone())
+    always.push("postparams".clone())
+    always.push("accesstoken".clone())
+    always.push("access_token".clone())
+    always.push("clientsecret".clone())
+    always.push("client_secret".clone())
+    always.push("apikey".clone())
+    always.push("api_key".clone())
+    always.push("authorization".clone())
+    always.push("bearer".clone())
+    always.push("samlresponse".clone())
+    always.push("samlrequest".clone())
+    for key in always {
+        if secret_key_at(lower.clone(), key) {
+            return true
+        }
+    }
+    let valued = Vec.new<str>()
+    valued.push("password".clone())
+    valued.push("passwd".clone())
+    valued.push("passphrase".clone())
+    valued.push("secret".clone())
+    valued.push("token".clone())
+    valued.push("cookie".clone())
+    valued.push("cookies".clone())
+    valued.push("canary".clone())
+    valued.push("otp".clone())
+    valued.push("totp".clone())
+    valued.push("session".clone())
+    valued.push("ctx".clone())
+    for key in valued {
+        let start: u64 = 0
+        while start + key.len() <= lower.len() {
+            if word_at(lower.clone(), start, key.clone()) {
+                let mut_at = start + key.len()
+                let preceded_space = mut_at > 0 && (lower.byte(mut_at - 1) == ' ' || lower.byte(mut_at - 1) == '\t')
+                let _ = preceded_space
+                let next_ws = mut_at
+                if next_ws < lower.len() && lower.byte(next_ws) == ' ' {
+                    // This branch only fires when the key itself ended in a word;
+                    // word_at already rejected alphanumeric continuations.
+                }
+                let after = start + key.len()
+                // separator ':' or '='
+                if after < lower.len() && (lower.byte(after) == ':' || lower.byte(after) == '=') {
+                    let p = after + 1
+                    while p < lower.len() && (lower.byte(p) == ' ' || lower.byte(p) == '\t') {
+                        p += 1
+                    }
+                    if p < lower.len() {
+                        let c = lower.byte(p)
+                        if c != '/' && c != '\\' && c != ',' && c != ';' {
+                            return true
+                        }
+                    }
+                }
+                // " is " / " was "
+                if lower[after..].starts_with(" is ") || lower[after..].starts_with(" was ") {
+                    let p = after + 4
+                    while p < lower.len() && (lower.byte(p) == ' ' || lower.byte(p) == '\t') {
+                        p += 1
+                    }
+                    if p < lower.len() {
+                        let c = lower.byte(p)
+                        if c != '/' && c != '\\' && c != ',' && c != ';' {
+                            return true
+                        }
+                    }
+                }
+                // bare secret word for the password/token family
+                if key != "session" && key != "ctx" && after < lower.len() &&
+                   (lower.byte(after) == ' ' || lower.byte(after) == '\t') {
+                    let p = after
+                    while p < lower.len() && (lower.byte(p) == ' ' || lower.byte(p) == '\t') {
+                        p += 1
+                    }
+                    let tok_start = p
+                    while p < lower.len() {
+                        let c = lower.byte(p)
+                        let ok = ascii_alnum(c) || c == '.' || c == '_' || c == '-'
+                        if !ok {
+                            break
+                        }
+                        p += 1
+                    }
+                    if p > tok_start {
+                        let token = lower[tok_start..p].clone()
+                        if value_token_matches(token) {
+                            return true
+                        }
+                    }
+                }
+            }
+            start += 1
+        }
+    }
+    false
+}
+
+priv fn validate_output_root(raw: str) -> TextResult needs { std.sys.Env, std.sys.Fs } {
+    let expanded = expand_tilde(raw)
+    let candidate = absolute_lexical(expanded)
+    if unsafe_path_text(candidate.clone()) {
+        return .Err("Output directory contains unsafe text".clone())
+    }
+    let root = if candidate.starts_with("/") { "/" } else { "" }
+    let current = root.clone()
+    for part in candidate.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if current == "/" {
+            current = "/$part"
+        } else if current.is_empty() {
+            current = part.clone()
+        } else {
+            current = "$current/$part"
+        }
+        let st = lstat_opt(current.clone())
+        if st is .Some(value) {
+            if value.kind is .Symlink {
+                return .Err("Output directory contains a symlinked path".clone())
+            }
+        }
+    }
+    if lstat_opt(candidate.clone()) is .Some(st) {
+        if !(st.kind is .Dir) {
+            return .Err("Output directory is not a directory".clone())
+        }
+    }
+    .Ok(std.path.normalize(candidate))
+}
+
+priv fn course_boundary(dest: str) -> TextResult needs { std.sys.Env, std.sys.Fs } {
+    let absolute = std.path.normalize(absolute_lexical(expand_tilde(dest.clone())))
+    let root = if absolute.starts_with("/") { "/" } else { "" }
+    let current = root.clone()
+    for part in absolute.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if current == "/" {
+            current = "/$part"
+        } else if current.is_empty() {
+            current = part.clone()
+        } else {
+            current = "$current/$part"
+        }
+        let st = lstat_opt(current.clone())
+        if st is .Some(value) {
+            if value.kind is .Symlink {
+                return .Err("Course path contains a symlinked component".clone())
+            }
+        }
+    }
+    .Ok(absolute)
+}
+
+priv fn validate_course_destination(root: str, dest: str) -> Option<str> needs { std.sys.Fs } {
+    let normalized_root = std.path.normalize(root.clone())
+    let normalized_dest = std.path.normalize(dest.clone())
+    if relative_under(normalized_root.clone(), normalized_dest.clone()) is .None {
+        return .Some("Course destination escapes the output root".clone())
+    }
+    if has_symlink_between(normalized_dest.clone(), normalized_root.clone()) ||
+       (lstat_opt(normalized_dest.clone()) is .Some(st) && st.kind is .Symlink) {
+        return .Some("Course destination is a symlink".clone())
+    }
+    if lstat_opt(normalized_dest.clone()) is .Some(st) {
+        if !(st.kind is .Dir) {
+            return .Some("Course destination is not a directory".clone())
+        }
+    }
+    let manifest_path = "${normalized_dest}/.lh-manifest.json"
+    if has_symlink_between(manifest_path, normalized_root) {
+        return .Some("Course manifest is a symlinked path".clone())
+    }
+    .None
+}
+
+struct DirPair {
+    course_root: str
+    dir: str
+}
+
+enum DirResult {
+    Ok(DirPair)
+    Err(str)
+}
+
+priv fn topic_directory(dest: str, raw_path: str, warnings: Vec<str>, mut warnings_mut: bool) -> DirResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let course_root = match course_boundary(dest) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let trimmed = raw_path
+    let slash_at: u64 = 0
+    let has_slash = false
+    let idx = std.text.rfind(trimmed.clone(), "/")
+    if idx is .Some(pos) {
+        has_slash = true
+        slash_at = pos
+    }
+    let parent_raw = if has_slash {
+        if slash_at == 0 {
+            "/".clone()
+        } else {
+            trimmed[..slash_at].clone()
+        }
+    } else {
+        ".".clone()
+    }
+    let file_dest = if parent_raw.starts_with("/") {
+        std.path.normalize(parent_raw.clone())
+    } else {
+        let joined = if parent_raw == "." {
+            course_root.clone()
+        } else {
+            "${course_root}/${parent_raw}"
+        }
+        std.path.normalize(joined)
+    }
+    let mut_dir = file_dest.clone()
+    let rel_opt = relative_under(course_root.clone(), mut_dir.clone())
+    if rel_opt is .Some(rel) {
+        if !rel.is_empty() {
+            let first = rel.split("/")[0]
+            if std.text.lower(first.clone()) == "assignments" {
+                mut_dir = "${course_root}/_Content/${rel}"
+                if warnings_mut {
+                    warnings.push("Topic path overlapped the reserved Assignments directory; moved under _Content.".clone())
+                }
+            }
+        }
+    }
+    if has_symlink_between(mut_dir.clone(), course_root.clone()) {
+        return .Err("Topic path contains a symlinked course directory".clone())
+    }
+    let lexical_ok = relative_under(course_root.clone(), mut_dir.clone()) is .Some(dummy)
+    let _ = lexical_ok
+    if relative_under(course_root.clone(), mut_dir.clone()) is .None {
+        if warnings_mut {
+            warnings.push("Path for topic was resolved outside the course root; clamped to the course root.".clone())
+        }
+        mut_dir = course_root.clone()
+    }
+    .Ok(DirPair { course_root: course_root, dir: mut_dir })
+}
+
+priv fn make_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    let normalized = std.path.normalize(path.clone())
+    let root = if normalized.starts_with("/") { "/" } else { "" }
+    let prefix = root.clone()
+    for part in normalized.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if prefix == "/" {
+            prefix = "/$part"
+        } else if prefix.is_empty() {
+            prefix = part.clone()
+        } else {
+            prefix = "$prefix/$part"
+        }
+        let st = lstat_opt(prefix.clone())
+        if st is .Some(value) {
+            if value.kind is .Symlink || !(value.kind is .Dir) {
+                return false
+            }
+        } else {
+            let made = try {
+                std.sys.Fs.create_dir_mode(prefix.clone(), 448)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !made {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn atomic_write_file(path: str, data: Vec<u8>) -> bool needs { lh.native.Native, std.sys.Fs } {
+    let file = try {
+        std.sys.AtomicFile.create(path.clone(), 384)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote = try {
+        file.write_all(data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        file.abort()
+        return false
+    }
+    let committed = try {
+        file.commit()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !committed {
+        return false
+    }
+    let bytes = std.bytes.of_str(path)
+    let _ = lh.native.Native.chmod_nofollow(bytes, 384)
+    true
+}
+
+priv fn read_file_bytes(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(raw.clone())
+}
+
+priv fn mget(manifest: Manifest, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.get(i) ?? break
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mcontains(manifest: Manifest, key: str) -> bool {
+    mget(manifest, key) is .Some(dummy)
+}
+
+priv fn mset(manifest: Manifest, key: str, value: std.json.Value) {
+    let i: u64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.get(i) ?? break
+        if e.key == key {
+            let _ = manifest.entries.set(i, MEntry { key: key.clone(), value: value })
+            return
+        }
+        i += 1
+    }
+    manifest.entries.push(MEntry { key: key.clone(), value: value })
+}
+
+priv fn mremove(manifest: Manifest, key: str) {
+    let rebuilt = Vec.new<MEntry>()
+    let i: u64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.get(i) ?? break
+        if e.key != key {
+            rebuilt.push(e.clone())
+        }
+        i += 1
+    }
+    manifest.entries = rebuilt
+}
+
+priv fn get_entry_str(entry: std.json.Value, key: str) -> Option<str> {
+    if entry.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(text) {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+priv fn normalize_entry(entry: std.json.Value) -> std.json.Value {
+    if !entry.is_object() {
+        return entry
+    }
+    let keys = match entry {
+        .Object { keys, values } => keys.clone(),
+        _ => return entry,
+    }
+    let values = match entry.clone() {
+        .Object { values, .. } => values.clone(),
+        _ => return entry,
+    }
+    let out = std.json.object()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys.get(i) ?? break
+        let val = values.get(i) ?? break
+        if key == "sha256" {
+            let raw = if val.as_str() is .Some(t) { t } else { "".clone() }
+            out.push("sha256".clone(), jstr(normalize_sha(raw)))
+        } else {
+            out.push(key.clone(), val.clone())
+        }
+        i += 1
+    }
+    out.finish()
+}
+
+priv fn manifest_entry_valid(entry: std.json.Value) -> bool {
+    if !entry.is_object() {
+        return false
+    }
+    let keys = match entry.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return false,
+    }
+    let has_sha = keys.contains("sha256".clone())
+    let has_filename = keys.contains("filename".clone())
+    let has_size = keys.contains("size".clone())
+    let has_down = keys.contains("downloaded_at".clone())
+    let has_lm = keys.contains("last_modified".clone())
+    if !(has_sha && has_filename && has_size && has_down && has_lm) {
+        return false
+    }
+    let filename = get_entry_str(entry.clone(), "filename") ?? return false
+    if filename.is_empty() {
+        return false
+    }
+    if get_entry_str(entry.clone(), "sha256") is .None { return false }
+    if get_entry_str(entry.clone(), "downloaded_at") is .None { return false }
+    if get_entry_str(entry.clone(), "last_modified") is .None { return false }
+    if entry.get_view("path") is .Some(p) {
+        if !p.is_str() { return false }
+    }
+    if entry.get_view("size") is .Some(sz) {
+        let ok_int = (sz.as_u64() is .Some(n) && n <= 9223372036854775807)
+        if !ok_int { return false }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
+    let empty: Vec<MEntry> = Vec.new()
+    if has_symlink_component(path.clone()) {
+        return .Corrupt
+    }
+    let st = lstat_opt(path.clone()) ?? return .Ok(Manifest { entries: empty })
+    if !(st.kind is .File) {
+        return .Corrupt
+    }
+    let raw = read_file_bytes(path, 67108864) ?? return .Corrupt
+    let text = std.text.from_utf8_slice(raw) ?? return .Corrupt
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Corrupt,
+    }
+    if !parsed.is_object() {
+        return .Corrupt
+    }
+    let keys = match parsed.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return .Corrupt,
+    }
+    let values = match parsed {
+        .Object { values, .. } => values.clone(),
+        _ => return .Corrupt,
+    }
+    let entries = Vec.new<MEntry>()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys.get(i) ?? break
+        let value = values.get(i) ?? break
+        if !manifest_entry_valid(value.clone()) {
+            return .Corrupt
+        }
+        let normalized = normalize_entry(value.clone())
+        let dup = false
+        let j: u64 = 0
+        while j < entries.len() {
+            let e = entries.get(j) ?? break
+            if e.key == key {
+                dup = true
+                break
+            }
+            j += 1
+        }
+        if dup {
+            // Keep first occurrence to avoid duplicate key ambiguity.
+        } else {
+            entries.push(MEntry { key: key.clone(), value: normalized })
+        }
+        i += 1
+    }
+    .Ok(Manifest { entries: entries })
+}
+
+priv fn manifest_value(manifest: Manifest) -> std.json.Value {
+    let out = std.json.object()
+    for e in manifest.entries {
+        let val = normalize_entry(e.value.clone())
+        out.push(e.key.clone(), val)
+    }
+    out.finish()
+}
+
+priv fn save_manifest(manifest: Manifest, path: str) -> bool needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    if has_symlink_component(path.clone()) {
+        return false
+    }
+    let parent = std.path.parent(path.clone()) ?? return false
+    if !make_dir_ok(parent) {
+        return false
+    }
+    let value = manifest_value(manifest.clone())
+    let encoded = if manifest.entries.len() == 0 {
+        "{}".clone()
+    } else {
+        std.json.encode_pretty(value)
+    }
+    let bytes = std.bytes.of_str(encoded)
+    atomic_write_file(path, bytes)
+}
+
+priv fn manifest_add_topic(manifest: Manifest, tid: str, content: Vec<u8>, filename: str, lm: str) -> bool needs { lh.native.Native, std.sys.Clock } {
+    let digest = sha256_hex(content.clone())
+    if digest.is_empty() {
+        return false
+    }
+    let now = lh.renewal.now_iso()
+    let o = std.json.object()
+    o.push("sha256", jstr(digest))
+    o.push("filename", jstr(filename))
+    o.push("size", jint(content.len()))
+    o.push("downloaded_at", jstr(now))
+    o.push("last_modified", jstr(lm))
+    mset(manifest, tid, o.finish())
+    true
+}
+
+priv fn manifest_add_assignment(manifest: Manifest, key: str, content: Vec<u8>, filename: str, path: str) -> bool needs { lh.native.Native, std.sys.Clock } {
+    let digest = sha256_hex(content.clone())
+    if digest.is_empty() {
+        return false
+    }
+    let now = lh.renewal.now_iso()
+    let o = std.json.object()
+    o.push("sha256", jstr(digest))
+    o.push("filename", jstr(filename))
+    o.push("size", jint(content.len()))
+    o.push("downloaded_at", jstr(now))
+    o.push("last_modified", jstr("".clone()))
+    o.push("path", jstr(path))
+    mset(manifest, key, o.finish())
+    true
+}
+
+priv fn file_sha_matches(path: str, expected_size: u64, expected_sha: str) -> bool needs { lh.native.Native, std.sys.Fs } {
+    let st = lstat_opt(path.clone()) ?? return false
+    if !(st.kind is .File) || st.len != expected_size {
+        return false
+    }
+    let raw = read_file_bytes(path, 134217728) ?? return false
+    let digest = sha256_hex(raw)
+    digest == expected_sha
+}
