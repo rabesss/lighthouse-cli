@@ -129,7 +129,7 @@ pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: boo
         if tracked_only && !lh.courseconf.is_tracked(tracked.clone(), course.id) {
             continue
         }
-        if !semester_filter.is_empty() && !std.text.eq_ignore_ascii_case(sem.clone(), semester_filter.trim().clone()) {
+        if !semester_filter.is_empty() && !std.text.eq_ignore_ascii_case(sem.trim().clone(), semester_filter.trim().clone()) {
             continue
         }
         let o = obj()
@@ -150,68 +150,206 @@ pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: boo
     .Ok(list_value(out))
 }
 
-priv fn project_content_modules(value: std.json.Value, depth: u64) -> Vec<std.json.Value> {
-    let out = Vec.new<std.json.Value>()
-    if !value.is_array() || depth > 8 {
-        return out
+priv fn content_safe_text(value: std.json.Value, max_len: u64) -> str {
+    let text = lh.api.safe_text(value, "")
+    if text.len() > max_len {
+        return ""
     }
-    let count = value.len()
+    let lower = std.text.lower(text.clone())
+    if lower == "ctx" || lower == "sft" || lower.contains("flowtoken") ||
+       lower.contains("flow_token") || lower.contains("opostparams") ||
+       lower.contains("d2lsamesitecanary") || lower.contains("apicanary") ||
+       lower.contains("sessionval") || lower.contains("authorization") ||
+       lower.contains("bearer ") || lower.contains("samlresponse") ||
+       lower.contains("samlrequest") || lower.contains("sessionid") {
+        return ""
+    }
+    text
+}
+
+priv fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+priv fn decode_percent(raw: str) -> str {
+    let out = ""
     let i: u64 = 0
-    while i < count && out.len() < 500 {
-        let item = value.at(i) ?? break
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' && i + 2 < raw.len() {
+            let hi = hex_digit(raw.byte(i + 1))
+            let lo = hex_digit(raw.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                std.text.push_scalar(mut out, ((hi * 16 + lo) & 127).to_u32())
+                i += 3
+                continue
+            }
+        }
+        std.text.push(mut out, "${raw[i..i + 1]}")
         i += 1
-        if !item.is_object() {
-            continue
+    }
+    out
+}
+
+priv fn secret_component(text: str) -> bool {
+    for part in text.split("&") {
+        let sep_eq = std.text.find(part.clone(), "=") ?? part.len()
+        let sep_colon = std.text.find(part.clone(), ":") ?? part.len()
+        let sep_at: Option<u64> = if sep_eq < part.len() { .Some(sep_eq) } else if sep_colon < part.len() { .Some(sep_colon) } else { .None }
+        let key_part = if sep_at is .Some(v) { "${part[..v]}" } else { part.clone() }
+        let lower = std.text.lower(decode_percent(key_part.clone()))
+        if lower.contains("password") || lower.contains("passwd") || lower.contains("secret") ||
+           lower.contains("token") || lower.contains("cookie") || lower.contains("canary") ||
+           lower == "ctx" || lower.contains("sft") || lower.contains("session") ||
+           lower.contains("authorization") || lower.contains("bearer") || lower == "otp" ||
+           lower == "totp" || lower.contains("saml") || lower.contains("apikey") || lower.contains("api_key") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn safe_content_url(value: std.json.Value) -> Option<str> {
+    let text = content_safe_text(value, 512)
+    if text.is_empty() {
+        return .None
+    }
+    if text.contains("\\") || text.starts_with("//") {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(text.clone())
+    let root_relative = text.starts_with("/")
+    if !root_relative {
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return .None
+        }
+        let scheme_end = std.text.find(text.clone(), "://") ?? return .None
+        let authority = "${text[scheme_end + 3..]}"
+        let slash = std.text.find(authority.clone(), "/") ?? authority.len()
+        let auth_part = "${authority[..slash]}"
+        if auth_part.is_empty() || auth_part.contains("@") {
+            return .None
+        }
+    }
+    let trimmed = text.trim()
+    if trimmed.contains("#") {
+        return .None
+    }
+    let q_at = std.text.find(trimmed.clone(), "?") ?? trimmed.len()
+    let query = "${trimmed[q_at..]}"
+    if !query.is_empty() && (secret_component(query.clone()) || secret_component(trimmed.clone())) {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn truncation_module() -> std.json.Value {
+    let o = obj()
+    o.push("ModuleId", .Null)
+    o.push("Title", strv("[content truncated]"))
+    o.push("Modules", list_value(Vec.new()))
+    o.push("Topics", list_value(Vec.new()))
+    o.push("Type", strv("truncated"))
+    o.finish()
+}
+
+priv fn truncation_topic() -> std.json.Value {
+    let o = obj()
+    o.push("TopicId", .Null)
+    o.push("Title", strv("[content truncated]"))
+    o.push("TypeIdentifier", strv("truncated"))
+    o.push("Url", .Null)
+    o.push("Type", strv("truncated"))
+    o.finish()
+}
+
+priv fn project_topic(item: std.json.Value) -> std.json.Value {
+    let o = obj()
+    let id: Option<u64> = if item.get_view("TopicId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+    match id {
+        .Some(n) => o.push("TopicId", intv(n)),
+        .None => o.push("TopicId", .Null),
+    }
+    let title = if item.get_view("Title") is .Some(v) { content_safe_text(v.clone(), 512) } else { "".clone() }
+    o.push("Title", strv(title))
+    let tid = if item.get_view("TypeIdentifier") is .Some(v) { content_safe_text(v.clone(), 64) } else { "".clone() }
+    o.push("TypeIdentifier", strv(tid))
+    let url_opt: Option<str> = if item.get_view("Url") is .Some(v) { safe_content_url(v.clone()) } else { .None }
+    match url_opt {
+        .Some(u) => o.push("Url", strv(u)),
+        .None => o.push("Url", .Null),
+    }
+    o.finish()
+}
+
+priv fn project_nodes(value: std.json.Value, depth: u64, mut count: u64, mut out: Vec<std.json.Value>) {
+    if !value.is_array() || depth > 32 {
+        return
+    }
+    let idx: u64 = 0
+    while idx < value.len() {
+        let item = value.at(idx) ?? break
+        idx += 1
+        if count >= 10000 { break }
+        if !item.is_object() { continue }
+        if count >= 9999 {
+            out.push(truncation_module())
+            count = 10000
+            break
         }
         let o = obj()
         let id: Option<u64> = if item.get_view("ModuleId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
-        let title = if item.get_view("Title") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
         match id {
             .Some(n) => o.push("ModuleId", intv(n)),
             .None => o.push("ModuleId", .Null),
         }
+        let title = if item.get_view("Title") is .Some(v) { content_safe_text(v.clone(), 512) } else { "".clone() }
         o.push("Title", strv(title))
+        count += 1
         let topics_out = Vec.new<std.json.Value>()
-        if item.get_view("Topics") is .Some(topics) {
+        let topics_opt = item.get_view("Topics")
+        if topics_opt is .Some(topics) {
             if topics.is_array() {
-                let tc = topics.len()
                 let ti: u64 = 0
-                while ti < tc {
-                    let topic = topics.at(ti) ?? break
+                while ti < topics.len() {
+                    let t = topics.at(ti) ?? break
                     ti += 1
-                    if !topic.is_object() {
-                        continue
+                    if !t.is_object() { continue }
+                    if count >= 9999 {
+                        topics_out.push(truncation_topic())
+                        count = 10000
+                        break
                     }
-                    let to = obj()
-                    let tid: Option<u64> = if topic.get_view("TopicId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
-                    match tid {
-                        .Some(n) => to.push("TopicId", intv(n)),
-                        .None => to.push("TopicId", .Null),
-                    }
-                    let ttitle = if topic.get_view("Title") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                    to.push("Title", strv(ttitle))
-                    let type_id = if topic.get_view("TypeIdentifier") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                    to.push("TypeIdentifier", strv(type_id))
-                    let url = if topic.get_view("Url") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                    if url.is_empty() {
-                        to.push("Url", .Null)
-                    } else {
-                        to.push("Url", strv(url))
-                    }
-                    topics_out.push(to.finish())
+                    topics_out.push(project_topic(t))
+                    count += 1
                 }
             }
         }
-        o.push("Topics", list_value(topics_out))
-        let modules_out = if item.get_view("Modules") is .Some(children) {
-            project_content_modules(children.clone(), depth + 1)
-        } else {
-            Vec.new()
+        let modules_out = Vec.new<std.json.Value>()
+        let children_opt = item.get_view("Modules")
+        if children_opt is .Some(children) {
+            if children.is_array() && children.len() > 0 {
+                if depth >= 32 {
+                    modules_out.push(truncation_module())
+                    count += 1
+                } else if count < 10000 {
+                    project_nodes(children.clone(), depth + 1, mut count, mut modules_out)
+                }
+            }
         }
+        if count >= 10000 {
+            o.push("Topics", list_value(topics_out))
+            o.push("Modules", list_value(modules_out))
+            out.push(o.finish())
+            break
+        }
+        o.push("Topics", list_value(topics_out))
         o.push("Modules", list_value(modules_out))
         out.push(o.finish())
     }
-    out
 }
 
 pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult needs {
@@ -236,11 +374,13 @@ pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult nee
     if !value.is_object() {
         return .Err("Content response has an invalid shape.")
     }
-    let modules = if value.get_view("Modules") is .Some(m) {
-        project_content_modules(m.clone(), 0)
-    } else {
+    let mods_val = value.get_view("Modules") ?? return .Err("Content response has an invalid shape.")
+    if !mods_val.is_array() {
         return .Err("Content response has an invalid shape.")
-    };
+    }
+    let modules = Vec.new<std.json.Value>()
+    let counter: u64 = 0
+    project_nodes(mods_val.clone(), 0, mut counter, mut modules)
     let o = obj()
     o.push("course_id", intv(course))
     o.push("modules", list_value(modules))
@@ -327,6 +467,80 @@ pub fn course_collection(
     collection_for_course(cfg, course, kind)
 }
 
+priv fn normalize_decimal_string(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if text.is_empty() { return .None }
+    let start: u64 = 0
+    let neg = false
+    if text.byte(0) == '+' { start = 1 }
+    else if text.byte(0) == '-' { neg = true; start = 1 }
+    if start >= text.len() { return .None }
+    let seen_dot = false
+    let digits: u64 = 0
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if c >= '0' && c <= '9' {
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 { return .None }
+    let body = "${text[start..]}"
+    let whole_raw = body.clone()
+    let frac_raw = ""
+    if body.contains(".") {
+        let parts = body.split_once(".") ?? return .None
+        whole_raw = parts.before
+        frac_raw = parts.after
+    }
+    let wstart: u64 = 0
+    while wstart + 1 < whole_raw.len() && whole_raw.byte(wstart) == '0' {
+        wstart += 1
+    }
+    let whole = if whole_raw.is_empty() { "0".clone() } else { "${whole_raw[wstart..]}" }
+    let fend = frac_raw.len()
+    while fend > 0 && frac_raw.byte(fend - 1) == '0' {
+        fend -= 1
+    }
+    let frac = if fend == 0 { "".clone() } else { "${frac_raw[..fend]}" }
+    let combined = if frac.is_empty() { whole.clone() } else { "$whole.$frac" }
+    if combined == "0" || !neg {
+        return .Some(combined)
+    }
+    .Some("-$combined")
+}
+
+priv fn grade_number(value: std.json.Value) -> Option<str> {
+    if value.as_bool() is .Some(_) { return .None }
+    if value.as_i64() is .Some(n) { return .Some("${n}") }
+    if value.as_u64() is .Some(n) { return .Some("${n}") }
+    if value.as_f64() is .Some(n) {
+        if n != n { return .None }
+        let abs = if n < 0.0 { -n } else { n }
+        if abs > 1.0e18 { return .None }
+        if n - n.to_i64().to_f64() == 0.0 {
+            return .Some("${n.to_i64()}")
+        }
+        return .Some("${n}")
+    }
+    if value.as_str() is .Some(text) {
+        return normalize_decimal_string(text.clone())
+    }
+    .None
+}
+
+struct GradeVal {
+    id: u64
+    num: Option<str>
+    den: Option<str>
+}
+
 priv fn collection_for_course(
     cfg: lh.transport.Config,
     course: u64,
@@ -347,6 +561,28 @@ priv fn collection_for_course(
             .Ok(v) => v,
             .Err(msg) => return .Err(msg),
         };
+        let vals = Vec.new<GradeVal>()
+        for record in values {
+            if !record.is_object() { continue }
+            let id_val = record.get_view("GradeObjectIdentifier") ?? record.get_view("GradeObjectId") ?? continue
+            let gid = lh.api.positive_id_value(id_val.clone()) ?? continue
+            let num: Option<str> = if record.get_view("PointsNumerator") is .Some(v) { grade_number(v.clone()) } else { .None }
+            let den: Option<str> = if record.get_view("PointsDenominator") is .Some(v) { grade_number(v.clone()) } else { .None }
+            let replaced = false
+            let vi: u64 = 0
+            while vi < vals.len() {
+                if vals[vi].id == gid {
+                    vals[vi].num = num.clone()
+                    vals[vi].den = den.clone()
+                    replaced = true
+                    break
+                }
+                vi += 1
+            }
+            if !replaced {
+                vals.push(GradeVal { id: gid, num: num.clone(), den: den.clone() })
+            }
+        }
         let out = Vec.new<std.json.Value>()
         if schema.is_array() {
             let count = schema.len()
@@ -354,21 +590,56 @@ priv fn collection_for_course(
             while i < count {
                 let g = schema.at(i) ?? break
                 i += 1
-                if !g.is_object() {
-                    continue
-                }
-                let id: Option<u64> = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
-                let id = id ?? continue
+                if !g.is_object() { continue }
+                let id_opt: Option<u64> = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+                let gid = id_opt ?? continue
                 let name = if g.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                let weight = if g.get_view("Weight") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
                 let gtype = if g.get_view("GradeType") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                let max_points: Option<f64> = if g.get_view("MaxPoints") is .Some(v) { v.as_f64() } else { .None }
-                let num = lh.api.positive_id_value(.Null)
-                let _ = num
+                let weight_val: std.json.Value = if g.get_view("Weight") is .Some(v) {
+                    let owned = std.json.Value.parse(std.json.encode(v.clone())) ?? .Null
+                    if owned.as_str() is .Some(text) {
+                        let st = lh.api.safe_text(.Str { value: text.clone() }, "")
+                        std.json.Value.Str { value: st }
+                    } else if owned.as_bool() is .Some(_) {
+                        std.json.Value.Str { value: "".clone() }
+                    } else if owned.as_i64() is .Some(_) || owned.as_u64() is .Some(_) || owned.as_f64() is .Some(_) {
+                        owned
+                    } else {
+                        std.json.Value.Str { value: "".clone() }
+                    }
+                } else {
+                    std.json.Value.Str { value: "".clone() }
+                }
+                let max_points: Option<str> = if g.get_view("MaxPoints") is .Some(v) { grade_number(v.clone()) } else { .None }
+                let num_opt: Option<str> = .None
+                let den_opt: Option<str> = .None
+                let vi: u64 = 0
+                let vnum: Option<str> = .None
+                let vden: Option<str> = .None
+                while vi < vals.len() {
+                    if vals[vi].id == gid {
+                        vnum = vals[vi].num.clone()
+                        vden = vals[vi].den.clone()
+                        break
+                    }
+                    vi += 1
+                }
+                num_opt = vnum
+                den_opt = vden
+                let denom_text = match den_opt {
+                    .Some(d) => {
+                        if d != "0" { d } else { match max_points { .Some(m) => m, .None => "–".clone() } }
+                    },
+                    .None => match max_points { .Some(m) => m, .None => "–".clone() },
+                }
+                let grade_text = match num_opt {
+                    .Some(n) => "$n/$denom_text",
+                    .None => "–/$denom_text",
+                }
                 let o = obj()
                 o.push("name", strv(name))
-                o.push("weight", strv(weight))
-                o.push("grade", strv("–/0"))
+                o.push("weight", weight_val)
+                o.push("grade", strv(grade_text))
                 o.push("type", strv(gtype))
                 out.push(o.finish())
             }

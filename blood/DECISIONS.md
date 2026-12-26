@@ -414,3 +414,14 @@ without retries (429/network stay bounded); 403 probes whoami once and preserves
 Permission denied; malformed pagination normalizes to the network message.
 Read parity native comparisons remain pending; only CFG-09 is privately
 confirmed passing so far, so no read rows are credited yet.
+
+## Read parity fixes checkpoint
+
+Config/course setup now sanitizes and sorts stored entries, rejects symlinked
+config paths, supports interactive selection/semester prompts, and preserves
+D-06 category/details. Semester/course list error codes and details align;
+course filters trim/case-fold labels; content projection enforces bounded tree,
+URL secret/percent checks, truncation markers and exact human tree output;
+single-course grades merge paginated values and render reference tables.
+Private read differential now passes all 13 CFG cases, both CONTENT cases and
+RD-01; the remaining RD cases are still being aligned before staging read_parity.

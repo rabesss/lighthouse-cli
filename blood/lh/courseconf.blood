@@ -11,6 +11,78 @@ pub fn config_path() -> str needs { std.sys.Env } {
     lh.store.config_path("course-config.json")
 }
 
+priv fn normalize_id(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let first: u64 = 0
+    while first + 1 < trimmed.len() && trimmed.byte(first) == '0' {
+        first += 1
+    }
+    let digits = "${trimmed[first..]}"
+    if digits == "0" {
+        return .None
+    }
+    let max = "9223372036854775807"
+    if digits.len() > max.len() || (digits.len() == max.len() && digits > max) {
+        return .None
+    }
+    .Some(digits)
+}
+
+pub fn safe_label(text: str, max_len: u64) -> str {
+    for c in text.chars() {
+        if c < 32 || c == 127 {
+            return "".clone()
+        }
+    }
+    let lower = std.text.lower(text.clone())
+    if lower.contains("password=") || lower.contains("passwd=") || lower.contains("token=") ||
+       lower.contains("secret=") || lower.contains("cookie=") || lower.contains("authorization:") ||
+       lower.contains("samlresponse") || lower.contains("samlrequest") {
+        return "".clone()
+    }
+    let cleaned = ""
+    let space = false
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !space && !cleaned.is_empty() {
+                cleaned.push(" ")
+                space = true
+            }
+        } else {
+            std.text.push_char(mut cleaned, c)
+            space = false
+        }
+    }
+    let trimmed = cleaned.trim()
+    if trimmed.len() > max_len {
+        return "".clone()
+    }
+    trimmed.clone()
+}
+
+pub fn config_path_unsafe() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    lh.store.has_symlink_component(dir) || lh.store.has_symlink_component(config_path())
+}
+
+priv fn id_less(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    a < b
+}
+
 pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
     let entries = Vec.new<Entry>()
     let path = config_path()
@@ -23,45 +95,95 @@ pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
         std.sys.IoError { .. } => return entries,
     }
     let text = raw.to_str() ?? return entries
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return entries,
+    }
+    if !root.is_object() {
+        return entries
+    }
+    let tracked = root.get_view("tracked_courses") ?? return entries
+    if !tracked.is_object() {
+        return entries
+    }
+    // Walk the tracked-courses object via a strict cursor over the raw text.
     let cursor = std.json.Cursor.new(std.bytes.of_str(text))
-    try {
-        let kind = cursor.kind()?
-        if !(kind is .Object) {
-            return entries
-        }
+    {
         let tracked_opt = cursor.get_field("tracked_courses") ?? return entries
-        let tracked = tracked_opt ?? return entries
-        let tkind = tracked.kind() ?? return entries
-        if !(tkind is .Object) {
-            return entries
-        }
+        let tc = tracked_opt ?? return entries
         loop {
-            let field_opt = tracked.next_field() ?? return entries
+            let field_opt = tc.next_field() ?? return entries
             if field_opt is .Some(field) {
-                let key = field.key_str() ?? continue
-                let value = field.value
-                let value_kind = value.kind() ?? continue
-                if value_kind is .Object {
-                    let name_opt = value.opt_str("name") ?? .None
-                    let sem_opt = value.opt_str("semester") ?? .None
-                    let name = match name_opt {
-                        .Some(v) => v.clone(),
-                        .None => "".clone(),
-                    }
-                    let sem = match sem_opt {
-                        .Some(v) => v.clone(),
-                        .None => "".clone(),
-                    }
-                    entries.push(Entry { id: key, name: name, semester: sem })
+                let raw_key = field.key_str() ?? continue
+                let id_opt = normalize_id(raw_key)
+                if id_opt is .None {
+                    continue
                 }
+                let id = id_opt ?? continue
+                let value_kind = field.value.kind() ?? continue
+                if !(value_kind is .Object) {
+                    continue
+                }
+                let name_opt = field.value.get_field("name") ?? .None
+                let sem_opt = field.value.get_field("semester") ?? .None
+                let name_raw = ""
+                let sem_raw = ""
+                if name_opt is .Some(nc) {
+                    let nk = nc.kind() ?? .Null
+                    if nk is .Str {
+                        name_raw = nc.as_str() ?? ""
+                    }
+                }
+                if sem_opt is .Some(sc) {
+                    let sk = sc.kind() ?? .Null
+                    if sk is .Str {
+                        sem_raw = sc.as_str() ?? ""
+                    }
+                }
+                let duplicate = false
+                for existing in entries {
+                    if existing.id == id {
+                        duplicate = true
+                        break
+                    }
+                }
+                if duplicate {
+                    continue
+                }
+                entries.push(Entry {
+                    id: id,
+                    name: safe_label(name_raw, 120),
+                    semester: safe_label(sem_raw, 120),
+                })
             } else {
                 break
             }
         }
-    } catch {
-        std.json.Bad { .. } => return entries,
     }
-    entries
+    let sorted = Vec.new<Entry>()
+    let remaining = entries
+    while remaining.len() > 0 {
+        let best = 0
+        let j: u64 = 1
+        while j < remaining.len() {
+            if id_less(remaining[j].id.clone(), remaining[best].id.clone()) {
+                best = j
+            }
+            j += 1
+        }
+        sorted.push(remaining[best].clone())
+        let next = Vec.new<Entry>()
+        let k: u64 = 0
+        while k < remaining.len() {
+            if k != best {
+                next.push(remaining[k].clone())
+            }
+            k += 1
+        }
+        remaining = next
+    }
+    sorted
 }
 
 pub fn is_tracked(entries: Vec<Entry>, id: u64) -> bool {
@@ -93,7 +215,8 @@ pub fn save_entries(entries: Vec<Entry>) -> bool needs {
         return false
     }
     let path = config_path()
-    if lh.store.has_symlink_component(path) {
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) || lh.store.has_symlink_component(path) {
         return false
     }
     let tracked = std.json.object()

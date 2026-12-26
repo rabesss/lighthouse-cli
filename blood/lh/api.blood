@@ -538,7 +538,7 @@ pub fn resolve_course(mut api: Api, identifier: str) -> ResolveResult needs {
 } {
     let trimmed = identifier.trim()
     if trimmed.is_empty() {
-        return .Err("Course identifier cannot be empty. Run: lh course list")
+        return .Err("Command failed. Run: lh course list")
     }
     let numeric = true
     let i: u64 = 0
@@ -551,11 +551,10 @@ pub fn resolve_course(mut api: Api, identifier: str) -> ResolveResult needs {
         i += 1
     }
     if numeric {
-        let parsed = std.num.parse_u64(trimmed) ?? return .Err("Course not found. Run: lh course list")
+        let parsed = std.num.parse_u64(trimmed) ?? 0
         if parsed > 0 {
             return .Ok(parsed)
         }
-        return .Err("Course not found. Run: lh course list")
     }
     let courses = match enrolled_courses(mut api) {
         .Ok(v) => v,

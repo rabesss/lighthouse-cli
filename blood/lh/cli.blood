@@ -1378,7 +1378,45 @@ fn run_totp_remove(args: Vec<str>) -> u8 needs {
     }
 }
 
-priv fn emit_read_result(json_output: bool, result: lh.reads.ReadResult) -> u8 needs { std.sys.Stdio } {
+priv fn read_error_code(message: str) -> str {
+    let lowered = std.text.lower(message.clone())
+    if lowered.starts_with("session expired.") || lowered.starts_with("no cookies found.") {
+        return "session_expired"
+    }
+    if lowered.starts_with("permission denied (http 403)") {
+        return "permission"
+    }
+    if lowered.starts_with("remote server error") || lowered.starts_with("rate limited (http") ||
+       lowered.starts_with("network error.") || lowered.starts_with("the server returned an unexpected redirect.") {
+        return "network"
+    }
+    if lowered.starts_with("not found (http") {
+        return "not_found"
+    }
+    if lowered.ends_with("has an invalid shape.") {
+        return "validation"
+    }
+    if lowered.starts_with("course not found") || lowered.starts_with("ambiguous course") ||
+       lowered.starts_with("course is not in your tracked courses") ||
+       lowered.starts_with("no course config") || lowered.starts_with("no tracked courses") ||
+       lowered.starts_with("no matching semester") || lowered.starts_with("command failed. run:") {
+        return "validation"
+    }
+    if lowered == "command failed." {
+        return "storage"
+    }
+    "validation"
+}
+
+priv fn read_failure(json_output: bool, message: str, details_json: str) -> u8 needs { std.sys.Stdio } {
+    emit_err_line("Error: $message")
+    if json_output {
+        emit_out("${fail_envelope_details(read_error_code(message.clone()), message, details_json)}\n")
+    }
+    1
+}
+
+priv fn emit_read_result(json_output: bool, result: lh.reads.ReadResult, details_json: str) -> u8 needs { std.sys.Stdio } {
     match result {
         .Ok(value) => {
             let encoded = std.json.encode(value)
@@ -1389,12 +1427,8 @@ priv fn emit_read_result(json_output: bool, result: lh.reads.ReadResult) -> u8 n
             }
             0
         },
-        .Err(msg) => auth_failure(json_output, "auth_failed", msg),
+        .Err(msg) => read_failure(json_output, msg, details_json),
     }
-}
-
-priv fn json_flag_from(args: Vec<str>, from: u64) -> bool {
-    has_json_flag(args, from)
 }
 
 priv fn human_table(columns: Vec<str>, rows: Vec<Vec<str>>) -> str {
@@ -1464,10 +1498,10 @@ priv fn run_semester(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let result = lh.reads.semesters(lh.transport.clone_config(cfg))
     if json_output {
-        return emit_read_result(true, result)
+        return emit_read_result(true, result, "{\"semesters\":[]}")
     }
     match result {
-        .Err(msg) => auth_failure(false, "auth_failed", msg),
+        .Err(msg) => read_failure(false, msg, "{\"semesters\":[]}"),
         .Ok(value) => {
             let rows = Vec.new<Vec<str>>()
             if value.is_array() {
@@ -1537,6 +1571,38 @@ priv fn emit_config_entries(json_output: bool, entries: Vec<lh.courseconf.Entry>
     0
 }
 
+priv fn read_input_opt() -> Option<str> needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    try {
+        reader.next_line()?
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn next_input(mut r: std.io.StdinLineReader) -> Option<str> needs { std.sys.Stdio } {
+    try {
+        let line = r.next_line()?
+        line.clone()
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn setup_matches(course: lh.api.CourseHit, token: str) -> bool {
+    let trimmed = token.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let parsed = std.num.parse_u64(trimmed) ?? 0
+    if parsed > 0 && course.id == parsed {
+        return true
+    }
+    let lower_name = std.text.lower(course.name.clone())
+    let lower_token = std.text.lower(trimmed.clone())
+    lower_name.contains(lower_token.clone())
+}
+
 priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
@@ -1550,16 +1616,19 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
         return 0
     }
     let action = args[2]
+    let courses_details = "{\"courses\":[]}"
     if action == "list" {
         if has_help_flag(args, 3) { emit_out("Usage: lh config course list [--json]\n"); return 0 }
         let json_output = match parse_json_only(args.clone(), 3) { .Ok(v)=>v, .Invalid=>return usage_error(args,3,"lh config course list [--json]","lh config course list",2) }
+        if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         return emit_config_entries(json_output, lh.courseconf.load_entries())
     }
     if action == "reset" {
         if has_help_flag(args, 3) { emit_out("Usage: lh config course reset [--json]\n"); return 0 }
         let json_output = match parse_json_only(args.clone(), 3) { .Ok(v)=>v, .Invalid=>return usage_error(args,3,"lh config course reset [--json]","lh config course reset",2) }
+        if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         if !lh.courseconf.save_entries(Vec.new()) {
-            return auth_failure(json_output, "storage", "Command failed.")
+            return read_failure(json_output, "Command failed.", courses_details)
         }
         if json_output { emit_out("${ok_envelope("[]")}\n") } else { emit_out("Course tracking config cleared.\n") }
         return 0
@@ -1571,7 +1640,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
         while i < args.len() {
             let a = args[i]
             if a == "--json" { () }
-            else if a.starts_with("-") { return usage_error(args,3,"lh config course remove COURSE [--json]","lh config course remove",2) }
+            else if a == "--" { return usage_error(args,3,"lh config course remove COURSE [--json]","lh config course remove",2) }
             else if course.is_empty() { course = a.clone() }
             else { return usage_error(args,3,"lh config course remove COURSE [--json]","lh config course remove",2) }
             i += 1
@@ -1597,12 +1666,13 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             }
         }
         if !found {
-            return auth_failure(json_output, "validation", "Course is not in your tracked courses.")
+            return read_failure(json_output, "Course is not in your tracked courses.", courses_details)
         }
+        if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         if !lh.courseconf.save_entries(kept.clone()) {
-            return auth_failure(json_output, "storage", "Command failed.")
+            return read_failure(json_output, "Command failed.", courses_details)
         }
-        if json_output { emit_config_entries(true, kept) } else { emit_out("Stopped tracking ${removed_name} (${id_opt})\n") }
+        if json_output { emit_config_entries(true, lh.courseconf.load_entries()) } else { emit_out("Stopped tracking ${removed_name} (${id_opt})\n") }
         return 0
     }
     if action == "add" {
@@ -1623,47 +1693,138 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             i += 1
         }
         if course.is_empty() { return usage_error(args,3,"lh config course add COURSE [--semester LABEL] [--json]","lh config course add",2) }
-        let api = match lh.api.open(lh.transport.clone_config(cfg)) { .Ok(v)=>v, .Err(msg)=>return auth_failure(json_output,"auth_failed",msg) }
-        let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return auth_failure(json_output,"auth_failed",msg) }
+        let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
+        let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let needle = course.trim()
         let match_id = 0
         let match_name = ""
         for c in courses {
             if c.id == (std.num.parse_u64(needle.clone()) ?? 0) || std.text.eq_ignore_ascii_case(c.name.clone(), needle.clone()) {
-                match_id = c.id; match_name = safe_catalog_text(c.name.clone(), "Unknown course".clone())
+                match_id = c.id; match_name = lh.courseconf.safe_label(c.name.clone(), 120); if match_name.is_empty() { match_name = "Unknown course".clone() }
                 break
             }
         }
         if match_id == 0 {
-            return auth_failure(json_output, "validation", "Course not found in your enrollments. Run: lh course list")
+            return read_failure(json_output, "Course not found in your enrollments. Run: lh course list", courses_details)
         }
         let entries = lh.courseconf.load_entries()
         let updated = Vec.new<lh.courseconf.Entry>()
         let existed = false
         for e in entries {
             if e.id == "${match_id}" {
-                updated.push(lh.courseconf.Entry { id: e.id, name: match_name.clone(), semester: semester.clone() })
+                updated.push(lh.courseconf.Entry { id: e.id, name: match_name.clone(), semester: lh.courseconf.safe_label(semester.clone(), 120) })
                 existed = true
             } else {
                 updated.push(e.clone())
             }
         }
         if !existed {
-            updated.push(lh.courseconf.Entry { id: "${match_id}", name: match_name.clone(), semester: semester.clone() })
+            updated.push(lh.courseconf.Entry { id: "${match_id}", name: match_name.clone(), semester: lh.courseconf.safe_label(semester.clone(), 120) })
         }
+        if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         if !lh.courseconf.save_entries(updated.clone()) {
-            return auth_failure(json_output, "storage", "Command failed.")
+            return read_failure(json_output, "Command failed.", courses_details)
         }
-        if json_output { return emit_config_entries(true, updated) }
+        if json_output { return emit_config_entries(true, lh.courseconf.load_entries()) }
         if semester.is_empty() { emit_out("Tracking ${match_name} (${match_id})\n") } else { emit_out("Tracking ${match_name} (${match_id}) -> ${semester}\n") }
         return 0
     }
     if action == "setup" {
-        // Non-interactive fallback: show current tracked list when stdin is not a TTY.
-        if lh.native.Native.isatty(0) == 0 {
-            return emit_config_entries(false, lh.courseconf.load_entries())
+        let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) { .Ok(v)=>v, .Err(msg)=>return read_failure(false,msg,courses_details) }
+        let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(false,msg,courses_details) }
+        let existing = lh.courseconf.load_entries()
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        emit_out("Available courses (from API):\n")
+        let rows = Vec.new<Vec<str>>()
+        for c in courses.clone() {
+            let safe_name = lh.courseconf.safe_label(c.name.clone(), 120)
+            let shown_name = if safe_name.is_empty() { "Unknown course".clone() } else { safe_name }
+            let safe_code = lh.courseconf.safe_label(c.code.clone(), 120)
+            let shown_code = if safe_code.is_empty() { "Unknown code".clone() } else { safe_code }
+            let sem = lh.courseconf.semester_for(existing.clone(), c.id)
+            let tracked_text = if !sem.is_empty() { "-> $sem" } else if lh.courseconf.is_tracked(existing.clone(), c.id) { "tracked" } else { "" }
+            let row = Vec.new<str>()
+            row.push("${c.id}"); row.push(shown_name.clone()); row.push(shown_code); row.push(tracked_text)
+            rows.push(row)
         }
-        return emit_config_entries(false, lh.courseconf.load_entries())
+        emit_out("\nEnrolled Courses (${rows.len()})\n")
+        emit_out(human_table(["ID", "Name", "Code", "Tracked"], rows))
+        emit_out("\nSelect courses to track (comma-separated IDs, or 'all'):\n")
+        let selection_opt = next_input(mut reader)
+        let selection = match selection_opt {
+            .Some(v) => v.trim().clone(),
+            .None => {
+                emit_out("Cancelled.\n")
+                return 0
+            },
+        }
+        if selection.is_empty() {
+            emit_out("No changes made.\n")
+            return 0
+        }
+        let selected = Vec.new<u64>()
+        if std.text.eq_ignore_ascii_case(selection.clone(), "all") {
+            for c in courses.clone() {
+                selected.push(c.id)
+            }
+        } else {
+            for token in selection.split(",") {
+                let trimmed = token.trim().clone()
+                if trimmed.is_empty() { continue }
+                let match_id: u64 = 0
+                for c in courses.clone() {
+                    if match_id == 0 && setup_matches(c.clone(), trimmed.clone()) {
+                        match_id = c.id
+                    }
+                }
+                if match_id == 0 {
+                    emit_out("Warning: selected course was not found, skipping.\n")
+                } else {
+                    let dup = false
+                    for id in selected.clone() { if id == match_id { dup = true; break } }
+                    if !dup { selected.push(match_id) }
+                }
+            }
+        }
+        if selected.is_empty() {
+            emit_out("No valid courses selected.\n")
+            return 1
+        }
+        let updated = existing.clone()
+        let count: u64 = 0
+        for c in courses.clone() {
+            let chosen = false
+            for id in selected.clone() { if id == c.id { chosen = true; break } }
+            if !chosen { continue }
+            let safe_name = lh.courseconf.safe_label(c.name.clone(), 120)
+            let old_sem = lh.courseconf.semester_for(existing.clone(), c.id)
+            let prompt = if old_sem.is_empty() { "Semester for ${safe_name} (${c.id}): " } else { "Semester for ${safe_name} (${c.id}) [${old_sem}]: " }
+            emit_out(prompt)
+            let answer_opt = next_input(mut reader)
+            if answer_opt is .None { emit_out("\nCancelled.\n"); return 0 }
+            let answer = (answer_opt ?? "").trim().clone()
+            let sem = if answer.is_empty() { old_sem } else { lh.courseconf.safe_label(answer, 120) }
+            let found = false
+            let j: u64 = 0
+            while j < updated.len() {
+                if updated[j].id == "${c.id}" {
+                    updated[j].name = safe_name.clone()
+                    updated[j].semester = sem.clone()
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if !found {
+                updated.push(lh.courseconf.Entry { id: "${c.id}", name: safe_name.clone(), semester: sem.clone() })
+            }
+            count += 1
+        }
+        if lh.courseconf.config_path_unsafe() { return read_failure(false, "Command failed.", courses_details) }
+        if !lh.courseconf.save_entries(updated) { return read_failure(false, "Command failed.", courses_details) }
+        emit_out("Updated tracking config: ${count} course(s) updated.\n")
+        emit_out("View tracked courses: lh config course list\n")
+        return 0
     }
     usage_error(args, 2, "lh config course [OPTIONS] COMMAND [ARGS]...", "lh config course", 2)
 }
@@ -1711,9 +1872,9 @@ priv fn run_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let parsed = parse_course_list(args.clone(), 2)
     let (semester, tracked, json_output) = parsed ?? return usage_error(args, 2, "lh course list [OPTIONS]", "lh course list", 2)
     let result = lh.reads.courses(lh.transport.clone_config(cfg), semester, tracked)
-    if json_output { return emit_read_result(true, result) }
+    if json_output { return emit_read_result(true, result, "{\"courses\":[]}") }
     match result {
-        .Err(msg) => auth_failure(false, "auth_failed", msg),
+        .Err(msg) => read_failure(false, msg, "{\"semesters\":[]}"),
         .Ok(value) => {
             let rows = Vec.new<Vec<str>>()
             if value.is_array() {
@@ -1756,6 +1917,58 @@ priv fn parse_one_course_json(args: Vec<str>, from: u64) -> Option<(str, bool)> 
     .Some((course, json_output))
 }
 
+priv fn content_indent(depth: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < depth {
+        out.push("  ")
+        i += 1
+    }
+    out
+}
+
+priv fn render_content_nodes(value: std.json.Value, depth: u64, mut out: str) {
+    if !value.is_array() { return }
+    let i: u64 = 0
+    while i < value.len() {
+        let item = value.at(i) ?? break
+        i += 1
+        if !item.is_object() { continue }
+        let title = if item.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let is_trunc = if item.get_view("Type") is .Some(v) { v.as_str() is .Some(t) && t == "truncated" } else { false }
+        out.push("${content_indent(depth)}")
+        if is_trunc {
+            out.push("… $title\n")
+        } else {
+            out.push("📁 $title\n")
+            if item.get_view("Modules") is .Some(children) {
+                render_content_nodes(children.clone(), depth + 1, mut out)
+            }
+        }
+        if item.get_view("Topics") is .Some(topics) {
+            if topics.is_array() {
+                let j: u64 = 0
+                while j < topics.len() {
+                    let topic = topics.at(j) ?? break
+                    j += 1
+                    if !topic.is_object() { continue }
+                    let ttitle = if topic.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let t_trunc = if topic.get_view("Type") is .Some(v) { v.as_str() is .Some(t) && t == "truncated" } else { false }
+                    out.push(content_indent(depth + 1))
+                    if t_trunc {
+                        out.push("… $ttitle\n")
+                    } else {
+                        let ttype = if topic.get_view("TypeIdentifier") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        let icon = if ttype == "File" { "📄" } else if ttype == "Link" { "🔗" } else { "📎" }
+                        let id_text = if topic.get_view("TopicId") is .Some(v) { if v.as_u64() is .Some(n) { "${n}" } else { "None".clone() } } else { "None".clone() }
+                        out.push("$icon $ttitle  [id:$id_text]\n")
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn run_content(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
@@ -1765,7 +1978,130 @@ priv fn run_content(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let parsed = parse_one_course_json(args.clone(), 2) ?? return usage_error(args,2,"lh content show COURSE [--json]","lh content show",2)
     let (course, json_output) = parsed
     let result = lh.reads.content(lh.transport.clone_config(cfg), course)
-    emit_read_result(json_output, result)
+    match result {
+        .Ok(value) => {
+            if json_output {
+                emit_read_result(true, .Ok(value), "{}")
+            } else {
+                let has_any = if value.get_view("modules") is .Some(m) { m.len() > 0 } else { false }
+                if !has_any {
+                    emit_out("No content found for this course.\n")
+                } else {
+                    let lines = ""
+                    if value.get_view("modules") is .Some(m) {
+                        render_content_nodes(m.clone(), 0, mut lines)
+                    }
+                    emit_out(lines)
+                }
+                0
+            }
+        },
+        .Err(msg) => {
+            let details = "{\"course_id\":${course_identifier_json(course)},\"modules\":[]}"
+            read_failure(json_output, msg, details)
+        },
+    }
+}
+
+priv fn course_identifier_json(selector: str) -> str {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() {
+        return "null"
+    }
+    let numeric = true
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            numeric = false
+            break
+        }
+        i += 1
+    }
+    if !numeric {
+        return "null"
+    }
+    let parsed = std.num.parse_u64(trimmed) ?? return "null"
+    "${parsed}"
+}
+
+priv fn json_scalar_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) { return text.clone() }
+    if value.as_bool() is .Some(b) { return if b { "Yes".clone() } else { "No".clone() } }
+    if value.as_i64() is .Some(n) { return "${n}" }
+    if value.as_u64() is .Some(n) { return "${n}" }
+    if value.as_f64() is .Some(n) { return "${n}" }
+    "".clone()
+}
+
+priv fn render_grades_human(result: lh.reads.ReadResult, course: str) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Err(msg) => {
+            let lowered = std.text.lower(msg.clone())
+            let is_session = lowered.starts_with("session expired") || lowered.starts_with("no cookies")
+            let is_selector = lowered.starts_with("course not found") || lowered.starts_with("ambiguous course") ||
+                lowered.starts_with("command failed. run:") || lowered.starts_with("no course config")
+            if !is_session && !is_selector {
+                emit_err_line("Warning: failed to fetch grades: $msg")
+            } else {
+                emit_err_line("Error: $msg")
+            }
+            1
+        },
+        .Ok(value) => {
+            if value.is_array() {
+                // all-course rendering: print each non-empty course payload
+                let i: u64 = 0
+                let rc: u8 = 0
+                while i < value.len() {
+                    let item = value.at(i) ?? break
+                    i += 1
+                    if item.is_object() {
+                        if item.get_view("error") is .Some(v) {
+                            if v.as_str() is .Some(msg) { emit_err_line("Warning: failed to fetch grades: $msg") }
+                        }
+                        render_grade_object(item, "")
+                    }
+                }
+                return rc
+            }
+            render_grade_object(value, course)
+        },
+    }
+}
+
+priv fn render_grade_object(value: std.json.Value, course_label: str) -> u8 needs { std.sys.Stdio } {
+    if !value.is_object() { return 0 }
+    let rows = Vec.new<Vec<str>>()
+    if value.get_view("grades") is .Some(grades) {
+        if grades.is_array() {
+            let i: u64 = 0
+            while i < grades.len() {
+                let g = grades.at(i) ?? break
+                i += 1
+                if g.is_object() {
+                    let name = if g.get_view("name") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
+                    let grade = if g.get_view("grade") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
+                    let weight = if g.get_view("weight") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
+                    let gtype = if g.get_view("type") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
+                    let row = Vec.new<str>()
+                    row.push(name); row.push(grade); row.push(weight); row.push(gtype)
+                    rows.push(row)
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        if !course_label.is_empty() {
+            emit_out("No grades found for this course.\n")
+        }
+        return 0
+    }
+    let id_text = if value.get_view("course_id") is .Some(v) { "${v.as_u64() ?? 0}" } else { course_label.clone() }
+    let title = if course_label.is_empty() { id_text } else { course_label.clone() }
+    emit_out("\nGrades – $title\n")
+    emit_out(human_table(["Item", "Grade", "Weight", "Type"], rows))
+    0
 }
 
 priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, title: str, collection_key: str, col_name: str) -> u8 needs {
@@ -1788,7 +2124,39 @@ priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, titl
         i += 1
     }
     let result = lh.reads.course_collection(lh.transport.clone_config(cfg), course, kind)
-    emit_read_result(json_output, result)
+    if !json_output && kind == "grades" {
+        return render_grades_human(result, course.clone())
+    }
+    match result {
+        .Ok(value) => emit_read_result(json_output, .Ok(value), "{}"),
+        .Err(msg) => {
+            let lowered = std.text.lower(msg.clone())
+            let is_session = lowered.starts_with("session expired") || lowered.starts_with("no cookies")
+            let is_selector = lowered.starts_with("course not found") || lowered.starts_with("ambiguous course") ||
+                lowered.starts_with("command failed. run:") || lowered.starts_with("no course config")
+            let details = "{\"course_id\":${course_identifier_json(course)},\"$collection_key\":[]}"
+            if !is_session && !is_selector && !course.trim().is_empty() {
+                if json_output {
+                    emit_err_line("Warning: failed to fetch ${collection_key}: $msg")
+                    emit_out("${fail_envelope_details(read_error_code(msg.clone()), msg, details)}\n")
+                    return 1
+                }
+                emit_err_line("Warning: failed to fetch ${collection_key}: $msg")
+                return 1
+            }
+            let cid_text = course_identifier_json(course.clone())
+            let shown = if cid_text == "null" { "None".clone() } else { cid_text }
+            if !is_session {
+                emit_err_line("Warning: course $shown failed: $msg")
+            }
+            let error_line = if is_session { "Error: $msg" } else { "Error: $msg" }
+            emit_err_line(error_line)
+            if json_output {
+                emit_out("${fail_envelope_details(read_error_code(msg.clone()), msg, details)}\n")
+            }
+            1
+        },
+    }
 }
 
 priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
@@ -1819,7 +2187,7 @@ priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         let quiz_id = std.num.parse_u64(quiz_text) ?? return usage_error(args,2,"lh quiz show COURSE QUIZ [--json]","lh quiz show",2)
         if quiz_id == 0 { return auth_failure(json_output, "validation", "Command failed.") }
         let result = lh.reads.quiz_show(lh.transport.clone_config(cfg), positionals[0].clone(), quiz_id)
-        emit_read_result(json_output, result)
+        emit_read_result(json_output, result, "{\"course_id\":null,\"quiz\":{}}")
     } else {
         usage_error(args,1,"lh quiz [OPTIONS] COMMAND [ARGS]...","lh quiz",2)
     }
