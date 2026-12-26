@@ -42,6 +42,15 @@ from .harness import (
     tree_files,
     whoami_scenario,
 )
+from .store_helpers import (
+    native_decrypt_artifact,
+    native_decrypt_document,
+    native_envelope_fields,
+    native_rewrite_artifact,
+    native_rewrite_session,
+    native_write_session_envelope,
+    reference_decrypt_artifact,
+)
 
 ORIGIN = "https://lighthouse.manipal.edu"
 REF_IMPORT_FAILED = (
@@ -53,6 +62,71 @@ REF_UNEXPECTED_REDIRECT = "The server returned an unexpected redirect."
 REF_USAGE = "Invalid command arguments. See --help."
 REF_SIGN_IN_BUSY = "Another sign-in is in progress. Run the command again."
 UNATTENDED_OFF = {"configured": False, "blocked": False}
+NATIVE_ARTIFACT_KEYS = {
+    "version",
+    "purpose",
+    "origin",
+    "key_source",
+    "kdf",
+    "iterations",
+    "salt",
+    "nonce",
+    "ciphertext",
+}
+D06_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def canonical_message(message: str) -> str:
+    """Normalize approved D-04/D-05 interface renames in fixed messages."""
+    text = message
+    for old, new in (
+        ("LIGHTHOUSE_CONFIG_DIR", "LH_CONFIG_DIR"),
+        ("LIGHTHOUSE_SECRETS_PASSPHRASE", "LH_SECRETS_PASSPHRASE"),
+        ("LIGHTHOUSE_USERNAME", "LH_USERNAME"),
+        ("LIGHTHOUSE_PASSWORD", "LH_PASSWORD"),
+        ("LIGHTHOUSE_MFA_METHOD", "LH_MFA_METHOD"),
+        ("LIGHTHOUSE_CDP_PORT", "LH_CDP_PORT"),
+        ("lighthouse auth totp-setup", "lh auth totp setup"),
+        ("lighthouse auth totp-remove", "lh auth totp remove"),
+        ("lighthouse auth ", "lh auth "),
+        ("lighthouse ", "lh "),
+    ):
+        text = text.replace(old, new)
+    return text
+
+
+def native_failure_parts(
+    doc: Any,
+    *,
+    details: str = "optional",
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Validate the D-06 failure envelope and return semantic fields."""
+    if not isinstance(doc, dict) or doc.get("ok") is not False:
+        raise AssertionError("native JSON failure lacks the D-06 ok=false envelope")
+    keys = set(doc)
+    if not {"ok", "error"} <= keys <= {"ok", "error", "details"}:
+        raise AssertionError("native JSON failure envelope keys mismatch")
+    if details == "required":
+        if "details" not in doc or not isinstance(doc["details"], dict):
+            raise AssertionError("native JSON failure lacks a details object")
+    elif details == "forbidden":
+        if "details" in doc:
+            raise AssertionError("native JSON failure unexpectedly included details")
+    elif details == "optional":
+        if "details" in doc and not isinstance(doc["details"], dict):
+            raise AssertionError("native JSON failure details is not an object")
+    else:
+        raise AssertionError("unknown native details requirement")
+    err = doc["error"]
+    if not isinstance(err, dict) or set(err) != {"code", "message"}:
+        raise AssertionError("native JSON failure error object keys mismatch")
+    code = err.get("code")
+    message = err.get("message")
+    if not isinstance(code, str) or not D06_CODE_RE.fullmatch(code):
+        raise AssertionError("native JSON failure lacks a stable error code")
+    if not isinstance(message, str) or not message:
+        raise AssertionError("native JSON failure lacks an error message")
+    return message, code, doc.get("details")
 
 
 @dataclass
@@ -119,23 +193,17 @@ def _assert_import_success(
     if result.exit_code != 0:
         raise AssertionError(f"import exited {result.exit_code}")
     doc = parse_json_document(result.stdout)
-    if not isinstance(doc, dict):
-        raise AssertionError("import JSON is not an object")
     if tc.is_native:
-        if doc.get("ok") is not True:
-            raise AssertionError("native import envelope ok is not true")
-        data = doc.get("data")
-        if not isinstance(data, dict):
-            raise AssertionError("native import data is missing")
-        if data.get("imported") is not True or data.get("verified") is not False:
-            raise AssertionError("native import data lacks imported=true/verified=false")
-    else:
-        if doc != {"imported": True, "verified": False}:
-            raise AssertionError("reference import JSON shape mismatch")
+        if doc != {"ok": True, "data": {"imported": True, "verified": False}}:
+            raise AssertionError("native import success D-06 envelope mismatch")
+    elif doc != {"imported": True, "verified": False}:
+        raise AssertionError("reference import JSON shape mismatch")
     if result.stderr.strip():
         raise AssertionError("import success wrote unexpected stderr")
     assert_no_secret_text(result.stdout, secrets, "import stdout")
     assert_no_secret_text(result.stderr, secrets, "import stderr")
+    if "Traceback" in result.stdout or "Traceback" in result.stderr:
+        raise AssertionError("import success leaked a traceback")
     if result.requests:
         raise AssertionError("import-session contacted the network")
 
@@ -146,8 +214,6 @@ def _assert_import_failure(
     if result.exit_code != 1:
         raise AssertionError(f"import failure exited {result.exit_code}, expected 1")
     doc = parse_json_document(result.stdout)
-    if not isinstance(doc, dict):
-        raise AssertionError("import failure JSON is not an object")
     assert_no_secret_text(result.stdout, secrets, "import failure stdout")
     assert_no_secret_text(result.stderr, secrets, "import failure stderr")
     if "Traceback" in result.stdout or "Traceback" in result.stderr:
@@ -155,22 +221,16 @@ def _assert_import_failure(
     if result.requests:
         raise AssertionError("rejected import contacted the network")
     if tc.is_native:
-        if doc.get("ok") is not False:
-            raise AssertionError("native import failure envelope ok is not false")
-        err = doc.get("error")
-        if not isinstance(err, dict):
-            raise AssertionError("native import failure error is missing")
-        if not isinstance(err.get("code"), str) or not err["code"]:
-            raise AssertionError("native import failure error code is missing")
-        if not isinstance(err.get("message"), str) or not err["message"]:
-            raise AssertionError("native import failure error message is missing")
-        if not result.stderr.strip():
-            raise AssertionError("native import failure wrote no stderr diagnostic")
-        return doc
-    if doc != {"imported": False, "error": REF_IMPORT_FAILED}:
-        raise AssertionError("reference import failure JSON shape mismatch")
-    if result.stderr.strip() != REF_IMPORT_FAILED:
-        raise AssertionError("reference import failure stderr mismatch")
+        message, _code, details = native_failure_parts(doc, details="required")
+        if details != {"imported": False}:
+            raise AssertionError("native import failure details mismatch")
+        if canonical_message(message) != canonical_message(REF_IMPORT_FAILED):
+            raise AssertionError("native import failure message mismatch")
+    else:
+        if doc != {"imported": False, "error": REF_IMPORT_FAILED}:
+            raise AssertionError("reference import failure JSON shape mismatch")
+    if canonical_message(result.stderr.strip()) != canonical_message(REF_IMPORT_FAILED):
+        raise AssertionError("import failure stderr mismatch")
     return doc
 
 
@@ -179,34 +239,39 @@ def _status_fields(tc: TargetCase, result: Result) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise AssertionError("status JSON is not an object")
     if tc.is_native:
-        ok = doc.get("ok")
-        if not isinstance(ok, bool):
-            raise AssertionError("native status envelope lacks boolean ok")
-        error = doc.get("error")
-        if ok:
-            if result.exit_code != 0:
-                raise AssertionError("native status ok=true but exit is nonzero")
+        if doc.get("ok") is True:
+            if set(doc) != {"ok", "data"} or result.exit_code != 0:
+                raise AssertionError("native status success envelope/exit mismatch")
             data = doc.get("data")
             if not isinstance(data, dict):
                 raise AssertionError("native status data is missing")
+            expected_keys = {"valid", "cookies", "renewed", "unattended_login"}
+            if set(data) != expected_keys:
+                raise AssertionError("native status success data fields mismatch")
             fields = data
+            ok = True
             error_message = None
             error_code = None
-        else:
+        elif doc.get("ok") is False:
             if result.exit_code != 1:
                 raise AssertionError("native status failure exit is not 1")
-            if not isinstance(error, dict):
-                raise AssertionError("native status failure lacks error object")
-            error_message = error.get("message")
-            error_code = error.get("code")
-            if not isinstance(error_message, str) or not error_message:
-                raise AssertionError("native status error message is missing")
-            if not isinstance(error_code, str) or not error_code:
-                raise AssertionError("native status error code is missing")
-            fields = {}
-            for candidate in (doc.get("details"), error.get("details"), doc.get("data")):
-                if isinstance(candidate, dict):
-                    fields.update(candidate)
+            error_message, error_code, details = native_failure_parts(
+                doc, details="required"
+            )
+            assert details is not None
+            allowed = {
+                "valid",
+                "cookies",
+                "renewed",
+                "category",
+                "unattended_login",
+            }
+            if not set(details) <= allowed or "valid" not in details:
+                raise AssertionError("native status failure details fields mismatch")
+            fields = details
+            ok = False
+        else:
+            raise AssertionError("native status envelope lacks boolean ok")
     else:
         ok = result.exit_code == 0 and doc.get("valid") is True
         fields = doc
@@ -284,6 +349,104 @@ def _assert_reference_envelope(tc: TargetCase, crypto_secrets: dict[str, str]) -
     return doc
 
 
+def _assert_native_session_envelope(
+    tc: TargetCase,
+    cookies: dict[str, str],
+    secrets: dict[str, str],
+    *,
+    extracted_at_unix: int | None = None,
+) -> dict[str, Any]:
+    path = tc.cookie_file
+    if not path.is_file():
+        raise AssertionError("native session envelope is missing")
+    assert_modes(path, 0o600)
+    doc = read_json_file(path)
+    if not isinstance(doc, dict) or set(doc) != NATIVE_ARTIFACT_KEYS:
+        raise AssertionError("native session envelope keys mismatch")
+    if (
+        doc.get("version") != 1
+        or doc.get("purpose") != "session"
+        or doc.get("origin") != ORIGIN
+        or doc.get("key_source") != "passphrase"
+        or doc.get("kdf") != "pbkdf2-sha256"
+        or doc.get("iterations") != 600_000
+    ):
+        raise AssertionError("native session envelope metadata mismatch")
+    salt, nonce, iterations, origin, sealed = native_envelope_fields(doc)
+    if len(salt) != 16 or len(nonce) != 12 or iterations != 600_000 or origin != ORIGIN:
+        raise AssertionError("native session envelope crypto parameters mismatch")
+    if sealed[-16:] == b"\x00" * 16:
+        raise AssertionError("native session envelope lacks an authenticated tag")
+    plaintext = native_decrypt_document(doc, DEFAULT_PASSPHRASE)
+    if plaintext.get("origin") != ORIGIN or plaintext.get("cookies") != cookies:
+        raise AssertionError("native session envelope plaintext origin/cookies mismatch")
+    if type(plaintext.get("extracted_at_unix")) is not int:
+        raise AssertionError("native session plaintext lacks integer extracted_at_unix")
+    if extracted_at_unix is not None and plaintext["extracted_at_unix"] != extracted_at_unix:
+        raise AssertionError("native session extracted_at_unix mismatch")
+    blob = path.read_bytes()
+    for label, value in secrets.items():
+        if value and value.encode() in blob:
+            raise AssertionError(f"native session envelope exposed secret {label}")
+    return doc
+
+
+def _assert_sealed_session(
+    tc: TargetCase,
+    cookies: dict[str, str],
+    secrets: dict[str, str],
+    *,
+    extracted_at_unix: int | None = None,
+) -> dict[str, Any]:
+    if tc.is_native:
+        return _assert_native_session_envelope(
+            tc, cookies, secrets, extracted_at_unix=extracted_at_unix
+        )
+    envelope = _assert_reference_envelope(tc, secrets)
+    _metadata, secret = reference_decrypt_artifact(tc.cookie_file, DEFAULT_PASSPHRASE)
+    if secret.get("cookies") != cookies:
+        raise AssertionError("sealed reference session cookies mismatch")
+    if secret.get("origin") not in (None, ORIGIN):
+        raise AssertionError("sealed reference session origin mismatch")
+    return envelope
+
+
+def _assert_usage_failure(
+    tc: TargetCase,
+    result: Result,
+    *,
+    json_output: bool,
+    secrets: dict[str, str] | None = None,
+) -> None:
+    if json_output:
+        if result.exit_code != 1:
+            raise AssertionError(f"JSON usage error exited {result.exit_code}, expected 1")
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            if doc != {
+                "ok": False,
+                "error": {"code": "usage", "message": REF_USAGE},
+            }:
+                raise AssertionError("native JSON usage D-06 envelope mismatch")
+        elif doc != {"error": REF_USAGE}:
+            raise AssertionError("reference JSON usage error shape mismatch")
+    else:
+        if result.exit_code != 2:
+            raise AssertionError(f"human usage error exited {result.exit_code}, expected 2")
+        if result.stdout.strip():
+            raise AssertionError("human usage error wrote stdout")
+    stderr = result.stderr.strip()
+    if "Usage:" not in stderr or canonical_message(REF_USAGE) not in canonical_message(stderr):
+        raise AssertionError("usage error stderr lacks Usage or fixed generic sentence")
+    if "Traceback" in result.stdout or "Traceback" in result.stderr:
+        raise AssertionError("usage error leaked a traceback")
+    if secrets is not None:
+        assert_no_secret_text(result.stdout, secrets, "usage stdout")
+        assert_no_secret_text(result.stderr, secrets, "usage stderr")
+    if result.requests:
+        raise AssertionError("usage error contacted the network")
+
+
 def _setup_import(
     tc: TargetCase,
     cookies: dict[str, str],
@@ -293,6 +456,22 @@ def _setup_import(
     result = _run_import(tc, cookies, passphrase=passphrase)
     _assert_import_success(tc, result, cookies, synthetic_secret_map(cookies))
     return result
+
+
+def _make_session_stale(tc: TargetCase, *, days: int = 5) -> None:
+    """Age the stored session metadata without changing its cookies."""
+    if tc.is_native:
+        native_rewrite_session(
+            tc.cookie_file,
+            DEFAULT_PASSPHRASE,
+            extracted_at_unix=int(time.time()) - days * 86400,
+        )
+    else:
+        doc = read_json_file(tc.cookie_file)
+        old = _datetime.datetime.now(_datetime.timezone.utc) - _datetime.timedelta(days=days)
+        doc["extracted_at"] = old.isoformat()
+        tc.cookie_file.write_text(json.dumps(doc), encoding="utf-8")
+        tc.cookie_file.chmod(0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -329,16 +508,10 @@ def status_valid_json(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("fresh status should not report renewal")
     if fields["unattended_login"] != UNATTENDED_OFF:
         raise AssertionError("fresh status unattended_login mismatch")
-    if tc.is_native:
-        if passthrough := fields["fields"].get("error"):
-            raise AssertionError("native success payload carried error")
-    else:
+    if not tc.is_native:
         if fields["doc"].get("valid") is not True or "error" in fields["doc"]:
             raise AssertionError("reference status success JSON shape mismatch")
-    if not tc.is_native:
-        _assert_reference_envelope(tc, secrets)
-    else:
-        assert_no_secret_tree(tc.config, secrets)
+    _assert_sealed_session(tc, cookies, secrets)
     assert_private_tree(tc.config)
     assert_no_tmp_files(tc.config)
     if tc.cookie_file.read_bytes() != before:
@@ -393,14 +566,15 @@ def status_expired_json(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("expired status reported an unexpected renewal category")
     if fields["unattended_login"] != UNATTENDED_OFF:
         raise AssertionError("expired status unattended_login mismatch")
-    if not tc.is_native:
-        if fields["error"] != REF_EXPIRED:
-            raise AssertionError("reference expired status error message mismatch")
-        if REF_EXPIRED not in result.stderr:
-            raise AssertionError("reference expired status stderr missing error")
-    else:
-        if not isinstance(fields["error"], str) or not fields["error"]:
-            raise AssertionError("native expired status error message missing")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_EXPIRED):
+        raise AssertionError("expired status error message mismatch")
+    lines = result.stderr.strip().splitlines()
+    if canonical_message(lines[-1] if lines else "") != canonical_message(
+        f"Error: {REF_EXPIRED}"
+    ):
+        raise AssertionError("expired status stderr mismatch")
+    if any(line.startswith("Error:") for line in lines[:-1]):
+        raise AssertionError("expired status stderr carried multiple error lines")
     if tc.cookie_file.read_bytes() != before:
         raise AssertionError("expired status rewrote cookies")
     return {"requests": len(requests)}
@@ -419,8 +593,13 @@ def status_expired_human(tc: TargetCase) -> dict[str, Any]:
     _assert_status_request_sequence(result, 1)
     if result.stdout.strip():
         raise AssertionError("expired human status wrote stdout")
-    if "Session expired" not in result.stderr:
-        raise AssertionError("expired human status stderr lacks expiration message")
+    lines = result.stderr.strip().splitlines()
+    if canonical_message(lines[-1] if lines else "") != canonical_message(
+        f"Error: {REF_EXPIRED}"
+    ):
+        raise AssertionError("expired human status stderr mismatch")
+    if any(line.startswith("Error:") for line in lines[:-1]):
+        raise AssertionError("expired human status stderr carried multiple error lines")
     return {"requests": 1}
 
 
@@ -440,7 +619,14 @@ def status_no_cookies_json(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("no-cookie status did not report valid=false")
     if fields["unattended_login"] != UNATTENDED_OFF:
         raise AssertionError("no-cookie status unattended_login mismatch")
-    if not tc.is_native:
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("no-cookie status error message mismatch")
+    if canonical_message(result.stderr.strip()) != canonical_message(f"Error: {REF_NO_COOKIES}"):
+        raise AssertionError("no-cookie status stderr mismatch")
+    if tc.is_native:
+        if fields["error_code"] is not None and fields["error_code"] != "session_expired":
+            raise AssertionError("native no-cookie status error code mismatch")
+    else:
         expected = {
             "valid": False,
             "unattended_login": UNATTENDED_OFF,
@@ -448,15 +634,10 @@ def status_no_cookies_json(tc: TargetCase) -> dict[str, Any]:
         }
         if fields["doc"] != expected:
             raise AssertionError("reference no-cookie status JSON mismatch")
-        if result.stderr.strip() != f"Error: {REF_NO_COOKIES}":
-            raise AssertionError("reference no-cookie status stderr mismatch")
-        if tc.config.exists():
-            raise AssertionError("reference status created a config directory")
-    else:
-        if not isinstance(fields["error"], str) or not fields["error"]:
-            raise AssertionError("native no-cookie status error message missing")
-        if tc.cookie_file.exists():
-            raise AssertionError("native no-cookie status created session state")
+    if tc.config.exists():
+        raise AssertionError("no-cookie status created a config directory")
+    if tc.cookie_file.exists():
+        raise AssertionError("no-cookie status created session state")
     return {"requests": 0}
 
 
@@ -473,8 +654,8 @@ def status_no_cookies_human(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("no-cookie human status contacted the network")
     if result.stdout.strip():
         raise AssertionError("no-cookie human status wrote stdout")
-    if "No cookies found" not in result.stderr:
-        raise AssertionError("no-cookie human status stderr lacks message")
+    if canonical_message(result.stderr.strip()) != canonical_message(f"Error: {REF_NO_COOKIES}"):
+        raise AssertionError("no-cookie human status stderr mismatch")
     return {"requests": 0}
 
 
@@ -498,8 +679,8 @@ def status_transport_failure_json(tc: TargetCase) -> dict[str, Any]:
     for request in result.requests:
         if request.method != "GET" or request.path != WHOAMI_PATH or request.canonical_origin != ORIGIN:
             raise AssertionError("transport-failure status made an unexpected request")
-    if not tc.is_native and len(result.requests) != 1:
-        raise AssertionError(f"reference request count mismatch: {len(result.requests)}")
+    if len(result.requests) != 1:
+        raise AssertionError(f"transport-failure request count mismatch: {len(result.requests)}")
     fields = _status_fields(tc, result)
     if fields["ok"] or fields["valid"] is not False:
         raise AssertionError("transport failure did not report valid=false")
@@ -507,25 +688,24 @@ def status_transport_failure_json(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("transport failure lost renewal fields")
     if fields["unattended_login"] != UNATTENDED_OFF:
         raise AssertionError("transport failure lost unattended_login")
-    if not tc.is_native:
-        if fields["error"] != REF_UNEXPECTED_REDIRECT:
-            raise AssertionError("reference transport failure error message mismatch")
-        if "cookies" in fields["doc"]:
-            raise AssertionError("reference transport failure unexpectedly included cookies")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_UNEXPECTED_REDIRECT):
+        raise AssertionError("transport failure error message mismatch")
+    if canonical_message(result.stderr.strip()) != canonical_message(
+        f"Error: {REF_UNEXPECTED_REDIRECT}"
+    ):
+        raise AssertionError("transport failure stderr mismatch")
+    if "cookies" in fields["fields"]:
+        raise AssertionError("transport failure unexpectedly included cookies")
     return {"requests": len(result.requests)}
 
 
-@case("AUTH01-status-stale-human", "status stale cookie age warning (human)", "AUTH-01", "AUTH-20", native_supported=False, native_note="native session metadata layout pending fixture")
+@case("AUTH01-status-stale-human", "status stale cookie age warning (human)", "AUTH-01", "AUTH-20")
 def status_stale_human(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("G1")
     secrets = synthetic_secret_map(cookies)
     tc.fixture.reset(whoami_scenario(cookies))
     _setup_import(tc, cookies)
-    doc = read_json_file(tc.cookie_file)
-    old = _datetime.datetime.now(_datetime.timezone.utc) - _datetime.timedelta(days=5)
-    doc["extracted_at"] = old.isoformat()
-    tc.cookie_file.write_text(json.dumps(doc), encoding="utf-8")
-    tc.cookie_file.chmod(0o600)
+    _make_session_stale(tc, days=5)
     result = tc.run(["auth", "status"])
     if result.exit_code != 0:
         raise AssertionError(f"stale human status exited {result.exit_code}")
@@ -540,17 +720,13 @@ def status_stale_human(tc: TargetCase) -> dict[str, Any]:
     return {"warning": True}
 
 
-@case("AUTH01-status-stale-json-silent", "status stale cookies JSON emits no warning", "AUTH-01", "AUTH-20", native_supported=False, native_note="native session metadata layout pending fixture")
+@case("AUTH01-status-stale-json-silent", "status stale cookies JSON emits no warning", "AUTH-01", "AUTH-20")
 def status_stale_json_silent(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("G2")
     secrets = synthetic_secret_map(cookies)
     tc.fixture.reset(whoami_scenario(cookies))
     _setup_import(tc, cookies)
-    doc = read_json_file(tc.cookie_file)
-    old = _datetime.datetime.now(_datetime.timezone.utc) - _datetime.timedelta(days=5)
-    doc["extracted_at"] = old.isoformat()
-    tc.cookie_file.write_text(json.dumps(doc), encoding="utf-8")
-    tc.cookie_file.chmod(0o600)
+    _make_session_stale(tc, days=5)
     result = tc.run(["auth", "status", "--json"])
     if result.exit_code != 0:
         raise AssertionError(f"stale JSON status exited {result.exit_code}")
@@ -561,17 +737,28 @@ def status_stale_json_silent(tc: TargetCase) -> dict[str, Any]:
     return {"requests": 1}
 
 
-@case("AUTH20-status-untrusted-metadata", "status ignores untrusted cookie metadata", "AUTH-20", native_supported=False, native_note="native session metadata layout pending fixture")
+@case("AUTH20-status-untrusted-metadata", "status ignores untrusted cookie metadata", "AUTH-20")
 def status_untrusted_metadata(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("M1")
     secrets = synthetic_secret_map(cookies, {"metadata": "SENTINEL-META-VALUE-771"})
     tc.fixture.reset(whoami_scenario(cookies))
     _setup_import(tc, cookies)
-    doc = read_json_file(tc.cookie_file)
-    doc["extracted_at"] = "not-a-timestamp"
-    doc["unexpected_metadata"] = secrets["metadata"]
-    tc.cookie_file.write_text(json.dumps(doc), encoding="utf-8")
-    tc.cookie_file.chmod(0o600)
+    if tc.is_native:
+        native_rewrite_artifact(
+            tc.cookie_file,
+            DEFAULT_PASSPHRASE,
+            lambda plain: plain.__setitem__("unexpected_metadata", secrets["metadata"]),
+        )
+        doc = read_json_file(tc.cookie_file)
+        doc["unexpected_metadata"] = secrets["metadata"]
+        tc.cookie_file.write_text(json.dumps(doc), encoding="utf-8")
+        tc.cookie_file.chmod(0o600)
+    else:
+        doc = read_json_file(tc.cookie_file)
+        doc["extracted_at"] = "not-a-timestamp"
+        doc["unexpected_metadata"] = secrets["metadata"]
+        tc.cookie_file.write_text(json.dumps(doc), encoding="utf-8")
+        tc.cookie_file.chmod(0o600)
     result = tc.run(["auth", "status", "--json"])
     if result.exit_code != 0:
         raise AssertionError(f"untrusted-metadata status exited {result.exit_code}")
@@ -602,8 +789,7 @@ def import_valid_json(tc: TargetCase) -> dict[str, Any]:
     assert_no_secret_tree(tc.config, secrets)
     assert_private_tree(tc.config)
     assert_no_tmp_files(tc.config)
-    if not tc.is_native:
-        _assert_reference_envelope(tc, secrets)
+    _assert_sealed_session(tc, cookies, secrets)
     # A real status call must decrypt the imported state and probe whoami.
     status = tc.run(["auth", "status", "--json"])
     if status.exit_code != 0:
@@ -635,7 +821,13 @@ def import_valid_human(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("human import did not confirm sealed session")
     if not tc.cookie_file.is_file():
         raise AssertionError("human import did not write sealed state")
+    if tc.config.stat().st_mode & 0o777 != 0o700:
+        raise AssertionError("human import did not create a 0700 config directory")
+    assert_modes(tc.cookie_file, 0o600)
     assert_no_secret_tree(tc.config, secrets)
+    assert_private_tree(tc.config)
+    assert_no_tmp_files(tc.config)
+    _assert_sealed_session(tc, cookies, secrets)
     return {"requests": 0}
 
 
@@ -773,25 +965,14 @@ def import_usage_site_json(tc: TargetCase) -> dict[str, Any]:
         ["auth", "import-session", "--site", "lighthouse", "--json"],
         stdin=_import_document(cookies),
     )
-    if result.exit_code != 1:
-        raise AssertionError(f"JSON usage error exited {result.exit_code}, expected 1")
-    doc = parse_json_document(result.stdout)
+    _assert_usage_failure(tc, result, json_output=True, secrets=secrets)
     _assert_no_secret_result(result, secrets)
     if "lighthouse" in result.stdout or "lighthouse" in result.stderr:
         raise AssertionError("JSON usage error echoed the rejected value")
-    if tc.is_native:
-        if not isinstance(doc, dict) or doc.get("ok") is not False:
-            raise AssertionError("native usage error envelope mismatch")
-        err = doc.get("error")
-        if not isinstance(err, dict) or not isinstance(err.get("code"), str) or not isinstance(err.get("message"), str):
-            raise AssertionError("native usage error lacks error object")
-    else:
-        if doc != {"error": REF_USAGE}:
-            raise AssertionError("reference JSON usage error shape mismatch")
-        if "Invalid command arguments" not in result.stderr:
-            raise AssertionError("reference usage stderr lacks generic message")
     if tc.cookie_file.exists() or result.requests:
         raise AssertionError("usage failure wrote state or contacted network")
+    if tc.config.exists():
+        raise AssertionError("JSON usage failure created a config directory")
     return {"exit": 1}
 
 
@@ -804,17 +985,14 @@ def import_usage_site_human(tc: TargetCase) -> dict[str, Any]:
         ["auth", "import-session", "--site", "lighthouse"],
         stdin=_import_document(cookies),
     )
-    if result.exit_code != 2:
-        raise AssertionError(f"human usage error exited {result.exit_code}, expected 2")
+    _assert_usage_failure(tc, result, json_output=False, secrets=secrets)
     _assert_no_secret_result(result, secrets)
-    if result.stdout.strip():
-        raise AssertionError("human usage error wrote stdout")
-    if "lighthouse" in result.stderr:
+    if "lighthouse" in result.stdout or "lighthouse" in result.stderr:
         raise AssertionError("human usage error echoed the rejected value")
-    if "Invalid command arguments" not in result.stderr:
-        raise AssertionError("human usage stderr lacks generic message")
     if tc.cookie_file.exists() or result.requests:
         raise AssertionError("usage failure wrote state or contacted network")
+    if tc.config.exists():
+        raise AssertionError("human usage failure created a config directory")
     return {"exit": 2}
 
 
@@ -830,7 +1008,7 @@ def import_rejects_tty(tc: TargetCase) -> dict[str, Any]:
     return {"rejected": True}
 
 
-@case("AUTH17-import-lock-waits", "built-in import waits on the sign-in lock", "AUTH-17", "AUTH-23", native_supported=False, native_note="native lock filename to confirm from fixture")
+@case("AUTH17-import-lock-waits", "built-in import waits on the sign-in lock", "AUTH-17", "AUTH-23")
 def import_lock_waits(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("L1")
     secrets = synthetic_secret_map(cookies)
@@ -843,25 +1021,27 @@ def import_lock_waits(tc: TargetCase) -> dict[str, Any]:
         proc, mark, started = tc.start_import_waiting(
             ["auth", "import-session", "--json"], stdin_path
         )
-        try:
-            time.sleep(0.6)
-            if proc.poll() is not None:
-                raise AssertionError("import did not wait for the held sign-in lock")
-            if tc.cookie_file.exists():
-                raise AssertionError("import wrote cookies while the sign-in lock was held")
-        finally:
-            pass
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            raise AssertionError("import did not wait for the held sign-in lock")
+        if tc.cookie_file.exists():
+            raise AssertionError("import wrote cookies while the sign-in lock was held")
         # Exiting the context releases the flock; the waiting import completes.
-        pass
     result = tc.finish_waiting(proc, mark, started, ["auth", "import-session", "--json"])
     _assert_import_success(tc, result, cookies, secrets)
     if not tc.lock_file.exists():
         raise AssertionError("sign-in lock file was not left in place")
     assert_modes(tc.lock_file, 0o600)
-    return {"waited": True}
+    if not tc.cookie_file.is_file():
+        raise AssertionError("import did not write the session after lock release")
+    _assert_sealed_session(tc, cookies, secrets)
+    assert_private_tree(tc.config)
+    assert_no_tmp_files(tc.config)
+    assert_no_secret_tree(tc.config, secrets)
+    return {"waited": True, "lock_enforced": True}
 
 
-@case("AUTH17-import-lock-symlink", "import rejects a symlinked lock target", "AUTH-17", "AUTH-19", "AUTH-23", native_supported=False, native_note="native lock filename to confirm from fixture")
+@case("AUTH17-import-lock-symlink", "import rejects a symlinked lock target", "AUTH-17", "AUTH-19", "AUTH-23")
 def import_lock_symlink(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("L2")
     secrets = synthetic_secret_map(cookies, {"outside": "SENTINEL-OUTSIDE-LOCK-55"})
@@ -880,67 +1060,70 @@ def import_lock_symlink(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("lock symlink was replaced")
     if tc.cookie_file.exists():
         raise AssertionError("symlinked lock still allowed cookie write")
-    return {"rejected": True}
+    return {"rejected": True, "lock_enforced": True}
 
 
-@case("AUTH17-import-override-no-wait", "override import does not wait for built-in sign-in lock", "AUTH-17", "AUTH-25", native_supported=False, native_note="override connection is reference-only")
+@case("AUTH17-import-override-no-wait", "foreign-origin import rejects before waiting on held sign-in lock", "AUTH-17", "AUTH-25")
 def import_override_no_wait(tc: TargetCase) -> dict[str, Any]:
-    if tc.is_native:
-        raise AssertionError("override connection is not a native seam")
     override_origin = "https://sandbox.invalid"
     cookies = synthetic_cookies("V1")
     secrets = synthetic_secret_map(cookies)
     tc.fixture.reset(whoami_scenario(cookies))
     tc.config.mkdir(mode=0o700, parents=True, exist_ok=True)
-    override_dir = tc.root / "override-config"
-    override_dir.mkdir(mode=0o700)
     document = json.dumps({"origin": override_origin, "cookies": cookies})
     with hold_flock(tc.lock_file):
         started = time.monotonic()
         result = tc.run(
             ["auth", "import-session", "--json"],
             stdin=document,
-            override_origin=override_origin,
-            override_cookie_dir=override_dir,
             timeout=10,
         )
         elapsed = time.monotonic() - started
-    _assert_import_success(tc, result, cookies, secrets)
+    _assert_import_failure(tc, result, secrets)
     if elapsed > 6:
-        raise AssertionError("override import waited for the built-in sign-in lock")
-    sealed = override_dir / "cookies.json"
-    if not sealed.is_file():
-        raise AssertionError("override import did not seal into its own cookie directory")
-    assert_no_secret_tree(override_dir, secrets)
-    return {"elapsed": round(elapsed, 2)}
+        raise AssertionError("validation failure waited for the held sign-in lock")
+    if tc.cookie_file.exists():
+        raise AssertionError("foreign-origin import wrote sealed state")
+    if not tc.lock_file.is_file():
+        raise AssertionError("sign-in lock file disappeared")
+    assert_modes(tc.lock_file, 0o600)
+    return {"elapsed": round(elapsed, 2), "rejected": True}
 
 
-@case("AUTH17-origin-artifact-isolation", "foreign-origin sealed artifact is not used by built-in session", "AUTH-17", "AUTH-25", native_supported=False, native_note="foreign sealed artifact requires reference-only override seam")
+@case("AUTH17-origin-artifact-isolation", "foreign-origin sealed artifact is not used by built-in session", "AUTH-17", "AUTH-25")
 def origin_artifact_isolation(tc: TargetCase) -> dict[str, Any]:
-    if tc.is_native:
-        raise AssertionError("override connection is not a native seam")
     override_origin = "https://sandbox.invalid"
     cookies = synthetic_cookies("F1")
     secrets = synthetic_secret_map(cookies)
     tc.fixture.reset(whoami_scenario(cookies))
     tc.config.mkdir(mode=0o700, parents=True, exist_ok=True)
-    override_dir = tc.root / "override-config"
-    override_dir.mkdir(mode=0o700)
-    document = json.dumps({"origin": override_origin, "cookies": cookies})
-    result = tc.run(
-        ["auth", "import-session", "--json"],
-        stdin=document,
-        override_origin=override_origin,
-        override_cookie_dir=override_dir,
-    )
-    _assert_import_success(tc, result, cookies, secrets)
-    foreign_file = override_dir / "cookies.json"
-    if not foreign_file.is_file():
-        raise AssertionError("override import did not seal cookies")
-    # Copy the genuinely sealed foreign-origin artifact into the built-in path.
-    tc.cookie_file.parent.mkdir(mode=0o700, exist_ok=True)
-    tc.cookie_file.write_bytes(foreign_file.read_bytes())
-    tc.cookie_file.chmod(0o600)
+    if tc.is_native:
+        # No runtime origin override exists natively; seal a structurally valid
+        # foreign-origin envelope at the built-in path and require rejection.
+        native_write_session_envelope(
+            tc.cookie_file,
+            origin=override_origin,
+            cookies=cookies,
+            passphrase=DEFAULT_PASSPHRASE,
+        )
+    else:
+        override_dir = tc.root / "override-config"
+        override_dir.mkdir(mode=0o700)
+        document = json.dumps({"origin": override_origin, "cookies": cookies})
+        result = tc.run(
+            ["auth", "import-session", "--json"],
+            stdin=document,
+            override_origin=override_origin,
+            override_cookie_dir=override_dir,
+        )
+        _assert_import_success(tc, result, cookies, secrets)
+        foreign_file = override_dir / "cookies.json"
+        if not foreign_file.is_file():
+            raise AssertionError("override import did not seal cookies")
+        # Copy the genuinely sealed foreign-origin artifact into the built-in path.
+        tc.cookie_file.parent.mkdir(mode=0o700, exist_ok=True)
+        tc.cookie_file.write_bytes(foreign_file.read_bytes())
+        tc.cookie_file.chmod(0o600)
     status = tc.run(["auth", "status", "--json"])
     if status.exit_code != 1:
         raise AssertionError("foreign-origin artifact was accepted as a built-in session")
@@ -950,6 +1133,19 @@ def origin_artifact_isolation(tc: TargetCase) -> dict[str, Any]:
     fields = _status_fields(tc, status)
     if fields["valid"] is not False:
         raise AssertionError("foreign-origin artifact did not fail closed")
+    if fields["unattended_login"] != UNATTENDED_OFF:
+        raise AssertionError("foreign-origin artifact unattended_login mismatch")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("foreign-origin artifact error message mismatch")
+    if "cookies" in fields["fields"]:
+        raise AssertionError("foreign-origin artifact unexpectedly reported cookies")
+    lines = status.stderr.strip().splitlines()
+    if canonical_message(lines[-1] if lines else "") != canonical_message(
+        f"Error: {REF_NO_COOKIES}"
+    ):
+        raise AssertionError("foreign-origin artifact stderr mismatch")
+    if any(not line.startswith("Warning:") for line in lines[:-1]):
+        raise AssertionError("foreign-origin artifact emitted unexpected diagnostics")
     if not tc.is_native:
         expected = {
             "valid": False,
@@ -994,15 +1190,22 @@ def status_wrong_passphrase(tc: TargetCase) -> dict[str, Any]:
     if wrong.requests:
         raise AssertionError("wrong-passphrase status contacted the network")
     fields = _status_fields(tc, wrong)
-    if fields["valid"] is not False:
-        raise AssertionError("wrong passphrase reported a valid session")
+    if fields["valid"] is not False or fields["unattended_login"] != UNATTENDED_OFF:
+        raise AssertionError("wrong passphrase did not fail closed as no cookies")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("wrong passphrase error message mismatch")
     if tc.cookie_file.read_bytes() != before:
         raise AssertionError("wrong passphrase modified sealed cookies")
+    lines = wrong.stderr.strip().splitlines()
+    if len(lines) < 2 or any(not line.startswith("Warning:") for line in lines[:-1]):
+        raise AssertionError("wrong passphrase stderr lacks a warning before the error")
+    if canonical_message(lines[-1]) != canonical_message(f"Error: {REF_NO_COOKIES}"):
+        raise AssertionError("wrong passphrase stderr error line mismatch")
     if not tc.is_native:
-        if "could not be unlocked" not in wrong.stderr:
+        if "could not be unlocked" not in "\n".join(lines[:-1]):
             raise AssertionError("reference wrong-passphrase stderr lacks unlock warning")
-        if "No cookies found" not in wrong.stdout:
-            raise AssertionError("reference wrong-passphrase did not report no cookies")
+        if fields["doc"].get("error") != REF_NO_COOKIES:
+            raise AssertionError("reference wrong-passphrase JSON lacked fixed no-cookies error")
     # Correct passphrase still works afterwards (recorded provider survives env).
     tc.fixture.reset(whoami_scenario(cookies))
     good = tc.run(["auth", "status", "--json"], passphrase="correct-passphrase")
@@ -1010,6 +1213,9 @@ def status_wrong_passphrase(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError(f"correct-passphrase status exited {good.exit_code}")
     _assert_no_secret_result(good, secrets)
     _assert_status_request_sequence(good, 1)
+    good_fields = _status_fields(tc, good)
+    if not good_fields["ok"] or good_fields["valid"] is not True:
+        raise AssertionError("correct-passphrase status did not report valid=true")
     return {"wrong_requests": 0, "good_requests": 1}
 
 
@@ -1026,13 +1232,66 @@ def import_no_key_source(tc: TargetCase) -> dict[str, Any]:
     return {"rejected": True}
 
 
-@case("AUTH18-import-kdf-envelope", "import seals v2 passphrase envelope with fresh salt", "AUTH-18", "AUTH-17", native_supported=False, native_note="reference envelope fields are format-specific")
+@case("AUTH18-import-kdf-envelope", "import seals v2 passphrase envelope with fresh salt", "AUTH-18", "AUTH-17")
 def import_kdf_envelope(tc: TargetCase) -> dict[str, Any]:
     first = synthetic_cookies("K2")
     second = synthetic_cookies("K3")
     secrets = synthetic_secret_map({**first, **second})
     tc.fixture.reset(whoami_scenario(first))
     _setup_import(tc, first)
+    if tc.is_native:
+        doc1 = read_json_file(tc.cookie_file)
+        expected_keys = {
+            "version",
+            "purpose",
+            "origin",
+            "key_source",
+            "kdf",
+            "iterations",
+            "salt",
+            "nonce",
+            "ciphertext",
+        }
+        if set(doc1) != expected_keys:
+            raise AssertionError("native session envelope keys changed unexpectedly")
+        if (
+            doc1["version"] != 1
+            or doc1["purpose"] != "session"
+            or doc1["key_source"] != "passphrase"
+            or doc1["kdf"] != "pbkdf2-sha256"
+            or doc1["iterations"] != 600_000
+        ):
+            raise AssertionError("native session envelope metadata mismatch")
+        salt1, nonce1, iterations1, origin1, sealed1 = native_envelope_fields(doc1)
+        if salt1 == nonce1 or len(salt1) != 16 or len(nonce1) != 12 or iterations1 != 600_000:
+            raise AssertionError("native KDF parameters are not the expected sizes")
+        if origin1 != ORIGIN:
+            raise AssertionError("native session envelope origin is not bound to the imported origin")
+        if sealed1[-16:] == b"\x00" * 16:
+            raise AssertionError("native session envelope lacks a GCM tag")
+        plain1 = native_decrypt_document(doc1, DEFAULT_PASSPHRASE)
+        if plain1.get("origin") != ORIGIN or plain1.get("cookies") != first:
+            raise AssertionError("native session plaintext origin/cookies mismatch")
+        if not isinstance(plain1.get("extracted_at_unix"), int):
+            raise AssertionError("native session lacks extracted_at_unix")
+        contents1 = tc.cookie_file.read_bytes()
+        assert_no_secret_tree(tc.config, synthetic_secret_map(first))
+        tc.fixture.reset(whoami_scenario(second))
+        _setup_import(tc, second)
+        doc2 = read_json_file(tc.cookie_file)
+        salt2, nonce2, _, origin2, sealed2 = native_envelope_fields(doc2)
+        contents2 = tc.cookie_file.read_bytes()
+        if salt2 == salt1:
+            raise AssertionError("native import reused the same KDF salt")
+        if nonce2 == nonce1 or sealed2 == sealed1 or origin2 != ORIGIN:
+            raise AssertionError("native import did not reseal with fresh nonce/ciphertext")
+        if contents1 == contents2:
+            raise AssertionError("native import did not reseal with a fresh envelope")
+        plain2 = native_decrypt_document(doc2, DEFAULT_PASSPHRASE)
+        if plain2.get("cookies") != second:
+            raise AssertionError("native replacement envelope decrypts to the wrong cookies")
+        assert_no_secret_tree(tc.config, secrets)
+        return {"fresh_salt": True}
     envelope1 = _assert_reference_envelope(tc, synthetic_secret_map(first))
     contents1 = tc.cookie_file.read_bytes()
     tc.fixture.reset(whoami_scenario(second))
@@ -1047,7 +1306,7 @@ def import_kdf_envelope(tc: TargetCase) -> dict[str, Any]:
     return {"fresh_salt": True}
 
 
-@case("AUTH18-corrupt-envelope-status", "corrupt sealed envelope fails safe on status", "AUTH-18", "AUTH-19", native_supported=False, native_note="native envelope ciphertext field layout pending fixture")
+@case("AUTH18-corrupt-envelope-status", "corrupt sealed envelope fails safe on status", "AUTH-18", "AUTH-19")
 def status_corrupt_envelope(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("X1")
     secrets = synthetic_secret_map(cookies)
@@ -1069,23 +1328,31 @@ def status_corrupt_envelope(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("corrupt-envelope status contacted the network")
     if tc.cookie_file.read_bytes() != before:
         raise AssertionError("corrupt-envelope status modified sealed file")
-    if "could not be unlocked" not in result.stderr:
+    fields = _status_fields(tc, result)
+    if fields["valid"] is not False or fields["unattended_login"] != UNATTENDED_OFF:
+        raise AssertionError("corrupt envelope did not fail closed as no cookies")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("corrupt envelope error message mismatch")
+    lines = result.stderr.strip().splitlines()
+    if len(lines) < 2 or any(not line.startswith("Warning:") for line in lines[:-1]):
+        raise AssertionError("corrupt-envelope status stderr lacks warning before error")
+    if canonical_message(lines[-1]) != canonical_message(f"Error: {REF_NO_COOKIES}"):
+        raise AssertionError("corrupt-envelope status stderr error line mismatch")
+    if not tc.is_native and "could not be unlocked" not in "\n".join(lines[:-1]):
         raise AssertionError("corrupt-envelope status lacks sanitized unlock warning")
     return {"requests": 0}
 
 
-@case("AUTH18-unsupported-kdf-iterations", "unsupported KDF iteration count is rejected safely", "AUTH-18", "AUTH-19", native_supported=False, native_note="native envelope KDF field layout pending fixture")
+@case("AUTH18-unsupported-kdf-iterations", "unsupported KDF iteration count is rejected safely", "AUTH-18", "AUTH-19")
 def status_bad_kdf_iterations(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("X2")
     secrets = synthetic_secret_map(cookies)
+    field = "iterations" if tc.is_native else "kdf_iterations"
     tc.fixture.reset(whoami_scenario(cookies))
     _setup_import(tc, cookies)
     for bad_value in (10, 999_999_999, "600000", True):
         doc = read_json_file(tc.cookie_file)
-        if bad_value == 10:
-            # start from the original valid envelope for each variant
-            pass
-        doc["kdf_iterations"] = bad_value
+        doc[field] = bad_value
         tc.cookie_file.write_text(json.dumps(doc, indent=2), encoding="utf-8")
         tc.cookie_file.chmod(0o600)
         before = tc.cookie_file.read_bytes()
@@ -1098,7 +1365,17 @@ def status_bad_kdf_iterations(tc: TargetCase) -> dict[str, Any]:
             raise AssertionError("bad-iterations status contacted the network")
         if tc.cookie_file.read_bytes() != before:
             raise AssertionError("bad-iterations status modified sealed file")
-        if "could not be unlocked" not in result.stderr:
+        fields = _status_fields(tc, result)
+        if fields["valid"] is not False or fields["unattended_login"] != UNATTENDED_OFF:
+            raise AssertionError("bad-iterations status did not fail closed as no cookies")
+        if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+            raise AssertionError("bad-iterations status error message mismatch")
+        lines = result.stderr.strip().splitlines()
+        if len(lines) < 2 or any(not line.startswith("Warning:") for line in lines[:-1]):
+            raise AssertionError("bad-iterations status stderr lacks warning before error")
+        if canonical_message(lines[-1]) != canonical_message(f"Error: {REF_NO_COOKIES}"):
+            raise AssertionError("bad-iterations status stderr error line mismatch")
+        if not tc.is_native and "could not be unlocked" not in "\n".join(lines[:-1]):
             raise AssertionError("bad-iterations status lacks unlock warning")
         # restore a valid envelope for the next variant by re-importing
         tc.fixture.reset(whoami_scenario(cookies))
@@ -1134,16 +1411,21 @@ def config_dir_symlink(tc: TargetCase) -> dict[str, Any]:
     fields = _status_fields(tc, result)
     if fields["valid"] is not False:
         raise AssertionError("symlinked config did not fail closed")
+    expected_unattended = {"configured": False, "blocked": True}
+    if fields["unattended_login"] != expected_unattended:
+        raise AssertionError("symlinked config unattended_login mismatch")
+    if canonical_message(fields["error"] or "") != canonical_message("Command failed."):
+        raise AssertionError("symlinked config error message mismatch")
+    if canonical_message(result.stderr.strip()) != canonical_message("Error: Command failed."):
+        raise AssertionError("symlinked config stderr mismatch")
     if not tc.is_native:
         expected = {
             "valid": False,
-            "unattended_login": {"configured": False, "blocked": True},
+            "unattended_login": expected_unattended,
             "error": "Command failed.",
         }
         if fields["doc"] != expected:
             raise AssertionError("reference symlinked config error shape mismatch")
-        if result.stderr.strip() != "Error: Command failed.":
-            raise AssertionError("reference symlinked config stderr mismatch")
     if target_cookie.read_bytes() != before:
         raise AssertionError("symlinked config directory target was modified")
     if not tc.config.is_symlink():
@@ -1171,10 +1453,33 @@ def cookie_file_symlink_status(tc: TargetCase) -> dict[str, Any]:
     _assert_no_secret_result(result, secrets)
     if result.requests:
         raise AssertionError("symlinked cookie status contacted the network")
+    fields = _status_fields(tc, result)
+    if fields["ok"] or fields["valid"] is not False:
+        raise AssertionError("symlinked cookie status did not fail closed")
+    if fields["unattended_login"] != UNATTENDED_OFF:
+        raise AssertionError("symlinked cookie status unattended_login mismatch")
+    if canonical_message(fields["error"] or "") not in {
+        canonical_message(REF_NO_COOKIES),
+        canonical_message("Command failed."),
+    }:
+        raise AssertionError("symlinked cookie status error message mismatch")
+    lines = result.stderr.strip().splitlines()
+    if not lines or canonical_message(lines[-1]) != canonical_message(
+        f"Error: {fields['error']}"
+    ):
+        raise AssertionError("symlinked cookie status stderr error line mismatch")
+    if any(not line.startswith("Warning:") for line in lines[:-1]):
+        raise AssertionError("symlinked cookie status emitted unexpected diagnostics")
     if outside.read_bytes() != before:
         raise AssertionError("symlink target was modified")
     if not tc.cookie_file.is_symlink():
         raise AssertionError("cookie symlink was replaced")
+    if not tc.is_native and fields["doc"] != {
+        "valid": False,
+        "unattended_login": UNATTENDED_OFF,
+        "error": "Command failed.",
+    }:
+        raise AssertionError("reference symlinked cookie error shape mismatch")
     return {"rejected": True}
 
 
@@ -1233,8 +1538,17 @@ def malformed_cookie_file(tc: TargetCase) -> dict[str, Any]:
     if tc.cookie_file.read_bytes() != before:
         raise AssertionError("malformed cookie file was modified")
     fields = _status_fields(tc, result)
-    if fields["valid"] is not False:
-        raise AssertionError("malformed cookie file did not fail closed")
+    if fields["valid"] is not False or fields["unattended_login"] != UNATTENDED_OFF:
+        raise AssertionError("malformed cookie file did not fail closed as no cookies")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("malformed cookie file error message mismatch")
+    lines = result.stderr.strip().splitlines()
+    if not lines or canonical_message(lines[-1]) != canonical_message(
+        f"Error: {REF_NO_COOKIES}"
+    ):
+        raise AssertionError("malformed cookie file stderr error line mismatch")
+    if any(not line.startswith("Warning:") for line in lines[:-1]):
+        raise AssertionError("malformed cookie file emitted unexpected diagnostics")
     return {"requests": 0}
 
 
@@ -1255,13 +1569,14 @@ def import_loose_perms_normalized(tc: TargetCase) -> dict[str, Any]:
     return {"private": True}
 
 
-@case("AUTH19-legacy-plaintext-upgrade", "normal status upgrades legacy plaintext cookies sealed", "AUTH-19", "AUTH-20", native_supported=False, native_note="legacy plaintext policy in new CLI needs fixture confirmation")
+@case("AUTH19-legacy-plaintext-upgrade", "normal status upgrades legacy plaintext cookies sealed", "AUTH-19", "AUTH-20")
 def legacy_plaintext_upgrade(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("L3")
     secrets = synthetic_secret_map(cookies)
     tc.fixture.reset(whoami_scenario(cookies))
     tc.config.mkdir(mode=0o700, parents=True, exist_ok=True)
-    old = (_datetime.datetime.now(_datetime.timezone.utc) - _datetime.timedelta(days=2)).isoformat()
+    old_dt = _datetime.datetime.now(_datetime.timezone.utc) - _datetime.timedelta(days=2)
+    old = old_dt.isoformat()
     legacy = {"cookies": cookies, "extracted_at": old}
     tc.cookie_file.write_text(json.dumps(legacy), encoding="utf-8")
     tc.cookie_file.chmod(0o600)
@@ -1269,17 +1584,31 @@ def legacy_plaintext_upgrade(tc: TargetCase) -> dict[str, Any]:
     if result.exit_code != 0:
         raise AssertionError(f"legacy upgrade status exited {result.exit_code}")
     _assert_no_secret_result(result, secrets)
-    _assert_status_request_sequence(result, 1)
+    requests = _assert_status_request_sequence(result, 1)
+    if requests[0].cookies != cookies:
+        raise AssertionError("legacy upgrade probe did not use the legacy cookies")
+    fields = _status_fields(tc, result)
+    if not fields["ok"] or fields["valid"] is not True:
+        raise AssertionError("legacy upgrade status did not report valid=true")
     if tc.cookie_file.read_text(encoding="utf-8").find('"ciphertext"') < 0:
         raise AssertionError("legacy plaintext cookies were not upgraded to a sealed envelope")
+    assert_modes(tc.cookie_file, 0o600)
+    assert_private_tree(tc.config)
+    assert_no_tmp_files(tc.config)
     assert_no_secret_tree(tc.config, secrets)
-    doc = _assert_reference_envelope(tc, secrets)
-    if doc["extracted_at"] != old:
-        raise AssertionError("legacy extracted_at was not preserved during upgrade")
+    if tc.is_native:
+        _assert_sealed_session(
+            tc, cookies, secrets, extracted_at_unix=int(old_dt.timestamp())
+        )
+    else:
+        doc = _assert_reference_envelope(tc, secrets)
+        if doc["extracted_at"] != old:
+            raise AssertionError("legacy extracted_at was not preserved during upgrade")
+        _assert_sealed_session(tc, cookies, secrets)
     return {"upgraded": True}
 
 
-@case("AUTH19-legacy-no-key-unchanged", "legacy plaintext is not used or rewritten without a key source", "AUTH-19", "AUTH-18", native_supported=False, native_note="legacy plaintext policy in new CLI needs fixture confirmation")
+@case("AUTH19-legacy-no-key-unchanged", "legacy plaintext is not used or rewritten without a key source", "AUTH-19", "AUTH-18")
 def legacy_no_key_unchanged(tc: TargetCase) -> dict[str, Any]:
     cookies = synthetic_cookies("L4")
     secrets = synthetic_secret_map(cookies)
@@ -1297,8 +1626,18 @@ def legacy_no_key_unchanged(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("legacy no-key status contacted the network")
     if tc.cookie_file.read_bytes() != before:
         raise AssertionError("legacy file was modified without key source")
-    if "legacy plaintext cookies were not used" not in result.stderr:
-        raise AssertionError("legacy no-key stderr lacks sanitized warning")
+    fields = _status_fields(tc, result)
+    if fields["valid"] is not False or fields["unattended_login"] != UNATTENDED_OFF:
+        raise AssertionError("legacy no-key status did not fail closed as no cookies")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("legacy no-key status error message mismatch")
+    lines = result.stderr.strip().splitlines()
+    if len(lines) < 2 or any(not line.startswith("Warning:") for line in lines[:-1]):
+        raise AssertionError("legacy no-key status stderr lacks warning before error")
+    if canonical_message(lines[-1]) != canonical_message(f"Error: {REF_NO_COOKIES}"):
+        raise AssertionError("legacy no-key status stderr error line mismatch")
+    if "legacy plaintext" not in "\n".join(lines[:-1]):
+        raise AssertionError("legacy no-key status warning does not identify legacy plaintext")
     return {"unchanged": True}
 
 
@@ -1308,7 +1647,7 @@ def status_corrupt_breaker_state(tc: TargetCase) -> dict[str, Any]:
     secrets = synthetic_secret_map(cookies)
     tc.fixture.reset(whoami_scenario(cookies))
     tc.config.mkdir(mode=0o700, parents=True, exist_ok=True)
-    state_file = tc.config / ("renewal.json" if tc.is_native else "relogin_state.json")
+    state_file = tc.breaker_file
     state_file.write_text("{broken state", encoding="utf-8")
     state_file.chmod(0o600)
     result = tc.run(["auth", "status", "--json"])
@@ -1318,19 +1657,17 @@ def status_corrupt_breaker_state(tc: TargetCase) -> dict[str, Any]:
     if result.requests:
         raise AssertionError("corrupt breaker status contacted the network")
     fields = _status_fields(tc, result)
-    if tc.is_native:
-        if "blocked" in fields:
-            if fields["blocked"] is not True:
-                raise AssertionError("native corrupt breaker state was not reported blocked")
-        elif isinstance(fields.get("fields"), dict) and "blocked" in fields["fields"]:
-            if fields["fields"]["blocked"] is not True:
-                raise AssertionError("native corrupt breaker detail was not reported blocked")
-    else:
-        expected = {
-            "valid": False,
-            "unattended_login": {"configured": False, "blocked": True},
-            "error": REF_NO_COOKIES,
-        }
-        if fields["doc"] != expected:
-            raise AssertionError("reference corrupt breaker status JSON mismatch")
+    expected = {
+        "valid": False,
+        "unattended_login": {"configured": False, "blocked": True},
+        "error": REF_NO_COOKIES,
+    }
+    if fields["valid"] is not False:
+        raise AssertionError("corrupt breaker status valid field mismatch")
+    if fields["unattended_login"] != expected["unattended_login"]:
+        raise AssertionError("corrupt breaker status did not fail closed as blocked")
+    if canonical_message(fields["error"] or "") != canonical_message(REF_NO_COOKIES):
+        raise AssertionError("corrupt breaker status error message mismatch")
+    if not tc.is_native and fields["doc"] != expected:
+        raise AssertionError("reference corrupt breaker status JSON mismatch")
     return {"requests": 0}

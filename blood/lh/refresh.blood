@@ -9,6 +9,10 @@ pub fn generic_error_message() -> str {
     "Authentication failed. Check your credentials and try again."
 }
 
+pub fn no_usable_cookies_message() -> str {
+    "No usable Lighthouse cookies were found in the browser."
+}
+
 priv fn accepted_domain(domain: str) -> bool {
     let normalized = std.text.ascii_lower_str(domain.trim_matches(".").clone())
     normalized == "manipal.edu" || normalized.ends_with(".manipal.edu")
@@ -104,18 +108,30 @@ priv fn parse_cookies(reply_text: str) -> RefreshOutcome {
     if !result.is_object() {
         return .Failed(generic_error_message())
     }
-    let cookies = result.get_view("cookies") ?? return .Failed(generic_error_message())
-    if !cookies.is_array() {
-        return .Failed(generic_error_message())
+    if result.get_view("cookies") is .None {
+        return .Failed(no_usable_cookies_message())
     }
-    let a = ""
-    let b = ""
-    let secure = ""
-    let session = ""
-    let have_a = false
-    let have_b = false
-    let have_secure = false
-    let have_session = false
+    let cookies = result.get_view("cookies") ?? return .Failed(no_usable_cookies_message())
+    if !cookies.is_array() {
+        return .Failed(no_usable_cookies_message())
+    }
+    let a_domain = ""
+    let b_domain = ""
+    let secure_domain = ""
+    let session_domain = ""
+    let a_host = ""
+    let b_host = ""
+    let secure_host = ""
+    let session_host = ""
+    let have_a_domain = false
+    let have_b_domain = false
+    let have_secure_domain = false
+    let have_session_domain = false
+    let have_a_host = false
+    let have_b_host = false
+    let have_secure_host = false
+    let have_session_host = false
+    let usable = false
     let count = cookies.len()
     let i: u64 = 0
     while i < count {
@@ -125,46 +141,63 @@ priv fn parse_cookies(reply_text: str) -> RefreshOutcome {
                 let name = ""
                 let value_text = ""
                 let domain = ""
-                let mut_name = false
+                let have_name = false
+                let have_value = false
+                let have_domain = false
                 if item.get_view("name") is .Some(field) {
                     if field.as_str() is .Some(text) {
                         name = text.clone()
-                        mut_name = true
+                        have_name = true
                     }
                 }
                 if item.get_view("value") is .Some(field) {
                     if field.as_str() is .Some(text) {
                         value_text = text.clone()
+                        have_value = true
                     }
                 }
                 if item.get_view("domain") is .Some(field) {
                     if field.as_str() is .Some(text) {
                         domain = text.clone()
+                        have_domain = true
                     }
                 }
-                if mut_name && name.starts_with("d2l") && accepted_domain(domain.clone()) &&
-                   lh.store.valid_cookie_value(value_text.clone()) {
+                if have_name && have_value && have_domain && name.starts_with("d2l") &&
+                   accepted_domain(domain.clone()) && lh.store.valid_cookie_value(value_text.clone()) {
+                    usable = true
                     let normalized = std.text.ascii_lower_str(domain.trim_matches(".").clone())
                     let is_host_only = normalized == "lighthouse.manipal.edu"
                     if name == "d2lSameSiteCanaryA" {
-                        if is_host_only || !have_a {
-                            a = value_text.clone()
-                            have_a = true
+                        if is_host_only {
+                            a_host = value_text.clone()
+                            have_a_host = true
+                        } else {
+                            a_domain = value_text.clone()
+                            have_a_domain = true
                         }
                     } else if name == "d2lSameSiteCanaryB" {
-                        if is_host_only || !have_b {
-                            b = value_text.clone()
-                            have_b = true
+                        if is_host_only {
+                            b_host = value_text.clone()
+                            have_b_host = true
+                        } else {
+                            b_domain = value_text.clone()
+                            have_b_domain = true
                         }
                     } else if name == "d2lSecureSessionVal" {
-                        if is_host_only || !have_secure {
-                            secure = value_text.clone()
-                            have_secure = true
+                        if is_host_only {
+                            secure_host = value_text.clone()
+                            have_secure_host = true
+                        } else {
+                            secure_domain = value_text.clone()
+                            have_secure_domain = true
                         }
                     } else if name == "d2lSessionVal" {
-                        if is_host_only || !have_session {
-                            session = value_text.clone()
-                            have_session = true
+                        if is_host_only {
+                            session_host = value_text.clone()
+                            have_session_host = true
+                        } else {
+                            session_domain = value_text.clone()
+                            have_session_domain = true
                         }
                     }
                 }
@@ -172,7 +205,14 @@ priv fn parse_cookies(reply_text: str) -> RefreshOutcome {
         }
         i += 1
     }
-    if !have_a || !have_b || !have_secure || !have_session {
+    if !usable {
+        return .Failed(no_usable_cookies_message())
+    }
+    let a = if have_a_host { a_host } else if have_a_domain { a_domain } else { "" }
+    let b = if have_b_host { b_host } else if have_b_domain { b_domain } else { "" }
+    let secure = if have_secure_host { secure_host } else if have_secure_domain { secure_domain } else { "" }
+    let session = if have_session_host { session_host } else if have_session_domain { session_domain } else { "" }
+    if a.is_empty() || b.is_empty() || secure.is_empty() || session.is_empty() {
         return .Failed("Browser session is missing required D2L cookies.")
     }
     .Ok(lh.store.CookieSet { a: a, b: b, secure: secure, session: session })

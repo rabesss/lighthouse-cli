@@ -385,3 +385,15 @@ course/content/grades/announcements/calendar/assignments/quizzes/quiz-show
 projection drafts. They are not yet dispatched from the CLI and must be
 typechecked/wired and finished with download/sync plus CLI help/usage tests
 before any coverage credit.
+
+## Auth differential tranche staged
+
+The corrected 144-case auth/renewal/keyring/CDP comparison suite is staged under
+`blood/tests/auth_parity/` with no skips or usage-refusal fallbacks. Refresh
+cookie parsing now separates empty/unusable extraction from incomplete required
+cookies, applies last-domain/host-only precedence, and the libsoup WebSocket
+exchange clears its timeout source only while active and handles close events,
+eliminating GLib-CRITICAL stderr. Acceptance: reference 144/144 and native
+fixture 144/144 passing; credited AUTH coverage rows list their exact case IDs.
+Interactive TTY prompts, cookie-reuse-in-renewal, automatic read recovery, and
+Playwright bootstrap remain deferred and their rows stay uncredited.

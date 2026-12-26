@@ -32,6 +32,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 REF_DEPS = Path("/tmp/lh-ref-deps")
+# Real websockets wheel (repo-compatible pin) installed task-locally, never
+# globally.  The path is always added to the reference PYTHONPATH: if it is
+# missing, CDP success cases fail instead of silently skipping the dependency.
+REF_WS_DEPS = Path(os.environ.get("LH_REF_WS_DEPS", "/tmp/lh-ref-ws-deps"))
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CANONICAL_ORIGINS = (
@@ -611,6 +615,17 @@ class TargetCase:
     def lock_file(self) -> Path:
         return self.config / self.lock_file_name
 
+    @property
+    def breaker_file_name(self) -> str:
+        return "renewal.json" if self.is_native else "relogin_state.json"
+
+    @property
+    def breaker_file(self) -> Path:
+        return self.config / self.breaker_file_name
+
+    def env_name(self, suffix: str) -> str:
+        return f"{'LH' if self.is_native else 'LIGHTHOUSE'}_{suffix}"
+
     def _base_env(self) -> dict[str, str]:
         env: dict[str, str] = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -631,8 +646,25 @@ class TargetCase:
             env["LH_TEST_ROUTES"] = json.dumps(
                 self.native_routes, separators=(",", ":"), sort_keys=True
             )
+            # The native Blood fixture links against a private GLib/GIO tree
+            # beside the binary; without the TLS module it cannot speak HTTPS.
+            # Derive paths from the executable itself (never from the caller's
+            # environment) so an isolated test cannot be redirected elsewhere.
+            native_bin = self.target.native_bin
+            toolchain_root = native_bin.parent if native_bin is not None else None
+            if toolchain_root is not None:
+                deps_lib = toolchain_root / "deps/usr/lib/x86_64-linux-gnu"
+                if deps_lib.is_dir():
+                    current = env.get("LD_LIBRARY_PATH", "")
+                    parts = [part for part in current.split(":") if part]
+                    if str(deps_lib) not in parts:
+                        env["LD_LIBRARY_PATH"] = ":".join([str(deps_lib), *parts])
+                gio_modules = toolchain_root / "gio"
+                if gio_modules.is_dir():
+                    env["GIO_EXTRA_MODULES"] = str(gio_modules)
+                    env["GIO_USE_TLS"] = "gnutls"
         else:
-            env["PYTHONPATH"] = f"{REF_DEPS}:{REPO_ROOT}"
+            env["PYTHONPATH"] = f"{REF_DEPS}:{REF_WS_DEPS}:{REPO_ROOT}"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
             env["REQUESTS_CA_BUNDLE"] = str(self.fixture.tls.ca_file)

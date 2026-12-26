@@ -468,6 +468,7 @@ typedef struct {
     size_t reply_cap;
     size_t reply_len;
     gboolean done;
+    gboolean timed_out;
     gboolean overflow;
 } WsExchange;
 
@@ -495,8 +496,15 @@ static void ws_received(SoupWebsocketConnection *ws, int type, GBytes *msg, gpoi
 
 static gboolean ws_timed_out(gpointer data) {
     WsExchange *ex = data;
+    ex->timed_out = TRUE;
     ex->done = TRUE;
     return G_SOURCE_REMOVE;
+}
+
+static void ws_closed(SoupWebsocketConnection *ws, gpointer data) {
+    (void)ws;
+    WsExchange *ex = data;
+    ex->done = TRUE;
 }
 
 // Loopback-only CDP WebSocket exchange. Accepts ws://127.0.0.1:<port><path>
@@ -532,7 +540,7 @@ uint64_t lh_ws_exchange(const uint8_t *url, size_t url_len,
                                          NULL, ws_connected, &ex);
     guint timer = g_timeout_add((guint)timeout_ms, ws_timed_out, &ex);
     while (!ex.done) g_main_context_iteration(NULL, TRUE);
-    g_source_remove(timer);
+    if (!ex.timed_out) g_source_remove(timer);
     g_object_unref(msg);
     g_object_unref(session);
     if (!ex.socket || ex.overflow) {
@@ -540,14 +548,17 @@ uint64_t lh_ws_exchange(const uint8_t *url, size_t url_len,
         return 0;
     }
     ex.done = FALSE;
+    ex.timed_out = FALSE;
     gulong handler = g_signal_connect(ex.socket, "message", G_CALLBACK(ws_received), &ex);
+    gulong closed_handler = g_signal_connect(ex.socket, "closed", G_CALLBACK(ws_closed), &ex);
     char *text = g_strndup((const char *)request, request_len);
     soup_websocket_connection_send_text(ex.socket, text);
     g_free(text);
     timer = g_timeout_add((guint)timeout_ms, ws_timed_out, &ex);
     while (!ex.done) g_main_context_iteration(NULL, TRUE);
-    g_source_remove(timer);
+    if (!ex.timed_out) g_source_remove(timer);
     g_signal_handler_disconnect(ex.socket, handler);
+    g_signal_handler_disconnect(ex.socket, closed_handler);
     soup_websocket_connection_close(ex.socket, SOUP_WEBSOCKET_CLOSE_NORMAL, NULL);
     g_object_unref(ex.socket);
     return ex.overflow ? 0 : (uint64_t)ex.reply_len;
