@@ -26,6 +26,8 @@ pub extern service Native {
     pub fn hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) -> i32 = "lh_hmac_sha1"
     pub fn set_ca_file(path: [u8]) -> i32 = "lh_set_ca_file"
     pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 = "lh_chmod_nofollow"
+    pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 = "lh_file_lock"
+    pub fn file_unlock(fd: i32) -> i32 = "lh_file_unlock"
     pub fn http_request(
         method: [u8],
         url: [u8],

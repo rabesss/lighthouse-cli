@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -147,6 +148,58 @@ int lh_chmod_nofollow(const uint8_t *path, size_t n, uint32_t mode) {
     int ok = fchmod(fd, (mode_t)mode) == 0 ? 1 : 0;
     close(fd);
     return ok;
+}
+
+// Acquire an exclusive flock on a regular file without following symlinks.
+// Returns the locked descriptor (>= 0), -1 for an unusable path/file, or -2
+// when the timeout expires while another process holds the lock.
+int lh_file_lock(const uint8_t *path, size_t n, uint64_t timeout_ms) {
+    if (!path || n == 0 || n > 4096 || memchr(path, 0, n) != NULL) return -1;
+    char *copy = g_strndup((const char *)path, n);
+    int fd = open(copy, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                  (mode_t)0600);
+    g_free(copy);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t elapsed = (uint64_t)(now.tv_sec - start.tv_sec) * 1000;
+        if (now.tv_nsec >= start.tv_nsec) {
+            elapsed += (uint64_t)(now.tv_nsec - start.tv_nsec) / 1000000;
+        } else {
+            elapsed = elapsed - 1000 + (uint64_t)(1000000000L + now.tv_nsec - start.tv_nsec) / 1000000;
+        }
+        if (elapsed >= timeout_ms) {
+            close(fd);
+            return -2;
+        }
+        uint64_t remaining = timeout_ms - elapsed;
+        uint64_t nap = remaining < 250 ? remaining : 250;
+        if (nap == 0) nap = 1;
+        struct timespec ts;
+        ts.tv_sec = (time_t)(nap / 1000);
+        ts.tv_nsec = (long)((nap % 1000) * 1000000);
+        nanosleep(&ts, NULL);
+    }
+}
+
+int lh_file_unlock(int fd) {
+    if (fd < 0) return 0;
+    flock(fd, LOCK_UN);
+    close(fd);
+    return 1;
 }
 
 static gboolean header_name_eq(const char *line, size_t name_len, const char *want) {

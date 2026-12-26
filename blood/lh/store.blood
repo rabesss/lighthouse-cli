@@ -40,6 +40,26 @@ pub struct SessionSecret {
     pub extracted_at_unix: u64
 }
 
+@derive(std.Json)
+pub struct CredentialsDoc {
+    pub username: str
+    pub password: str
+}
+
+pub enum ArtifactRead {
+    Ok(str)
+    Missing
+    Locked
+    Corrupt
+    Unsafe
+}
+
+pub enum LockOutcome {
+    Ok(i32)
+    Busy
+    Store
+}
+
 pub enum StoreWrite {
     Ok
     NoKey
@@ -412,4 +432,208 @@ pub fn read_session(origin: str) -> SessionRead needs { lh.native.Native, std.sy
         },
         extracted_at_unix: secret.extracted_at_unix,
     })
+}
+
+pub fn seal_blob(
+    name: str,
+    purpose: str,
+    origin: str,
+    plain_text: str,
+) -> StoreWrite needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let pass = std.sys.Env.var_non_empty("LH_SECRETS_PASSPHRASE") ?? return .NoKey
+    let ready = ensure_config_dir()
+    if !(ready is .Ok) {
+        return ready
+    }
+    let path = config_path(name)
+    if has_symlink_component(path) {
+        return .Unsafe
+    }
+    let existing = lstat_opt(path)
+    if existing is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .File) {
+            return .Unsafe
+        }
+    }
+    let salt = Vec.filled<u8>(16, 0)
+    let nonce = Vec.filled<u8>(12, 0)
+    if lh.native.Native.random(mut salt) != 1 || lh.native.Native.random(mut nonce) != 1 {
+        return .CryptoError
+    }
+    let pass_bytes = std.bytes.of_str(pass)
+    let key = Vec.filled<u8>(32, 0)
+    if lh.native.Native.pbkdf2(pass_bytes, salt, 600000, mut key) != 1 {
+        return .CryptoError
+    }
+    let plain_bytes = std.bytes.of_str(plain_text)
+    let aad = "lh-v1|$purpose|$origin"
+    let aad_bytes = std.bytes.of_str(aad)
+    let sealed = Vec.filled<u8>(plain_bytes.len() + 16, 0)
+    let sealed_len = Vec.filled<u64>(1, 0)
+    let sealed_ok = lh.native.Native.aes_gcm_seal(
+        key, nonce, aad_bytes, plain_bytes, mut sealed, mut sealed_len
+    )
+    if sealed_ok != 1 {
+        return .CryptoError
+    }
+    let envelope = EnvelopeDoc {
+        version: 1,
+        purpose: purpose.clone(),
+        origin: origin.clone(),
+        key_source: "passphrase",
+        kdf: "pbkdf2-sha256",
+        iterations: 600000,
+        salt: b64_encode(salt),
+        nonce: b64_encode(nonce),
+        ciphertext: b64_encode(sealed[..sealed_len[0]]),
+    }
+    let encoded = std.json.encode(envelope)
+    let encoded_bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, encoded_bytes) ?? return .IoError
+    let path_bytes = std.bytes.of_str(path)
+    let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
+    .Ok
+}
+
+pub fn read_blob(
+    name: str,
+    purpose: str,
+    origin: str,
+    max_size: u64,
+) -> ArtifactRead needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    if has_symlink_component(dir) {
+        return .Unsafe
+    }
+    let path = "$dir/$name"
+    if has_symlink_component(path) {
+        return .Unsafe
+    }
+    let found = lstat_opt(path)
+    let st = found ?? return .Missing
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return .Unsafe
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, max_size) ?? return .Corrupt
+    let text = raw.to_str() ?? return .Corrupt
+    let envelope = std.json.decode<EnvelopeDoc>(text) ?? return .Corrupt
+    if envelope.version != 1 || envelope.purpose != purpose ||
+       envelope.origin != origin || envelope.key_source != "passphrase" ||
+       envelope.kdf != "pbkdf2-sha256" || envelope.iterations != 600000 {
+        return .Corrupt
+    }
+    let salt = b64_decode(envelope.salt) ?? return .Corrupt
+    if salt.len() != 16 {
+        return .Corrupt
+    }
+    let nonce = b64_decode(envelope.nonce) ?? return .Corrupt
+    if nonce.len() != 12 {
+        return .Corrupt
+    }
+    let sealed = b64_decode(envelope.ciphertext) ?? return .Corrupt
+    if sealed.len() < 16 || sealed.len() > max_size {
+        return .Corrupt
+    }
+    let pass = std.sys.Env.var_non_empty("LH_SECRETS_PASSPHRASE") ?? return .Locked
+    let pass_bytes = std.bytes.of_str(pass)
+    let key = Vec.filled<u8>(32, 0)
+    if lh.native.Native.pbkdf2(pass_bytes, salt, 600000, mut key) != 1 {
+        return .Corrupt
+    }
+    let aad = "lh-v1|$purpose|$origin"
+    let aad_bytes = std.bytes.of_str(aad)
+    let plain = Vec.filled<u8>(sealed.len(), 0)
+    let plain_len = Vec.filled<u64>(1, 0)
+    let open_ok = lh.native.Native.aes_gcm_open(
+        key, nonce, aad_bytes, sealed, mut plain, mut plain_len
+    )
+    if open_ok != 1 {
+        return .Locked
+    }
+    let plain_text = std.text.from_utf8_slice(plain[..plain_len[0]]) ?? return .Corrupt
+    .Ok(plain_text)
+}
+
+pub fn seal_credentials(
+    username: str,
+    password: str,
+    origin: str,
+) -> StoreWrite needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let doc = CredentialsDoc { username: username.clone(), password: password.clone() }
+    let plain = std.json.encode(doc)
+    seal_blob("credentials.json", "credentials", origin, plain)
+}
+
+pub fn read_credentials(origin: str) -> Option<CredentialsDoc> needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let result = read_blob("credentials.json", "credentials", origin, 262144)
+    let text = match result {
+        .Ok(value) => value,
+        _ => return .None,
+    }
+    let doc = std.json.decode<CredentialsDoc>(text) ?? return .None
+    .Some(doc)
+}
+
+pub fn seal_pending(origin: str, plain_text: str) -> StoreWrite needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    seal_blob("mfa_pending.json", "mfa_pending", origin, plain_text)
+}
+
+pub fn read_pending(origin: str) -> ArtifactRead needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    read_blob("mfa_pending.json", "mfa_pending", origin, 1048576)
+}
+
+pub fn pending_exists() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path("mfa_pending.json")
+    if has_symlink_component(path) {
+        return false
+    }
+    lstat_opt(path) is .Some(st) && (st.kind is .File)
+}
+
+pub fn clear_pending() needs { std.sys.Fs, std.sys.Env } {
+    let dir = config_dir()
+    if has_symlink_component(dir) {
+        return
+    }
+    let path = "$dir/mfa_pending.json"
+    if has_symlink_component(path) {
+        return
+    }
+    let existing = lstat_opt(path) ?? return
+    if existing.kind is .Symlink || !(existing.kind is .File) {
+        return
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn has_key_source() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("LH_SECRETS_PASSPHRASE") is .Some(_)
+}
+
+pub fn acquire_sign_in_lock(timeout_ms: u64) -> LockOutcome needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let ready = ensure_config_dir()
+    if !(ready is .Ok) {
+        return .Store
+    }
+    let path = config_path("renewal.lock")
+    if has_symlink_component(path) {
+        return .Store
+    }
+    let path_bytes = std.bytes.of_str(path)
+    let fd = lh.native.Native.file_lock(path_bytes, timeout_ms)
+    if fd >= 0 {
+        return .Ok(fd)
+    }
+    if fd == -2 {
+        return .Busy
+    }
+    .Store
+}
+
+pub fn release_sign_in_lock(fd: i32) needs { lh.native.Native } {
+    let _ = lh.native.Native.file_unlock(fd)
 }

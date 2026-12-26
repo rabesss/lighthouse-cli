@@ -54,6 +54,72 @@ priv struct ImportFailureDetails {
     imported: bool
 }
 
+@derive(std.Json)
+priv struct AuthSuccessData {
+    cookies: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DeferredData {
+    mfa_pending: bool
+    message: str
+    recovery: str
+}
+
+@derive(std.Json)
+priv struct ProbeData {
+    page: str
+    methods: Vec<lh.sso.MethodInfo>
+}
+
+priv struct LoginArgs {
+    json_output: bool
+    user_given: bool
+    user_value: str
+    totp_given: bool
+    totp_value: str
+    method_given: bool
+    method_value: str
+    save_credentials: bool
+}
+
+priv struct VerifyArgs {
+    json_output: bool
+    have_code: bool
+    code: str
+}
+
+priv struct MfaMethodsArgs {
+    json_output: bool
+    user_given: bool
+    user_value: str
+}
+
+priv struct CredentialPair {
+    username: str
+    password: str
+}
+
+priv enum LoginParse {
+    Ok(LoginArgs)
+    Invalid
+}
+
+priv enum VerifyParse {
+    Ok(VerifyArgs)
+    Invalid
+}
+
+priv enum MfaMethodsParse {
+    Ok(MfaMethodsArgs)
+    Invalid
+}
+
+priv enum CredentialResult {
+    Ok(CredentialPair)
+    Missing
+}
+
 priv enum ImportParse {
     Ok(lh.store.CookieSet)
     Invalid
@@ -77,6 +143,18 @@ pub fn status_help() -> str {
 
 pub fn import_help() -> str {
     "Usage: lh auth import-session [OPTIONS]\n\n  Import origin-bound cookies from JSON stdin into encrypted storage.\n\n  Input shape: {\"origin\": \"https://lighthouse.manipal.edu\", \"cookies\": {...}}.\n  The origin must match exactly. This does not extract browser cookies or\n  prove the imported session is still authenticated.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+pub fn login_help() -> str {
+    "Usage: lh auth login [OPTIONS]\n\n  Log in to D2L through Microsoft SSO.\n\n  Credentials come from --user, LH_USERNAME/LH_PASSWORD, encrypted saved\n  credentials, or interactive prompts. Passwords are never accepted as\n  command-line arguments. LH_SECRETS_PASSPHRASE supplies the encryption key.\n\nOptions:\n  --user TEXT          Username (email) for Microsoft SSO.\n  --totp TEXT          Authenticator app code, or '-' to read a fresh code after it is sent.\n  --mfa-method TEXT    MFA: auto, sms, app, call, push, or choose.\n  --save-credentials   Save email/password encrypted for future logins.\n  --json               Output this command's JSON result.\n  --help               Show this message and exit.\n"
+}
+
+pub fn verify_help() -> str {
+    "Usage: lh auth verify [OPTIONS] CODE\n\n  Complete login with the verification code from the current auth login session.\n\n  Use after lh auth login prints \"Verification code sent.\" Do not run a second\n  lh auth login; that sends a new code and invalidates the previous one.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+pub fn mfa_methods_help() -> str {
+    "Usage: lh auth mfa-methods [OPTIONS]\n\n  List the account's MFA methods without triggering a challenge.\n\n  Credentials come from --user, LH_USERNAME/LH_PASSWORD, or encrypted saved\n  credentials. The command stops before BeginAuth and sends no code or call.\n\nOptions:\n  --user TEXT  Username (email) for Microsoft SSO.\n  --json       Output this command's JSON result.\n  --help       Show this message and exit.\n"
 }
 
 fn ok_envelope(data_json: str) -> str {
@@ -198,6 +276,59 @@ fn import_failure(json_output: bool, code: str, message: str) -> u8 needs { std.
     1
 }
 
+priv fn header_location(headers: str) -> str {
+    let lines = headers.split("\n")
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = line[..colon].trim()
+        if std.text.eq_ignore_ascii_case(name, "location") {
+            return line[colon + 1..].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn is_login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let path_part = if raw.starts_with("https://") || raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw, "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw, "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.lower("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    if parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+       (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l") {
+        return true
+    }
+    false
+}
+
 fn whoami_valid(response: lh.transport.Response) -> bool {
     if response.status < 200 || response.status >= 300 {
         return false
@@ -311,11 +442,443 @@ fn parse_import(text: str) -> ImportParse {
     .Ok(lh.store.CookieSet { a: a, b: b, secure: secure, session: session })
 }
 
+priv fn parse_login(args: Vec<str>, from: u64) -> LoginParse {
+    let parsed = LoginArgs {
+        json_output: false,
+        user_given: false,
+        user_value: "",
+        totp_given: false,
+        totp_value: "",
+        method_given: false,
+        method_value: "",
+        save_credentials: false,
+    }
+    let i = from
+    let options_done = false
+    while i < args.len() {
+        let arg = args[i]
+        if options_done {
+            return .Invalid
+        }
+        if arg == "--" {
+            if i + 1 != args.len() {
+                return .Invalid
+            }
+            options_done = true
+        } else if arg == "--json" {
+            parsed.json_output = true
+        } else if arg == "--save-credentials" {
+            parsed.save_credentials = true
+        } else if arg == "--user" || arg == "--totp" || arg == "--mfa-method" {
+            if i + 1 >= args.len() {
+                return .Invalid
+            }
+            let value = args[i + 1].clone()
+            if arg == "--user" {
+                parsed.user_given = true
+                parsed.user_value = value
+            } else if arg == "--totp" {
+                parsed.totp_given = true
+                parsed.totp_value = value
+            } else {
+                parsed.method_given = true
+                parsed.method_value = value
+            }
+            i += 1
+        } else if arg.starts_with("--user=") {
+            parsed.user_given = true
+            parsed.user_value = arg[7..].clone()
+        } else if arg.starts_with("--totp=") {
+            parsed.totp_given = true
+            parsed.totp_value = arg[7..].clone()
+        } else if arg.starts_with("--mfa-method=") {
+            parsed.method_given = true
+            parsed.method_value = arg[13..].clone()
+        } else {
+            return .Invalid
+        }
+        i += 1
+    }
+    .Ok(parsed)
+}
+
+priv fn parse_verify(args: Vec<str>, from: u64) -> VerifyParse {
+    let parsed = VerifyArgs { json_output: false, have_code: false, code: "" }
+    let i = from
+    let options_done = false
+    while i < args.len() {
+        let arg = args[i]
+        if !options_done && arg == "--json" {
+            parsed.json_output = true
+        } else if !options_done && arg == "--" {
+            options_done = true
+        } else if !options_done && arg.starts_with("-") {
+            return .Invalid
+        } else {
+            if parsed.have_code {
+                return .Invalid
+            }
+            parsed.have_code = true
+            parsed.code = arg.clone()
+        }
+        i += 1
+    }
+    .Ok(parsed)
+}
+
+priv fn parse_mfa_methods(args: Vec<str>, from: u64) -> MfaMethodsParse {
+    let parsed = MfaMethodsArgs { json_output: false, user_given: false, user_value: "" }
+    let i = from
+    let options_done = false
+    while i < args.len() {
+        let arg = args[i]
+        if options_done {
+            return .Invalid
+        }
+        if arg == "--" {
+            if i + 1 != args.len() {
+                return .Invalid
+            }
+            options_done = true
+        } else if arg == "--json" {
+            parsed.json_output = true
+        } else if arg == "--user" {
+            if i + 1 >= args.len() {
+                return .Invalid
+            }
+            parsed.user_given = true
+            parsed.user_value = args[i + 1].clone()
+            i += 1
+        } else if arg.starts_with("--user=") {
+            parsed.user_given = true
+            parsed.user_value = arg[7..].clone()
+        } else {
+            return .Invalid
+        }
+        i += 1
+    }
+    .Ok(parsed)
+}
+
+priv fn valid_mfa_method(method: str) -> bool {
+    method == "auto" || method == "sms" || method == "app" || method == "call" ||
+        method == "push" || method == "choose"
+}
+
+priv fn resolve_credentials(
+    user_given: bool,
+    user_value: str,
+) -> CredentialResult needs { std.sys.Env, lh.native.Native, std.sys.Fs, std.sys.Stdio } {
+    let username = ""
+    if user_given {
+        username = user_value.clone()
+    } else if std.sys.Env.var_non_empty("LH_USERNAME") is .Some(raw) {
+        username = raw.trim().clone()
+    }
+    let password = ""
+    if std.sys.Env.var_non_empty("LH_PASSWORD") is .Some(raw) {
+        password = raw.trim().clone()
+    }
+    if username.is_empty() || password.is_empty() {
+        let origin = lh.transport.lighthouse_origin()
+        if lh.store.read_credentials(origin) is .Some(doc) {
+            if username.is_empty() {
+                username = doc.username.clone()
+            }
+            if password.is_empty() {
+                password = doc.password.clone()
+            }
+        }
+    }
+    if username.is_empty() || password.is_empty() {
+        return .Missing
+    }
+    .Ok(CredentialPair { username: username, password: password })
+}
+
+priv fn store_error_text() -> str {
+    "Local sign-in data could not be read or written."
+}
+
+priv fn auth_failure(json_output: bool, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    emit_err_line("Error: $message")
+    if json_output {
+        emit_out("${fail_envelope(code, message)}\n")
+    }
+    1
+}
+
+priv fn auth_failure_code(message: str) -> str {
+    if message == lh.sso.no_key_message() || message == store_error_text() {
+        return "storage"
+    }
+    "auth_failed"
+}
+
+priv fn deferred_success(json_output: bool, message: str, recovery: str) -> u8 needs { std.sys.Stdio } {
+    if json_output {
+        let data = std.json.encode(DeferredData {
+            mfa_pending: true,
+            message: message.clone(),
+            recovery: recovery.clone(),
+        })
+        emit_err_line("Error: $message")
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        emit_out("$message\nFix: $recovery\n")
+    }
+    0
+}
+
+priv fn persist_session(
+    cfg: lh.transport.Config,
+    json_output: bool,
+    cookies: lh.store.CookieSet,
+    save_credentials: bool,
+    username: str,
+    password: str,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return auth_failure(json_output, "storage", "Another sign-in is in progress. Run the command again."),
+        .Store => return auth_failure(json_output, "storage", store_error_text()),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let cookie = lh.store.cookie_header(cookies.clone())
+    let probe = lh.transport.http_get(
+        lh.transport.clone_config(cfg),
+        origin,
+        "/d2l/api/lp/1.47/users/whoami",
+        cookie,
+        30000,
+        262144,
+    )
+    let valid = match probe {
+        .Ok(response) => whoami_valid(response),
+        .Err(_) => false,
+    }
+    if !valid {
+        lh.store.release_sign_in_lock(fd)
+        return auth_failure(json_output, "auth_failed", "Login completed but session verification failed. Try: lighthouse auth login")
+    }
+    let sealed = lh.store.seal_session(cookies.clone(), origin)
+    match sealed {
+        .Ok => (),
+        .NoKey => {
+            lh.store.release_sign_in_lock(fd)
+            return auth_failure(json_output, "storage", lh.sso.no_key_message())
+        },
+        _ => {
+            lh.store.release_sign_in_lock(fd)
+            return auth_failure(json_output, "storage", store_error_text())
+        },
+    }
+    if save_credentials {
+        let saved = lh.store.seal_credentials(username.clone(), password.clone(), origin)
+        if !(saved is .Ok) {
+            let warning = store_error_text()
+            emit_err_line("Warning: Could not save credentials: $warning")
+        }
+    }
+    lh.store.clear_pending()
+    lh.store.release_sign_in_lock(fd)
+    if json_output {
+        let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        emit_out("Login complete. Session saved and verified.\n")
+    }
+    0
+}
+
+fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    if has_help_flag(args, 2) {
+        emit_out(login_help())
+        return 0
+    }
+    let parsed = match parse_login(args.clone(), 2) {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 2, "lh auth login [OPTIONS]", "lh auth login", 2),
+    }
+    if parsed.method_given && !valid_mfa_method(parsed.method_value.clone()) {
+        return usage_error(args, 2, "lh auth login [OPTIONS]", "lh auth login", 2)
+    }
+    let creds = match resolve_credentials(parsed.user_given, parsed.user_value.clone()) {
+        .Ok(value) => value,
+        .Missing => return auth_failure(parsed.json_output, "validation", lh.sso.missing_credentials_message()),
+    }
+    let configured = ""
+    if parsed.method_given {
+        configured = parsed.method_value.clone()
+    } else if std.sys.Env.var_non_empty("LH_MFA_METHOD") is .Some(raw) {
+        configured = std.text.lower(raw.trim().clone())
+    }
+    let interactive = lh.native.Native.isatty(0) != 0
+    let method = ""
+    if !configured.is_empty() {
+        method = configured.clone()
+    } else if interactive && !parsed.json_output && !parsed.totp_given {
+        method = "choose"
+    } else {
+        method = "auto"
+    }
+    if !valid_mfa_method(method.clone()) {
+        return auth_failure(parsed.json_output, "validation", lh.sso.invalid_mfa_env_message())
+    }
+    let totp_stdin = parsed.totp_given && parsed.totp_value == "-"
+    let literal = parsed.totp_given && !totp_stdin
+    if literal && method == "sms" {
+        return auth_failure(parsed.json_output, "validation", "--totp cannot be used with the selected MFA method.")
+    }
+    if (literal || totp_stdin) && (method == "call" || method == "push") {
+        return auth_failure(parsed.json_output, "validation", "--mfa-method is codeless; do not use --totp.")
+    }
+    if literal && method == "choose" {
+        return auth_failure(parsed.json_output, "validation", lh.sso.generic_error_message())
+    }
+    let code: Option<str> = if totp_stdin {
+        .None
+    } else if literal {
+        let trimmed = parsed.totp_value.trim()
+        if trimmed.is_empty() {
+            return auth_failure(parsed.json_output, "validation", "2FA code cannot be empty.")
+        }
+        .Some(trimmed.clone())
+    } else {
+        .None
+    };
+    if !lh.store.has_key_source() {
+        return auth_failure(parsed.json_output, "storage", lh.sso.no_key_message())
+    }
+    let defer = !interactive && !parsed.totp_given && !totp_stdin
+    let outcome = lh.sso.login(
+        lh.transport.clone_config(cfg),
+        creds.username.clone(),
+        creds.password.clone(),
+        method,
+        code,
+        totp_stdin,
+        defer,
+    )
+    match outcome {
+        .Success(cookies) => persist_session(
+            cfg,
+            parsed.json_output,
+            cookies,
+            parsed.save_credentials,
+            creds.username,
+            creds.password,
+        ),
+        .Deferred { message, recovery } => deferred_success(parsed.json_output, message, recovery),
+        .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
+    }
+}
+
+fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    if has_help_flag(args, 2) {
+        emit_out(verify_help())
+        return 0
+    }
+    let parsed = match parse_verify(args.clone(), 2) {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 2, "lh auth verify [OPTIONS] CODE", "lh auth verify", 2),
+    }
+    if !parsed.have_code {
+        return usage_error(args, 2, "lh auth verify [OPTIONS] CODE", "lh auth verify", 2)
+    }
+    let code = parsed.code.trim().clone()
+    if code.is_empty() {
+        return auth_failure(parsed.json_output, "validation", "2FA code cannot be empty.")
+    }
+    if !lh.store.pending_exists() {
+        return auth_failure(parsed.json_output, "auth_failed", "No pending MFA session. Run: lighthouse auth login --mfa-method sms")
+    }
+    if !lh.store.has_key_source() {
+        return auth_failure(parsed.json_output, "storage", lh.sso.no_key_message())
+    }
+    let outcome = lh.sso.verify_pending(lh.transport.clone_config(cfg), code)
+    match outcome {
+        .Success(cookies) => persist_session(cfg, parsed.json_output, cookies, false, "", ""),
+        .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
+    }
+}
+
+fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if has_help_flag(args, 2) {
+        emit_out(mfa_methods_help())
+        return 0
+    }
+    let parsed = match parse_mfa_methods(args.clone(), 2) {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 2, "lh auth mfa-methods [OPTIONS]", "lh auth mfa-methods", 2),
+    }
+    let creds = match resolve_credentials(parsed.user_given, parsed.user_value.clone()) {
+        .Ok(value) => value,
+        .Missing => return auth_failure(parsed.json_output, "validation", lh.sso.missing_credentials_message()),
+    }
+    let outcome = lh.sso.probe_methods(
+        lh.transport.clone_config(cfg),
+        creds.username,
+        creds.password,
+    )
+    match outcome {
+        .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
+        .Ok(page, methods) => {
+            if parsed.json_output {
+                let data = std.json.encode(ProbeData { page: page, methods: methods })
+                emit_out("${ok_envelope(data)}\n")
+                return 0
+            }
+            if page == "no_mfa" {
+                emit_out("This account signed in without a second factor.\n")
+            } else if methods.is_empty() {
+                emit_out("A second factor is required, but this tenant serves a legacy form page without a method list. Use: lighthouse auth login\n")
+            } else {
+                emit_out("MFA methods registered on this account:\n")
+                for m in methods {
+                    let advice = if m.method is .Some(selector) {
+                        "use --mfa-method $selector"
+                    } else {
+                        "no supported --mfa-method selector"
+                    }
+                    let marker = if m.is_default { " (Microsoft default)" } else { "" }
+                    emit_out("  • ${m.display} — ${m.id}; $advice$marker\n")
+                }
+            }
+            0
+        },
+    }
+}
+
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
     lh.native.Native,
+    std.sys.Clock,
 } {
     if args.is_empty() {
         emit_out(root_help())
@@ -346,6 +909,7 @@ fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     lh.native.Native,
+    std.sys.Clock,
 } {
     if args.len() == 1 {
         emit_out(auth_help())
@@ -361,6 +925,15 @@ fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if sub == "import-session" {
         return run_import(args)
+    }
+    if sub == "login" {
+        return run_login(args, cfg)
+    }
+    if sub == "verify" {
+        return run_verify(args, cfg)
+    }
+    if sub == "mfa-methods" {
+        return run_mfa_methods(args, cfg)
     }
     if has_json_flag(args, 1) {
         emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
@@ -442,6 +1015,25 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         },
         .Ok(response) => {
             let names = lh.store.cookie_names()
+            let status_redirect = response.status == 301 || response.status == 302 ||
+                response.status == 303 || response.status == 307 || response.status == 308
+            if status_redirect {
+                let location = header_location(response.headers)
+                if !is_login_redirect(location) {
+                    let details = std.json.encode(StatusTransportDetails {
+                        valid: false,
+                        renewed: false,
+                        category: .None,
+                        unattended_login: unattended_none(),
+                    })
+                    return status_failure(
+                        json_output,
+                        "network",
+                        "The server returned an unexpected redirect.",
+                        details,
+                    )
+                }
+            }
             if whoami_valid(response) {
                 if json_output {
                     let data = std.json.encode(StatusSuccessData {
@@ -519,7 +1111,14 @@ fn run_import(args: Vec<str>) -> u8 needs {
         .Invalid => return import_failure(json_output, "validation", message),
     }
     let origin = lh.transport.lighthouse_origin()
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return import_failure(json_output, "storage", "Another sign-in is in progress. Run the command again."),
+        .Store => return import_failure(json_output, "storage", message),
+    }
     let stored = lh.store.seal_session(cookies, origin)
+    lh.store.release_sign_in_lock(fd)
     let ok = match stored {
         .Ok => true,
         .NoKey => false,
