@@ -29,33 +29,34 @@ pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
         if !(kind is .Object) {
             return entries
         }
-        let tracked = cursor.get_field("tracked_courses") ?? return entries
-        let tkind = tracked.kind()? ?? return entries
+        let tracked_opt = cursor.get_field("tracked_courses") ?? return entries
+        let tracked = tracked_opt ?? return entries
+        let tkind = tracked.kind() ?? return entries
         if !(tkind is .Object) {
             return entries
         }
         loop {
             let field_opt = tracked.next_field() ?? return entries
-            if field_opt is .None {
+            if field_opt is .Some(field) {
+                let key = field.key_str() ?? continue
+                let value = field.value
+                let value_kind = value.kind() ?? continue
+                if value_kind is .Object {
+                    let name_opt = value.opt_str("name") ?? .None
+                    let sem_opt = value.opt_str("semester") ?? .None
+                    let name = match name_opt {
+                        .Some(v) => v.clone(),
+                        .None => "".clone(),
+                    }
+                    let sem = match sem_opt {
+                        .Some(v) => v.clone(),
+                        .None => "".clone(),
+                    }
+                    entries.push(Entry { id: key, name: name, semester: sem })
+                }
+            } else {
                 break
             }
-            let key = field_opt.key_str() ?? continue
-            let value = field_opt.value
-            let value_kind = value.kind() ?? continue
-            if !(value_kind is .Object) {
-                continue
-            }
-            let name_opt = value.opt_str("name") ?? .None
-            let sem_opt = value.opt_str("semester") ?? .None
-            let name = match name_opt {
-                .Some(v) => v.clone(),
-                .None => "".clone(),
-            }
-            let sem = match sem_opt {
-                .Some(v) => v.clone(),
-                .None => "".clone(),
-            }
-            entries.push(Entry { id: key, name: name, semester: sem })
         }
     } catch {
         std.json.Bad { .. } => return entries,

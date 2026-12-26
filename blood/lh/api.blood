@@ -238,16 +238,16 @@ pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
             },
             .Ok(resp) => {
                 let status = resp.status
-                if status == 429 || status >= 500 {
+                if status == 429 {
                     attempts += 1
                     if attempts < 4 {
                         std.time.sleep(std.time.millis(200))
                         continue
                     }
-                    if status >= 500 {
-                        return .Err("Remote server error (HTTP ${status}).")
-                    }
                     return .Err("Rate limited (HTTP 429).")
+                }
+                if status >= 500 {
+                    return .Err("Remote server error (HTTP ${status}).")
                 }
                 let redirect = status == 301 || status == 302 || status == 303 ||
                     status == 307 || status == 308
@@ -263,20 +263,18 @@ pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
                     return .Err("The server returned an unexpected redirect.")
                 }
                 if status == 401 || status == 403 {
-                    if !recovered {
-                        if status == 403 && probe_whoami_value(api.clone()) == 1 {
+                    if status == 403 {
+                        let probe_state = probe_whoami_value(api.clone())
+                        if probe_state == 1 {
                             return .Err(permission_message())
                         }
-                        if try_renew(mut api) {
-                            recovered = true
-                            continue
+                        if probe_state == -1 {
+                            return .Err(network_message())
                         }
-                        if status == 403 && probe_whoami_value(api.clone()) == 1 {
-                            return .Err(permission_message())
-                        }
-                        if !recovered {
-                            return .Err(session_expired_message())
-                        }
+                    }
+                    if !recovered && try_renew(mut api) {
+                        recovered = true
+                        continue
                     }
                     if status == 403 {
                         return .Err(permission_message())
@@ -310,12 +308,12 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
     std.sys.Stdio,
 } {
     let items = Vec.new<std.json.Value>()
-    let current = raw_path
+    let current = raw_path.clone()
     let seen = Vec.new<str>()
     let pages: u64 = 0
     while pages < 100 {
         if seen.contains(current.clone()) {
-            return .Err("Pagination cycle detected while following a Next link.")
+            return .Err(network_message())
         }
         seen.push(current.clone())
         let value = match get_value(mut api, current.clone()) {
@@ -333,11 +331,11 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
             return .Ok(items)
         }
         if !value.is_object() {
-            return .Err("Could not fetch a paginated response.")
+            return .Err(network_message())
         }
-        let collection = value.get(items_key) ?? return .Err("Could not fetch a paginated response.")
+        let collection = value.get(items_key) ?? return .Err(network_message())
         if !collection.is_array() {
-            return .Err("Could not fetch a paginated response.")
+            return .Err(network_message())
         }
         let count = collection.len()
         let i: u64 = 0
@@ -353,7 +351,7 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
         }
         let resolved = match resolve_api_path(next) {
             .Some(v) => v,
-            .None => return .Err("Invalid pagination link returned by the server."),
+            .None => return .Err(network_message()),
         }
         current = resolved
         pages += 1
@@ -362,19 +360,30 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
 }
 
 pub fn safe_text(value: std.json.Value, fallback: str) -> str {
-    let text = value.as_str() ?? return fallback.clone().clone()
-    let cleaned = ""
-    let last_space = false
+    let text = value.as_str() ?? return fallback.clone()
     for c in text.chars() {
         if c < 32 || c == 127 {
-            if !last_space {
-                std.text.push(mut cleaned, " ")
-                last_space = true
-            }
-            continue
+            return fallback.clone()
         }
-        std.text.push_char(mut cleaned, c)
-        last_space = false
+    }
+    let lower = std.text.lower(text.clone())
+    if lower.contains("password=") || lower.contains("passwd=") || lower.contains("token=") ||
+       lower.contains("secret=") || lower.contains("cookie=") || lower.contains("authorization:") ||
+       lower.contains("samlresponse") || lower.contains("samlrequest") {
+        return fallback.clone()
+    }
+    let cleaned = ""
+    let space = false
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !space && !cleaned.is_empty() {
+                cleaned.push(" ")
+                space = true
+            }
+        } else {
+            std.text.push_char(mut cleaned, c)
+            space = false
+        }
     }
     let trimmed = cleaned.trim()
     if trimmed.is_empty() {
@@ -557,7 +566,7 @@ pub fn resolve_course(mut api: Api, identifier: str) -> ResolveResult needs {
     for course in courses {
         let lower_name = std.text.lower(course.name.clone())
         if lower_name.contains(needle.clone()) {
-            matches.push(course)
+            matches.push(course.clone())
         }
     }
     if matches.len() == 1 {

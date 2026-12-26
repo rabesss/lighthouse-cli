@@ -164,7 +164,7 @@ priv fn project_content_modules(value: std.json.Value, depth: u64) -> Vec<std.js
             continue
         }
         let o = obj()
-        let id = if item.get_view("ModuleId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+        let id: Option<u64> = if item.get_view("ModuleId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
         let title = if item.get_view("Title") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
         match id {
             .Some(n) => o.push("ModuleId", intv(n)),
@@ -183,7 +183,7 @@ priv fn project_content_modules(value: std.json.Value, depth: u64) -> Vec<std.js
                         continue
                     }
                     let to = obj()
-                    let tid = if topic.get_view("TopicId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+                    let tid: Option<u64> = if topic.get_view("TopicId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
                     match tid {
                         .Some(n) => to.push("TopicId", intv(n)),
                         .None => to.push("TopicId", .Null),
@@ -357,18 +357,18 @@ priv fn collection_for_course(
                 if !g.is_object() {
                     continue
                 }
-                let id = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+                let id: Option<u64> = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
                 let id = id ?? continue
                 let name = if g.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
                 let weight = if g.get_view("Weight") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
                 let gtype = if g.get_view("GradeType") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                let max_points = if g.get_view("MaxPoints") is .Some(v) { v.as_f64() } else { .None }
+                let max_points: Option<f64> = if g.get_view("MaxPoints") is .Some(v) { v.as_f64() } else { .None }
                 let num = lh.api.positive_id_value(.Null)
                 let _ = num
                 let o = obj()
                 o.push("name", strv(name))
                 o.push("weight", strv(weight))
-                o.push("grade", strv("–/${max_points ?? 0}"))
+                o.push("grade", strv("–/0"))
                 o.push("type", strv(gtype))
                 out.push(o.finish())
             }
@@ -388,7 +388,7 @@ priv fn collection_for_course(
             if !f.is_object() {
                 continue
             }
-            let id = if f.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+            let id: Option<u64> = if f.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
             let id = id ?? continue
             let name = if f.get_view("Name") is .Some(v) { strip_html(lh.api.safe_text(v.clone(), "")) } else { "".clone() }
             let due = if f.get_view("DueDate") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
@@ -483,7 +483,7 @@ pub fn quiz_show(cfg: lh.transport.Config, course_selector: str, quiz_id: u64) -
         return .Err("Quiz response has an invalid shape.")
     }
     let o = obj()
-    let qid = if quiz.get_view("QuizId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+    let qid: Option<u64> = if quiz.get_view("QuizId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
     match qid {
         .Some(n) => o.push("QuizId", intv(n)),
         .None => o.push("QuizId", .Null),

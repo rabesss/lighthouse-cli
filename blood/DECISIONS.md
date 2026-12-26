@@ -404,3 +404,13 @@ Playwright bootstrap remain deferred and their rows stay uncredited.
 and the API/read drafts now typecheck with the production build. The remaining
 read groups, config mutations, download/sync and role/write groups are still
 pending.
+
+## Wired read CLI checkpoint
+
+D-04 read groups are now dispatched: semester list, course list, content show,
+grade/announcement/calendar/assignment list, quiz list/show, and config course
+list/add/remove/reset/setup. API 5xx returns the fixed remote-server category
+without retries (429/network stay bounded); 403 probes whoami once and preserves
+Permission denied; malformed pagination normalizes to the network message.
+Read parity native comparisons remain pending; only CFG-09 is privately
+confirmed passing so far, so no read rows are credited yet.
