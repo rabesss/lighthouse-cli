@@ -459,10 +459,7 @@ pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
                     }
                 }
                 if status < 200 || status >= 300 {
-                    if status == 404 {
-                        return .Err("Not found (HTTP 404).")
-                    }
-                    return .Err("HTTP error (HTTP ${status}).")
+                    return .Err(raw_status_error(status))
                 }
                 let text = std.text.from_utf8_slice(resp.body) ?? return .Err("Command failed.")
                 let parsed = try {

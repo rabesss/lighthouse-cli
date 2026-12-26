@@ -39,36 +39,147 @@ priv fn normalize_id(raw: str) -> Option<str> {
     .Some(digits)
 }
 
-pub fn safe_label(text: str, max_len: u64) -> str {
-    for c in text.chars() {
-        if c < 32 || c == 127 {
-            return "".clone()
+priv fn is_label_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11
+}
+
+priv fn skip_label_ws(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_label_space_byte(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn label_value_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+        (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+priv fn bare_keyword_end(lower: str, pos: u64) -> Option<u64> {
+    for word in [
+        "password".clone(), "passphrase".clone(), "passwd".clone(), "secret".clone(),
+        "token".clone(), "cookies".clone(), "cookievalue".clone(), "cookie".clone(),
+        "otp".clone(), "totp".clone(), "canary".clone(),
+    ] {
+        if ascii_token_at(lower.clone(), pos, word) {
+            let end = pos + word.len()
+            if end >= lower.len() || !(std.text.is_ascii_alnum(lower.byte(end)) || lower.byte(end) == '_') {
+                return .Some(end)
+            }
         }
     }
-    let lower = std.text.lower(text.clone())
-    if lower.contains("password=") || lower.contains("passwd=") || lower.contains("token=") ||
-       lower.contains("secret=") || lower.contains("cookie=") || lower.contains("authorization:") ||
-       lower.contains("samlresponse") || lower.contains("samlrequest") {
-        return "".clone()
+    .None
+}
+
+priv fn title_case_value_ok(candidate: str, from: u64, to: u64) -> bool {
+    let first = candidate.byte(from)
+    if first < 'A' || first > 'Z' {
+        return false
     }
-    let cleaned = ""
-    let space = false
+    let has_lower = false
+    let i = from
+    while i < to {
+        let b = candidate.byte(i)
+        if b >= '0' && b <= '9' {
+            return false
+        }
+        if b >= 'a' && b <= 'z' {
+            has_lower = true
+        }
+        i += 1
+    }
+    has_lower
+}
+
+priv fn collapse_label_whitespace(text: str, max_len: u64) -> str {
+    let out = ""
+    let pending = false
     for c in text.chars() {
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            if !space && !cleaned.is_empty() {
-                cleaned.push(" ")
-                space = true
+        if std.text.is_whitespace(c) {
+            if !out.is_empty() {
+                pending = true
             }
         } else {
-            std.text.push_char(mut cleaned, c)
-            space = false
+            if pending {
+                out.push(" ")
+                pending = false
+            }
+            std.text.push_char(mut out, c)
         }
     }
-    let trimmed = cleaned.trim()
-    if trimmed.len() > max_len {
+    if out.is_empty() || std.text.char_count(out.clone()) > max_len {
         return "".clone()
     }
-    trimmed.clone()
+    out
+}
+
+// lh.display lowercases candidates before its bare-secret check, so title-case
+// prose such as "Password Security" is rejected even though the reference
+// regexes preserve it. Neutralize only values that are benign to those regexes
+// and accept the original label only if the remaining sanitizer checks pass.
+priv fn recover_title_case_keyword_label(candidate: str, max_len: u64) -> str {
+    let lower = std.text.ascii_lower_str(candidate.clone())
+    let neutralized = ""
+    let last: u64 = 0
+    let changed = false
+    let i: u64 = 0
+    while i < candidate.len() {
+        let boundary_ok = i == 0 || !std.text.is_ascii_alnum(candidate.byte(i - 1))
+        if boundary_ok {
+            if bare_keyword_end(lower.clone(), i) is .Some(key_end) {
+                if key_end < candidate.len() && is_label_space_byte(candidate.byte(key_end)) {
+                    let value_at = skip_label_ws(candidate.clone(), key_end)
+                    if value_at < candidate.len() {
+                        let value_end = value_at
+                        while value_end < candidate.len() &&
+                               label_value_byte(candidate.byte(value_end)) {
+                            value_end += 1
+                        }
+                        let count = value_end - value_at
+                        if count >= 8 && title_case_value_ok(candidate.clone(), value_at, value_end) {
+                            neutralized.push("${candidate[last..value_at]}")
+                            neutralized.push("x")
+                            last = value_end
+                            changed = true
+                            i = value_end
+                            continue
+                        }
+                        i = value_end
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !changed {
+        return "".clone()
+    }
+    if last < candidate.len() {
+        neutralized.push("${candidate[last..]}")
+    }
+    if lh.display.safe_display_text_str(neutralized, "", max_len).is_empty() {
+        return "".clone()
+    }
+    collapse_label_whitespace(candidate.clone(), max_len)
+}
+
+pub fn safe_label(text: str, max_len: u64) -> str {
+    let direct = lh.display.safe_display_text_str(text.clone(), "", max_len)
+    if !direct.is_empty() {
+        return direct
+    }
+    let candidate = text.trim()
+    if candidate.is_empty() || max_len == 0 || std.text.char_count(candidate.clone()) > max_len {
+        return "".clone()
+    }
+    recover_title_case_keyword_label(candidate.clone(), max_len)
+}
+
+pub fn safe_display_value(value: std.json.Value, max_len: u64) -> str {
+    let text = value.as_str() ?? return "".clone()
+    safe_label(text.clone(), max_len)
 }
 
 pub fn config_path_unsafe() -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -83,6 +194,87 @@ priv fn id_less(a: str, b: str) -> bool {
     a < b
 }
 
+priv fn ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+        (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ascii_token_at(text: str, at: u64, token: str) -> bool {
+    if at + token.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        if text.byte(at + i) != token.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn blank_nonfinite_tokens(text: str) -> str {
+    let out = ""
+    let chunk_start: u64 = 0
+    let i: u64 = 0
+    let in_string = false
+    let escaped = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+                i += 1
+                continue
+            }
+            if b == '\\' {
+                escaped = true
+                i += 1
+                continue
+            }
+            if b == '"' {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_string = true
+            i += 1
+            continue
+        }
+        let boundary_ok = i == 0 || !ascii_word_byte(text.byte(i - 1))
+        if boundary_ok {
+            let token_len: u64 = 0
+            if ascii_token_at(text.clone(), i, "-Infinity") {
+                token_len = 9
+            } else if ascii_token_at(text.clone(), i, "Infinity") {
+                token_len = 8
+            } else if ascii_token_at(text.clone(), i, "NaN") {
+                token_len = 3
+            }
+            if token_len > 0 {
+                let end = i + token_len
+                let next_ok = end >= text.len() || !ascii_word_byte(text.byte(end))
+                if next_ok {
+                    if chunk_start < i {
+                        out.push("${text[chunk_start..i]}")
+                    }
+                    out.push("null")
+                    i = end
+                    chunk_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if chunk_start < text.len() {
+        out.push("${text[chunk_start..]}")
+    }
+    out
+}
+
 pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
     let entries = Vec.new<Entry>()
     let path = config_path()
@@ -94,9 +286,10 @@ pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => return entries,
     }
-    let text = raw.to_str() ?? return entries
+    let original = raw.to_str() ?? return entries
+    let text = blank_nonfinite_tokens(original)
     let root = try {
-        std.json.Value.parse(text)?
+        std.json.Value.parse(text.clone())?
     } catch {
         std.json.Bad { .. } => return entries,
     }
@@ -107,7 +300,7 @@ pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
     if !tracked.is_object() {
         return entries
     }
-    // Walk the tracked-courses object via a strict cursor over the raw text.
+    // Walk the tracked-courses object via a strict cursor over the sanitized text.
     let cursor = std.json.Cursor.new(std.bytes.of_str(text))
     {
         let tracked_opt = cursor.get_field("tracked_courses") ?? return entries
@@ -230,8 +423,25 @@ pub fn save_entries(entries: Vec<Entry>) -> bool needs {
     root.push("tracked_courses", tracked.finish())
     let encoded = std.json.encode(root.finish())
     let bytes = std.bytes.of_str(encoded)
-    std.sys.Fs.write_atomic(path, bytes) ?? return false
-    let path_bytes = std.bytes.of_str(path)
-    let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
+    let file = try {
+        std.sys.AtomicFile.create(path.clone(), 384)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote = try {
+        file.write_all(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        file.abort()
+        return false
+    }
+    try {
+        file.commit()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
     true
 }

@@ -114,8 +114,8 @@ pub fn semesters(cfg: lh.transport.Config) -> ReadResult needs {
         if item.is_object() {
             if item.get_view("OrgUnitId") is .Some(idn) {
                 if lh.api.positive_id_value(idn.clone()) is .Some(id) {
-                    let name = if item.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                    let code = if item.get_view("Code") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                    let name = if item.get_view("Name") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
+                    let code = if item.get_view("Code") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
                     let o = obj()
                     o.push("OrgUnitId", intv(id))
                     o.push("Name", strv(name))
@@ -581,23 +581,72 @@ priv fn normalize_decimal_string(raw: str) -> Option<str> {
     .Some("-$combined")
 }
 
+priv fn grade_char_printable(cp: u32) -> bool {
+    if cp == 32 { return true }
+    if cp < 32 || cp == 127 { return false }
+    if cp >= 0x80 && cp <= 0x9f { return false }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_whitespace(ch) { return false }
+    }
+    if cp >= 0x200b && cp <= 0x200f { return false }
+    if cp >= 0x202a && cp <= 0x202e { return false }
+    if cp >= 0x2060 && cp <= 0x206f { return false }
+    if cp == 0xfeff { return false }
+    true
+}
+
+priv fn is_printable_grade_text(text: str) -> bool {
+    for c in text.chars() {
+        if !grade_char_printable(c) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn grade_number(value: std.json.Value) -> Option<str> {
     if value.as_bool() is .Some(_) { return .None }
     if value.as_i64() is .Some(n) { return .Some("${n}") }
     if value.as_u64() is .Some(n) { return .Some("${n}") }
     if value.as_f64() is .Some(n) {
-        if n != n { return .None }
-        let abs = if n < 0.0 { -n } else { n }
-        if abs > 1.0e18 { return .None }
-        if n - n.to_i64().to_f64() == 0.0 {
-            return .Some("${n.to_i64()}")
+        if !std.f64.is_finite(n) { return .None }
+        if n >= -9.0e18 && n <= 9.0e18 {
+            let whole = n.to_i64()
+            if n - whole.to_f64() == 0.0 {
+                return .Some("${whole}")
+            }
         }
         return .Some("${n}")
     }
     if value.as_str() is .Some(text) {
-        return normalize_decimal_string(text.clone())
+        let normalized = normalize_decimal_string(text.clone()) ?? return .None
+        let parsed = try {
+            std.num.parse_f64(normalized.clone())?
+        } catch {
+            _ => return .None,
+        }
+        if !std.f64.is_finite(parsed) { return .None }
+        return .Some(normalized)
     }
     .None
+}
+
+priv fn grade_weight(value: std.json.Value) -> std.json.Value {
+    if value.as_str() is .Some(text) {
+        if is_printable_grade_text(text.clone()) {
+            return .Str { value: text.clone() }
+        }
+        return .Str { value: "".clone() }
+    }
+    if value.as_bool() is .Some(_) {
+        return .Str { value: "".clone() }
+    }
+    if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) || value.as_f64() is .Some(_) {
+        if grade_number(value.clone()) is .Some(_) {
+            return value.clone()
+        }
+    }
+    .Str { value: "".clone() }
 }
 
 struct GradeVal {
@@ -658,20 +707,10 @@ priv fn collection_for_course(
                 if !g.is_object() { continue }
                 let id_opt: Option<u64> = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
                 let gid = id_opt ?? continue
-                let name = if g.get_view("Name") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
-                let gtype = if g.get_view("GradeType") is .Some(v) { lh.api.safe_text(v.clone(), "") } else { "".clone() }
+                let name = if g.get_view("Name") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
+                let gtype = if g.get_view("GradeType") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
                 let weight_val: std.json.Value = if g.get_view("Weight") is .Some(v) {
-                    let owned = std.json.Value.parse(std.json.encode(v.clone())) ?? .Null
-                    if owned.as_str() is .Some(text) {
-                        let st = lh.api.safe_text(.Str { value: text.clone() }, "")
-                        std.json.Value.Str { value: st }
-                    } else if owned.as_bool() is .Some(_) {
-                        std.json.Value.Str { value: "".clone() }
-                    } else if owned.as_i64() is .Some(_) || owned.as_u64() is .Some(_) || owned.as_f64() is .Some(_) {
-                        owned
-                    } else {
-                        std.json.Value.Str { value: "".clone() }
-                    }
+                    grade_weight(v.clone())
                 } else {
                     std.json.Value.Str { value: "".clone() }
                 }
