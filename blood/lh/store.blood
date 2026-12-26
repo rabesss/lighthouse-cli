@@ -1,0 +1,388 @@
+namespace lh.store
+
+@derive(std.Json)
+priv struct CookieDoc {
+    d2lSameSiteCanaryA: str
+    d2lSameSiteCanaryB: str
+    d2lSecureSessionVal: str
+    d2lSessionVal: str
+}
+
+@derive(std.Json)
+priv struct SecretDoc {
+    origin: str
+    cookies: CookieDoc
+    extracted_at_unix: u64
+}
+
+@derive(std.Json)
+priv struct EnvelopeDoc {
+    version: u64
+    purpose: str
+    origin: str
+    key_source: str
+    kdf: str
+    iterations: u64
+    salt: str
+    nonce: str
+    ciphertext: str
+}
+
+pub struct CookieSet {
+    pub a: str
+    pub b: str
+    pub secure: str
+    pub session: str
+}
+
+pub struct SessionSecret {
+    pub cookies: CookieSet
+    pub extracted_at_unix: u64
+}
+
+pub enum StoreWrite {
+    Ok
+    NoKey
+    Unsafe
+    IoError
+    CryptoError
+}
+
+pub enum SessionRead {
+    Ok(SessionSecret)
+    Missing
+    Locked
+    Corrupt
+    Unsafe
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var_non_empty("LH_CONFIG_DIR") ?? "~/.config/lh"
+    if raw == "~" {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return raw.clone()
+        return home
+    }
+    if raw.starts_with("~/") {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return raw.clone()
+        let rest: view str = raw[2..]
+        return "$home/$rest"
+    }
+    raw
+}
+
+pub fn config_path(name: str) -> str needs { std.sys.Env } {
+    let dir = config_dir()
+    "$dir/$name"
+}
+
+pub fn valid_cookie_value(value: str) -> bool {
+    if value.is_empty() || value.trim().is_empty() {
+        return false
+    }
+    for c in value.chars() {
+        if c < 32 || c == 127 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn cookie_header(c: CookieSet) -> str {
+    "d2lSameSiteCanaryA=${c.a}; d2lSameSiteCanaryB=${c.b}; d2lSecureSessionVal=${c.secure}; d2lSessionVal=${c.session}"
+}
+
+pub fn cookie_names() -> Vec<str> {
+    let names = Vec.with_capacity(4)
+    names.push("d2lSameSiteCanaryA")
+    names.push("d2lSameSiteCanaryB")
+    names.push("d2lSecureSessionVal")
+    names.push("d2lSessionVal")
+    names
+}
+
+priv fn b64_alphabet() -> str {
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+pub fn b64_encode(data: [u8]) -> str {
+    let alphabet = b64_alphabet()
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i + 3 <= data.len() {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8) | data[i + 2].to_u64()
+        out.push_byte(alphabet.byte((n >> 18) & 63))
+        out.push_byte(alphabet.byte((n >> 12) & 63))
+        out.push_byte(alphabet.byte((n >> 6) & 63))
+        out.push_byte(alphabet.byte(n & 63))
+        i += 3
+    }
+    let rem = data.len() - i
+    if rem == 1 {
+        let n = data[i].to_u64() << 16
+        out.push_byte(alphabet.byte((n >> 18) & 63))
+        out.push_byte(alphabet.byte((n >> 12) & 63))
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2 {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8)
+        out.push_byte(alphabet.byte((n >> 18) & 63))
+        out.push_byte(alphabet.byte((n >> 12) & 63))
+        out.push_byte(alphabet.byte((n >> 6) & 63))
+        out.push_byte('=')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn b64_idx(c: u8) -> u64 {
+    let alphabet = b64_alphabet()
+    let i = 0
+    while i < alphabet.len() {
+        if alphabet.byte(i) == c {
+            return i
+        }
+        i += 1
+    }
+    64
+}
+
+pub fn b64_decode(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() % 4 != 0 {
+        return .None
+    }
+    let out = Vec.with_capacity(text.len() / 4 * 3)
+    let i = 0
+    while i < text.len() {
+        let c0 = text.byte(i)
+        let c1 = text.byte(i + 1)
+        let c2 = text.byte(i + 2)
+        let c3 = text.byte(i + 3)
+        let v0 = b64_idx(c0)
+        let v1 = b64_idx(c1)
+        if v0 == 64 || v1 == 64 {
+            return .None
+        }
+        if c2 == '=' {
+            if c3 != '=' || i + 4 != text.len() {
+                return .None
+            }
+            out.push((((v0 << 2) | (v1 >> 4)) & 255).to_u8())
+        } else {
+            let v2 = b64_idx(c2)
+            if v2 == 64 {
+                return .None
+            }
+            if c3 == '=' {
+                if i + 4 != text.len() {
+                    return .None
+                }
+                out.push((((v0 << 2) | (v1 >> 4)) & 255).to_u8())
+                out.push(((((v1 & 15) << 4) | (v2 >> 2)) & 255).to_u8())
+            } else {
+                let v3 = b64_idx(c3)
+                if v3 == 64 {
+                    return .None
+                }
+                out.push((((v0 << 2) | (v1 >> 4)) & 255).to_u8())
+                out.push(((((v1 & 15) << 4) | (v2 >> 2)) & 255).to_u8())
+                out.push(((((v2 & 3) << 6) | v3) & 255).to_u8())
+            }
+        }
+        i += 4
+    }
+    .Some(out)
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn has_symlink_component(path: str) -> bool needs { std.sys.Fs } {
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    for part in path.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if prefix.is_empty() {
+            prefix = part.clone()
+        } else if prefix == "/" {
+            prefix = "/$part"
+        } else {
+            prefix = "$prefix/$part"
+        }
+        if lstat_opt(prefix) is .Some(st) {
+            if st.kind is .Symlink {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ensure_config_dir() -> StoreWrite needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    if has_symlink_component(dir) {
+        return .Unsafe
+    }
+    let existing = lstat_opt(dir)
+    if existing is .None {
+        std.sys.Fs.make_dir_all(dir) ?? return .IoError
+    } else {
+        let st = existing ?? return .IoError
+        if st.kind is .Symlink || !(st.kind is .Dir) {
+            return .Unsafe
+        }
+    }
+    let st = lstat_opt(dir) ?? return .IoError
+    if st.kind is .Symlink || !(st.kind is .Dir) {
+        return .Unsafe
+    }
+    let dir_bytes = std.bytes.of_str(dir)
+    let _ = lh.native.Native.chmod_nofollow(dir_bytes, 448)
+    .Ok
+}
+
+pub fn seal_session(cookies: CookieSet, origin: str) -> StoreWrite needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let pass = std.sys.Env.var_non_empty("LH_SECRETS_PASSPHRASE") ?? return .NoKey
+    let ready = ensure_config_dir()
+    if !(ready is .Ok) {
+        return ready
+    }
+    let path = config_path("session.json")
+    if has_symlink_component(path) {
+        return .Unsafe
+    }
+    let existing = lstat_opt(path)
+    if existing is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .File) {
+            return .Unsafe
+        }
+    }
+    let salt = Vec.filled<u8>(16, 0)
+    let nonce = Vec.filled<u8>(12, 0)
+    if lh.native.Native.random(mut salt) != 1 || lh.native.Native.random(mut nonce) != 1 {
+        return .CryptoError
+    }
+    let pass_bytes = std.bytes.of_str(pass)
+    let key = Vec.filled<u8>(32, 0)
+    if lh.native.Native.pbkdf2(pass_bytes, salt, 600000, mut key) != 1 {
+        return .CryptoError
+    }
+    let now = lh.native.Native.now_unix()
+    let extracted = if now > 0 { now.to_u64() } else { 0 }
+    let secret = SecretDoc {
+        origin: origin.clone(),
+        cookies: CookieDoc {
+            d2lSameSiteCanaryA: cookies.a.clone(),
+            d2lSameSiteCanaryB: cookies.b.clone(),
+            d2lSecureSessionVal: cookies.secure.clone(),
+            d2lSessionVal: cookies.session.clone(),
+        },
+        extracted_at_unix: extracted,
+    }
+    let plain_text = std.json.encode(secret)
+    let plain_bytes = std.bytes.of_str(plain_text)
+    let aad = "lh-v1|session|$origin"
+    let aad_bytes = std.bytes.of_str(aad)
+    let sealed = Vec.filled<u8>(plain_bytes.len() + 16, 0)
+    let sealed_len = Vec.filled<u64>(1, 0)
+    let sealed_ok = lh.native.Native.aes_gcm_seal(
+        key, nonce, aad_bytes, plain_bytes, mut sealed, mut sealed_len
+    )
+    if sealed_ok != 1 {
+        return .CryptoError
+    }
+    let envelope = EnvelopeDoc {
+        version: 1,
+        purpose: "session",
+        origin: origin.clone(),
+        key_source: "passphrase",
+        kdf: "pbkdf2-sha256",
+        iterations: 600000,
+        salt: b64_encode(salt),
+        nonce: b64_encode(nonce),
+        ciphertext: b64_encode(sealed[..sealed_len[0]]),
+    }
+    let encoded = std.json.encode(envelope)
+    let encoded_bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, encoded_bytes) ?? return .IoError
+    let path_bytes = std.bytes.of_str(path)
+    let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
+    .Ok
+}
+
+pub fn read_session(origin: str) -> SessionRead needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    if has_symlink_component(dir) {
+        return .Unsafe
+    }
+    let path = "$dir/session.json"
+    if has_symlink_component(path) {
+        return .Unsafe
+    }
+    let found = lstat_opt(path)
+    let st = found ?? return .Missing
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return .Unsafe
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) ?? return .Corrupt
+    let text = raw.to_str() ?? return .Corrupt
+    let envelope = std.json.decode<EnvelopeDoc>(text) ?? return .Corrupt
+    if envelope.version != 1 || envelope.purpose != "session" ||
+       envelope.origin != origin || envelope.key_source != "passphrase" ||
+       envelope.kdf != "pbkdf2-sha256" || envelope.iterations != 600000 {
+        return .Corrupt
+    }
+    let salt = b64_decode(envelope.salt) ?? return .Corrupt
+    if salt.len() != 16 {
+        return .Corrupt
+    }
+    let nonce = b64_decode(envelope.nonce) ?? return .Corrupt
+    if nonce.len() != 12 {
+        return .Corrupt
+    }
+    let sealed = b64_decode(envelope.ciphertext) ?? return .Corrupt
+    if sealed.len() < 16 || sealed.len() > 262144 {
+        return .Corrupt
+    }
+    let pass = std.sys.Env.var_non_empty("LH_SECRETS_PASSPHRASE") ?? return .Locked
+    let pass_bytes = std.bytes.of_str(pass)
+    let key = Vec.filled<u8>(32, 0)
+    if lh.native.Native.pbkdf2(pass_bytes, salt, 600000, mut key) != 1 {
+        return .Corrupt
+    }
+    let aad = "lh-v1|session|$origin"
+    let aad_bytes = std.bytes.of_str(aad)
+    let plain = Vec.filled<u8>(sealed.len(), 0)
+    let plain_len = Vec.filled<u64>(1, 0)
+    let open_ok = lh.native.Native.aes_gcm_open(
+        key, nonce, aad_bytes, sealed, mut plain, mut plain_len
+    )
+    if open_ok != 1 {
+        return .Locked
+    }
+    let plain_text = std.text.from_utf8_slice(plain[..plain_len[0]]) ?? return .Corrupt
+    let secret = std.json.decode<SecretDoc>(plain_text) ?? return .Corrupt
+    if secret.origin != origin {
+        return .Corrupt
+    }
+    let c = secret.cookies
+    if !valid_cookie_value(c.d2lSameSiteCanaryA) ||
+       !valid_cookie_value(c.d2lSameSiteCanaryB) ||
+       !valid_cookie_value(c.d2lSecureSessionVal) ||
+       !valid_cookie_value(c.d2lSessionVal) {
+        return .Corrupt
+    }
+    .Ok(SessionSecret {
+        cookies: CookieSet {
+            a: c.d2lSameSiteCanaryA.clone(),
+            b: c.d2lSameSiteCanaryB.clone(),
+            secure: c.d2lSecureSessionVal.clone(),
+            session: c.d2lSessionVal.clone(),
+        },
+        extracted_at_unix: secret.extracted_at_unix,
+    })
+}

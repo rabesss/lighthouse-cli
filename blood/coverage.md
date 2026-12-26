@@ -1,7 +1,7 @@
 # Lighthouse CLI Blood rewrite coverage map
 
 Reference: local `lighthouse-cli` at `b0eccdf2ea84061781d15314956d44770803164d` (Python Click tree, 80 registered leaves).
-Map owner: TASK-7. Status values: `not started`, `in progress`, `done`, `blocked`.
+Map owner: TASK-7. Status values: `not started`, `done`, `blocked`.
 
 A row is `done` only after an executed, passing side-by-side comparison against the same
 synthetic inputs. Passing evidence must name the comparison run and test identifier.

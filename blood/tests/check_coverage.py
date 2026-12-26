@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MAP = ROOT / "blood" / "coverage.md"
 INVENTORY = Path(__file__).resolve().parent / "coverage-inventory.json"
 ID_RE = re.compile(r"^[A-Z]+-\d{2}$")
-STATUSES = {"not started", "in progress", "done", "blocked"}
+STATUSES = {"not started", "done", "blocked"}
 NON_LEAF_PREFIX = "("
 
 
