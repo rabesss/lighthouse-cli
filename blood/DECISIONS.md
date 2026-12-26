@@ -425,3 +425,12 @@ URL secret/percent checks, truncation markers and exact human tree output;
 single-course grades merge paginated values and render reference tables.
 Private read differential now passes all 13 CFG cases, both CONTENT cases and
 RD-01; the remaining RD cases are still being aligned before staging read_parity.
+
+## Read parity tranche 1 staged
+
+The seven stable read comparison files (`__init__.py`, `support.py`,
+`cases_cfg.py`, `cases_content.py`, `cases_reads.py`, `run_differential.py`,
+`run_reference.py`) are staged as the independent CFG/CONTENT/RD-01..10 suite.
+Honest status at this commit: reference 25/25 pass, native 16/25 pass
+(CFG-01..13, CONTENT-01/02, RD-01); RD-02..10 remain native failures and no
+read coverage rows are credited yet. Role comparison files are not staged.
