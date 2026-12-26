@@ -17,6 +17,7 @@ pub struct MethodInfo {
 pub enum LoginOutcome {
     Success(lh.store.CookieSet)
     Deferred { message: str, recovery: str }
+    Interrupted
     Failed(str)
 }
 
@@ -749,6 +750,234 @@ priv fn format_proof(proof: Proof) -> str {
     label
 }
 
+pub enum PromptResult {
+    Ok(str)
+    Eof
+    Interrupted
+    Failed
+}
+
+priv fn prompt_write(text: str, to_stderr: bool) needs { std.sys.Stdio } {
+    try {
+        if to_stderr {
+            std.sys.Stdio.write_err_bytes(text)?
+        } else {
+            std.sys.Stdio.write_out(text)?
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn read_cooked_line() -> PromptResult needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(4096))
+    let line = try {
+        reader.next_line()?
+    } catch {
+        std.sys.IoError { kind: .UnexpectedEof, .. } => return .Eof,
+        _ => return .Failed,
+    }
+    match line {
+        .Some(value) => .Ok(value.trim().clone()),
+        .None => .Eof,
+    }
+}
+
+priv fn wait_cooked_line(watcher: view std.sys.SignalWatcher) -> PromptResult needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let queue = poll_opt ?? return read_cooked_line()
+    let poll = queue
+    let stdin_ok = try {
+        std.sys.Poll.register(
+            mut poll,
+            0,
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stdin_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        return read_cooked_line()
+    }
+    let sig_fd = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => std.os.BorrowedFd.raw_fd(fd),
+        .None => -1,
+    }
+    if sig_fd >= 0 {
+        try {
+            std.sys.Poll.register(
+                mut poll,
+                sig_fd,
+                std.sys.Token { raw: 2 },
+                std.sys.Interest.of(.Readable),
+            )?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    let outcome: PromptResult = .Failed
+    let done = false
+    let interrupted = false
+    while !done && !interrupted {
+        events.clear()
+        let waited = try {
+            std.sys.Poll.wait(mut poll, mut events, .None)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !waited {
+            outcome = .Failed
+            break
+        }
+        if std.sys.Poller.was_interrupted(poll) {
+            interrupted = true
+            break
+        }
+        let i: u64 = 0
+        while i < events.len() {
+            let event = events[i]
+            if event.token.raw == 2 {
+                interrupted = true
+                break
+            }
+            if event.token.raw == 1 {
+                outcome = read_cooked_line()
+                done = true
+                break
+            }
+            i += 1
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    if done {
+        return outcome
+    }
+    if interrupted {
+        return .Interrupted
+    }
+    .Failed
+}
+
+pub fn prompt_line(prompt: str, to_stderr: bool) -> PromptResult needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    prompt_write(prompt, to_stderr)
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(std.sys.Signal.Int)
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open(sigs)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match watcher_opt {
+        .None => read_cooked_line(),
+        .Some(watcher) => {
+            let outcome = wait_cooked_line(watcher)
+            std.sys.Signals.close(move watcher) ?? ()
+            outcome
+        },
+    }
+}
+
+priv fn proof_hint(auth_id: str) -> str {
+    if auth_id == "OneWaySMS" {
+        return "Check the SMS text message on your registered phone."
+    }
+    if auth_id == "PhoneAppOTP" {
+        return "Open Microsoft Authenticator and enter the 6-digit code."
+    }
+    if auth_id == "PhoneAppNotification" {
+        return "Approve the sign-in request in Microsoft Authenticator."
+    }
+    if auth_id == "TwoWayVoiceMobile" || auth_id == "TwoWayVoiceAlternateMobile" {
+        return "Answer the phone call and press # to approve the sign-in."
+    }
+    if auth_id == "TwoWayVoiceOffice" {
+        return "Answer the office phone call and press # to approve the sign-in."
+    }
+    "Enter the verification code from the method shown above."
+}
+
+priv fn proof_destination(proof: Proof) -> str {
+    match phone_mask(proof.data.clone()) {
+        .Some(masked) => masked,
+        .None => "your phone",
+    }
+}
+
+priv fn mfa_err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn print_mfa_banner(proofs: Vec<Proof>, selected: Proof) needs { std.sys.Stdio } {
+    mfa_err_line("\n--- Second factor required ---")
+    mfa_err_line("Registered verification methods on your account:")
+    for proof in proofs {
+        let marker = if proof.auth_method_id == selected.auth_method_id { " (selected)" } else { "" }
+        mfa_err_line("  • ${format_proof(proof.clone())}$marker")
+    }
+    let hint = proof_hint(selected.auth_method_id.clone())
+    if is_server_sent(selected.auth_method_id.clone()) {
+        mfa_err_line("\nA verification code was just sent to ${proof_destination(selected.clone())}.")
+        if selected.auth_method_id == "OneWaySMS" {
+            mfa_err_line("Delivery (SMS vs WhatsApp) is chosen by Microsoft; the CLI cannot force a channel.")
+        }
+    }
+    mfa_err_line("\n$hint")
+}
+
+enum ChoiceOutcome {
+    Ok(Proof)
+    Eof
+    Interrupted
+    Failed
+}
+
+priv fn prompt_proof_choice(proofs: Vec<Proof>) -> ChoiceOutcome needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    mfa_err_line("\nChoose a verification method:")
+    let index: u64 = 1
+    for proof in proofs.clone() {
+        let default = if proof.is_default { " (Microsoft default)" } else { "" }
+        mfa_err_line("  ${index}) ${format_proof(proof.clone())}$default")
+        index += 1
+    }
+    loop {
+        match prompt_line("Enter 1–${proofs.len()} [1]: ", true) {
+            .Ok(value) => {
+                let trimmed = value.trim()
+                let selected_text = if trimmed.is_empty() { "1" } else { trimmed }
+                let number = std.num.parse_u64(selected_text) ?? 0
+                if number >= 1 && number <= proofs.len() {
+                    return .Ok(proofs[number - 1].clone())
+                }
+                mfa_err_line("Invalid choice, try again.")
+            },
+            .Eof => return .Eof,
+            .Interrupted => return .Interrupted,
+            .Failed => return .Failed,
+        }
+    }
+}
+
 pub fn cli_method_for_auth_id(auth_id: str) -> str {
     if auth_id == "OneWaySMS" {
         return "sms"
@@ -1197,6 +1426,7 @@ struct MfaResult {
 enum MfaFlowOutcome {
     Page(Page)
     Deferred { message: str, recovery: str }
+    Interrupted
     Failed(str)
 }
 
@@ -1292,15 +1522,33 @@ priv fn handle_mfa(
     totp_code: Option<str>,
     totp_stdin: bool,
     defer: bool,
-) -> MfaFlowOutcome needs { lh.native.Native, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> MfaFlowOutcome needs {
+    lh.native.Native,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
     let proofs = parse_proofs(mfa_page.html)
     if proofs.is_empty() {
         return handle_legacy_mfa(mut c, mfa_page, original, totp_code, totp_stdin, method)
     }
-    let selected = match select_proof(proofs.clone(), method) {
-        .Ok(value) => value,
-        .Failed(msg) => return .Failed(msg),
-    }
+    let tty = lh.native.Native.isatty(0) != 0
+    let selected = if method == "choose" && proofs.len() > 1 && tty {
+        match prompt_proof_choice(proofs.clone()) {
+            .Ok(value) => value,
+            .Interrupted => return .Interrupted,
+            .Eof => return .Failed(generic_error()),
+            .Failed => return .Failed(generic_error()),
+        }
+    } else {
+        match select_proof(proofs.clone(), method) {
+            .Ok(value) => value,
+            .Failed(msg) => return .Failed(msg),
+        }
+    };
     let auth_id = selected.auth_method_id.clone()
     let is_otp = auth_id == "PhoneAppOTP"
     let codeless = is_codeless(auth_id.clone())
@@ -1340,6 +1588,9 @@ priv fn handle_mfa(
     let begin_session = j_str(begin_value, "SessionId")
     let begin_flow = j_str(begin_value, "FlowToken")
     let begin_ctx = j_str(begin_value, "Ctx")
+    if tty {
+        print_mfa_banner(proofs.clone(), selected.clone())
+    }
     if defer {
         let doc = pending_doc(
             mfa_config.clone(),
@@ -1368,13 +1619,22 @@ priv fn handle_mfa(
     let code = if codeless {
         ""
     } else if totp_stdin {
-        let reader = std.io.StdinLineReader.new(std.io.Options.default())
-        let line = try { reader.next_line()? } catch { _ => .None } ?? ""
-        let trimmed = line.trim().clone()
-        if trimmed.is_empty() {
+        let entered = if tty {
+            match prompt_line("Enter verification code: ", true) {
+                .Ok(value) => value.trim().clone(),
+                .Interrupted => return .Interrupted,
+                .Eof => "",
+                .Failed => "",
+            }
+        } else {
+            let reader = std.io.StdinLineReader.new(std.io.Options.default())
+            let line = try { reader.next_line()? } catch { _ => .None } ?? ""
+            line.trim().clone()
+        };
+        if entered.is_empty() {
             return .Failed("2FA code required after verification was sent.")
         }
-        trimmed
+        entered
     } else if is_otp {
         if totp_code is .Some(value) {
             let trimmed = value.trim().clone()
@@ -1382,6 +1642,17 @@ priv fn handle_mfa(
                 return .Failed("2FA code cannot be empty.")
             }
             trimmed
+        } else if tty {
+            let entered = match prompt_line("Enter verification code: ", true) {
+                .Ok(value) => value.trim().clone(),
+                .Interrupted => return .Interrupted,
+                .Eof => "",
+                .Failed => "",
+            }
+            if entered.is_empty() {
+                return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+            }
+            entered
         } else {
             return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
         }
@@ -1392,6 +1663,18 @@ priv fn handle_mfa(
                 return .Failed("2FA code cannot be empty.")
             }
             trimmed
+        } else if tty {
+            mfa_err_line("A verification code was just sent. Enter the code from this message (not an older one):")
+            let entered = match prompt_line("Enter verification code: ", true) {
+                .Ok(value) => value.trim().clone(),
+                .Interrupted => return .Interrupted,
+                .Eof => "",
+                .Failed => "",
+            }
+            if entered.is_empty() {
+                return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+            }
+            entered
         } else {
             return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
         }
@@ -1691,12 +1974,15 @@ pub fn login(
     totp_code: Option<str>,
     totp_stdin: bool,
     defer: bool,
+    human_progress: bool,
 ) -> LoginOutcome needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     // Resume a matching pending challenge before starting a fresh login.
     if totp_code is .Some(code) && !totp_stdin && mfa_method != "auto" && mfa_method != "choose" {
@@ -1735,9 +2021,13 @@ pub fn login(
     let saml_page = match walk {
         .Saml(page, _) => page,
         .Mfa(mfa_page) => {
+            if human_progress {
+                prompt_write("Password accepted. Completing second factor...\n", false)
+            }
             match handle_mfa(mut c, mfa_page, config.clone(), mfa_method, totp_code, totp_stdin, defer) {
                 .Page(page) => page,
                 .Deferred { message, recovery } => return .Deferred { message: message, recovery: recovery },
+                .Interrupted => return .Interrupted,
                 .Failed(msg) => return .Failed(msg),
             }
         },
@@ -1819,6 +2109,7 @@ priv fn complete_pending(mut c: Client, doc: PendingDoc, code: str) -> PendingOu
             let _ = recovery
             .Failed(generic_error())
         },
+        .Interrupted => .Failed(generic_error()),
     }
 }
 

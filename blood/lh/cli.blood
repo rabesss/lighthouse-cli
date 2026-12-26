@@ -139,6 +139,16 @@ priv enum MfaMethodsParse {
 priv enum CredentialResult {
     Ok(CredentialPair)
     Missing
+    EmptyUsername
+    EmptyPassword
+    Interrupted
+}
+
+priv enum HiddenRead {
+    Ok(str)
+    Eof
+    Interrupted
+    Failed
 }
 
 priv enum KeyCheck {
@@ -656,10 +666,245 @@ priv fn valid_mfa_method(method: str) -> bool {
         method == "push" || method == "choose"
 }
 
+priv fn hidden_write(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn restore_hidden(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    try {
+        std.sys.Tty.restore(fd, mode)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn hidden_raw_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let result: Option<std.sys.TtyMode> = try {
+        .Some(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move fd)
+    result
+}
+
+priv fn consume_hidden_chunk(chunk: std.bytes.Bytes, n: u64, mut buffer: std.bytes.Bytes, mut done: bool, mut eof: bool, mut interrupted: bool) {
+    let j: u64 = 0
+    while j < n && !done && !eof && !interrupted {
+        let b = chunk.byte(j)
+        if b == 13u8 || b == 10u8 {
+            done = true
+        } else if b == 4u8 {
+            if buffer.len() == 0 {
+                eof = true
+            } else {
+                done = true
+            }
+        } else if b == 3u8 {
+            interrupted = true
+        } else if b == 127u8 || b == 8u8 {
+            if buffer.len() > 0 {
+                buffer.truncate(buffer.len() - 1)
+            }
+        } else if buffer.len() < 4096 {
+            buffer.push_byte(b)
+        }
+        j += 1
+    }
+}
+
+priv fn read_hidden_loop(watcher: view std.sys.SignalWatcher, old_mode: std.sys.TtyMode) -> HiddenRead needs {
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let poll = poll_opt ?? {
+        restore_hidden(old_mode)
+        return .Failed
+    }
+    let stdin_ok = try {
+        std.sys.Poll.register(
+            mut poll,
+            0,
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stdin_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        restore_hidden(old_mode)
+        return .Failed
+    }
+    let sig_fd = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => std.os.BorrowedFd.raw_fd(fd),
+        .None => -1,
+    }
+    if sig_fd >= 0 {
+        try {
+            std.sys.Poll.register(
+                mut poll,
+                sig_fd,
+                std.sys.Token { raw: 2 },
+                std.sys.Interest.of(.Readable),
+            )?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    let buffer = std.bytes.Bytes.with_capacity(64)
+    let done = false
+    let eof = false
+    let interrupted = false
+    let failed = false
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    while !done && !eof && !interrupted && !failed {
+        events.clear()
+        let waited = try {
+            std.sys.Poll.wait(mut poll, mut events, .None)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !waited {
+            failed = true
+            break
+        }
+        if std.sys.Poller.was_interrupted(poll) {
+            interrupted = true
+            break
+        }
+        let i: u64 = 0
+        while i < events.len() && !done && !eof && !interrupted && !failed {
+            let event = events[i]
+            if event.token.raw == 2 {
+                interrupted = true
+                break
+            }
+            if event.token.raw == 1 {
+                if event.hangup && !event.readable {
+                    eof = true
+                    break
+                }
+                let chunk = std.bytes.Bytes.with_capacity(256)
+                let n = try {
+                    std.sys.Stdio.read_in(mut chunk)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        failed = true
+                        0
+                    },
+                }
+                if failed {
+                    break
+                }
+                if n == 0 {
+                    eof = true
+                    break
+                }
+                consume_hidden_chunk(chunk, n, mut buffer, mut done, mut eof, mut interrupted)
+            }
+            i += 1
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    restore_hidden(old_mode)
+    if interrupted {
+        return .Interrupted
+    }
+    if failed {
+        return .Failed
+    }
+    if eof && buffer.len() == 0 {
+        return .Eof
+    }
+    hidden_write("\n")
+    let text = buffer.to_str() ?? return .Failed
+    .Ok(text.trim().clone())
+}
+
+priv fn read_hidden(prompt: str) -> HiddenRead needs {
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    hidden_write(prompt)
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(std.sys.Signal.Int)
+    sigs.push(std.sys.Signal.Term)
+    sigs.push(std.sys.Signal.Hup)
+    sigs.push(std.sys.Signal.Quit)
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open(sigs)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let old_mode = hidden_raw_mode() ?? {
+        match watcher_opt {
+            .Some(watcher) => { std.sys.Signals.close(move watcher) ?? () },
+            .None => (),
+        }
+        return .Failed
+    }
+    match watcher_opt {
+        .None => {
+            restore_hidden(old_mode)
+            .Failed
+        },
+        .Some(watcher) => {
+            let outcome = read_hidden_loop(watcher, old_mode)
+            let drained: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(watcher)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let _ = drained
+            std.sys.Signals.close(move watcher) ?? ()
+            outcome
+        },
+    }
+}
+
+priv fn auth_interrupted(json_output: bool) -> u8 needs { std.sys.Stdio } {
+    if json_output {
+        emit_err_line("Error: Interrupted by user")
+        emit_out("${fail_envelope("auth_failed", "Interrupted by user")}\n")
+    } else {
+        emit_err_line("\nInterrupted.")
+    }
+    130
+}
+
 priv fn resolve_credentials(
     user_given: bool,
     user_value: str,
-) -> CredentialResult needs { std.sys.Env, lh.native.Native, std.sys.Fs, std.sys.Stdio } {
+    json_output: bool,
+    interactive: bool,
+) -> CredentialResult needs {
+    std.sys.Env,
+    lh.native.Native,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
+} {
     let username = ""
     if user_given {
         username = user_value.clone()
@@ -681,8 +926,33 @@ priv fn resolve_credentials(
             }
         }
     }
-    if username.is_empty() || password.is_empty() {
-        return .Missing
+    if !interactive {
+        if username.is_empty() || password.is_empty() {
+            return .Missing
+        }
+        return .Ok(CredentialPair { username: username, password: password })
+    }
+    if username.is_empty() {
+        match lh.sso.prompt_line("Username (email): ", json_output) {
+            .Ok(value) => { username = value.trim().clone() },
+            .Interrupted => return .Interrupted,
+            .Eof => { username = "" },
+            .Failed => return .Missing,
+        }
+    }
+    if password.is_empty() {
+        match read_hidden("Password: ") {
+            .Ok(value) => { password = value },
+            .Interrupted => return .Interrupted,
+            .Eof => { password = "" },
+            .Failed => return .Missing,
+        }
+    }
+    if username.is_empty() {
+        return .EmptyUsername
+    }
+    if password.is_empty() {
+        return .EmptyPassword
     }
     .Ok(CredentialPair { username: username, password: password })
 }
@@ -721,6 +991,25 @@ priv fn deferred_success(json_output: bool, message: str, recovery: str) -> u8 n
     0
 }
 
+priv fn print_command_guide() needs { std.sys.Stdio } {
+    emit_out("\nCommand guide:\n  Read only:      courses, semesters, content, grades, announcements,\n                  calendar, assignments, quizzes, quiz\n  Local files:    download, sync\n  Account/setup:  auth status, config courses\n  Remote change:  submit (uploads a file to Lighthouse)\n\nUse lh <command> --help for details.\n")
+}
+
+priv fn print_login_next_steps() needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    emit_out("\nTry next:\n  lh course list\n  lh semester list\n  lh assignments <course>\n  lh download <course> --dry-run\n  lh --help\n")
+    match lh.sso.prompt_line("\nShow the full command guide? [Y/n]: ", true) {
+        .Ok(value) => {
+            let answer = std.text.lower(value.trim().clone())
+            if answer.is_empty() || answer == "y" || answer == "yes" {
+                print_command_guide()
+            }
+        },
+        .Eof => emit_err_line(""),
+        .Interrupted => emit_err_line(""),
+        .Failed => emit_err_line(""),
+    }
+}
+
 priv fn persist_session(
     cfg: lh.transport.Config,
     json_output: bool,
@@ -728,11 +1017,14 @@ priv fn persist_session(
     save_credentials: bool,
     username: str,
     password: str,
+    show_next_steps: bool,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
     lh.native.Native,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     let lock = lh.store.acquire_sign_in_lock(120000)
     let fd = match lock {
@@ -784,6 +1076,9 @@ priv fn persist_session(
         emit_out("${ok_envelope(data)}\n")
     } else {
         emit_out("Login complete. Session saved and verified.\n")
+        if show_next_steps {
+            print_login_next_steps()
+        }
     }
     0
 }
@@ -801,12 +1096,19 @@ priv fn require_key_source(json_output: bool, create: bool) -> KeyCheck needs {
     }
 }
 
-priv fn emit_login_success(json_output: bool) -> u8 needs { std.sys.Stdio } {
+priv fn emit_login_success(json_output: bool, show_next_steps: bool) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
     if json_output {
         let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
         emit_out("${ok_envelope(data)}\n")
     } else {
         emit_out("Login complete. Session saved and verified.\n")
+        if show_next_steps {
+            print_login_next_steps()
+        }
     }
     0
 }
@@ -817,6 +1119,9 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Fs,
     lh.native.Native,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
 } {
     if has_help_flag(args, 2) {
         emit_out(login_help())
@@ -829,9 +1134,19 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if parsed.method_given && !valid_mfa_method(parsed.method_value.clone()) {
         return usage_error(args, 2, "lh auth login [OPTIONS]", "lh auth login", 2)
     }
-    let creds = match resolve_credentials(parsed.user_given, parsed.user_value.clone()) {
+    let interactive = lh.native.Native.isatty(0) != 0
+    let human_progress = interactive && !parsed.json_output
+    let creds = match resolve_credentials(
+        parsed.user_given,
+        parsed.user_value.clone(),
+        parsed.json_output,
+        interactive,
+    ) {
         .Ok(value) => value,
         .Missing => return auth_failure(parsed.json_output, "validation", lh.sso.missing_credentials_message()),
+        .EmptyUsername => return auth_failure(parsed.json_output, "validation", "Username cannot be empty."),
+        .EmptyPassword => return auth_failure(parsed.json_output, "validation", "Password cannot be empty."),
+        .Interrupted => return auth_interrupted(parsed.json_output),
     }
     let configured = ""
     if parsed.method_given {
@@ -839,7 +1154,6 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     } else if std.sys.Env.var_non_empty("LH_MFA_METHOD") is .Some(raw) {
         configured = std.text.lower(raw.trim().clone())
     }
-    let interactive = lh.native.Native.isatty(0) != 0
     let method = ""
     if !configured.is_empty() {
         method = configured.clone()
@@ -894,7 +1208,7 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 match outcome {
                     .Ok(_) => {
                         lh.store.clear_pending()
-                        return emit_login_success(parsed.json_output)
+                        return emit_login_success(parsed.json_output, human_progress)
                     },
                     .Unavailable => return auth_failure(
                         parsed.json_output,
@@ -919,6 +1233,14 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
     }
     let defer = !interactive && !parsed.totp_given && !totp_stdin
+    if human_progress && code is .None {
+        emit_out("Two-step sign-in: enter email and password first; then complete the verification method Microsoft selects.\n")
+        if method == "sms" {
+            emit_out("MFA preference: text message (--mfa-method sms).\n")
+        } else if method == "choose" {
+            emit_out("You will be asked to pick a verification method.\n")
+        }
+    }
     let outcome = lh.sso.login(
         lh.transport.clone_config(cfg),
         creds.username.clone(),
@@ -927,6 +1249,7 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         code,
         totp_stdin,
         defer,
+        human_progress,
     )
     match outcome {
         .Success(cookies) => persist_session(
@@ -936,8 +1259,10 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             parsed.save_credentials,
             creds.username,
             creds.password,
+            human_progress,
         ),
         .Deferred { message, recovery } => deferred_success(parsed.json_output, message, recovery),
+        .Interrupted => auth_interrupted(parsed.json_output),
         .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
     }
 }
@@ -948,6 +1273,8 @@ fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Fs,
     lh.native.Native,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     if has_help_flag(args, 2) {
         emit_out(verify_help())
@@ -973,7 +1300,7 @@ fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let outcome = lh.sso.verify_pending(lh.transport.clone_config(cfg), code)
     match outcome {
-        .Success(cookies) => persist_session(cfg, parsed.json_output, cookies, false, "", ""),
+        .Success(cookies) => persist_session(cfg, parsed.json_output, cookies, false, "", "", false),
         .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
     }
 }
@@ -983,6 +1310,9 @@ fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     lh.native.Native,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
 } {
     if has_help_flag(args, 2) {
         emit_out(mfa_methods_help())
@@ -992,9 +1322,17 @@ fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok(value) => value,
         .Invalid => return usage_error(args, 2, "lh auth mfa-methods [OPTIONS]", "lh auth mfa-methods", 2),
     }
-    let creds = match resolve_credentials(parsed.user_given, parsed.user_value.clone()) {
+    let interactive = lh.native.Native.isatty(0) != 0
+    let creds = match resolve_credentials(
+        parsed.user_given,
+        parsed.user_value.clone(),
+        parsed.json_output,
+        interactive,
+    ) {
         .Ok(value) => value,
         .Missing => return auth_failure(parsed.json_output, "validation", lh.sso.missing_credentials_message()),
+        .EmptyUsername | .EmptyPassword => return auth_failure(parsed.json_output, "validation", "Username and password are required."),
+        .Interrupted => return auth_interrupted(parsed.json_output),
     }
     let outcome = lh.sso.probe_methods(
         lh.transport.clone_config(cfg),
@@ -1278,6 +1616,9 @@ fn run_totp(args: Vec<str>) -> u8 needs {
     std.sys.Fs,
     lh.native.Native,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
 } {
     if args.len() == 2 || args[2] == "--help" {
         emit_out(totp_help())
@@ -1299,6 +1640,9 @@ fn run_totp_setup(args: Vec<str>) -> u8 needs {
     std.sys.Fs,
     lh.native.Native,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
 } {
     if has_help_flag(args, 3) {
         emit_out(totp_setup_help())
@@ -1325,7 +1669,18 @@ fn run_totp_setup(args: Vec<str>) -> u8 needs {
     if creds.username.is_empty() || creds.password.is_empty() {
         return auth_failure(json_output, "validation", lh.renewal.no_saved_credentials_message())
     }
-    let raw = read_secret_line()
+    let interactive = lh.native.Native.isatty(0) != 0
+    let raw = if interactive {
+        emit_err_line("Paste the authenticator secret key or otpauth:// URI (input is hidden).")
+        match read_hidden("Secret: ") {
+            .Ok(value) => value,
+            .Eof => "",
+            .Interrupted => return auth_interrupted(json_output),
+            .Failed => return auth_failure(json_output, "auth_failed", lh.sso.generic_error_message()),
+        }
+    } else {
+        read_secret_line()
+    }
     let secret = match lh.totp.parse_secret(raw) {
         .Ok(value) => value,
         .Failed(msg) => return auth_failure(json_output, "validation", msg),
@@ -2993,6 +3348,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Fs,
     lh.native.Native,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
 } {
     if args.is_empty() {
         emit_out(root_help())
@@ -3072,6 +3430,9 @@ fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Fs,
     lh.native.Native,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
 } {
     if args.len() == 1 {
         emit_out(auth_help())

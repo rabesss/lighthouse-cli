@@ -518,6 +518,12 @@ priv fn user_error(raw: str) -> str {
     if lower.starts_with("no courses to ") {
         return "No courses available for this operation."
     }
+    if lower.starts_with("course not found in your enrollments") {
+        return "Course not found in your enrollments. Run: lighthouse courses"
+    }
+    if lower.starts_with("course ") && lower.contains(" not found") {
+        return "Course not found. Run: lighthouse courses"
+    }
     if lower.starts_with("course not found") {
         return "Course not found. Run: lighthouse courses"
     }
@@ -600,6 +606,24 @@ priv fn user_error(raw: str) -> str {
     }
     if lower.starts_with("course is not in your tracked courses") {
         return "Course is not in your tracked courses."
+    }
+    if lower.contains("run: lighthouse config courses") {
+        return "Command failed. Run: lighthouse config courses"
+    }
+    if lower.contains("run: lighthouse auth login") {
+        return "Command failed. Run: lighthouse auth login"
+    }
+    if lower.contains("run: lighthouse auth verify") {
+        return "Command failed. Run: lighthouse auth verify"
+    }
+    if lower.contains("run: lighthouse courses") {
+        return "Command failed. Run: lighthouse courses"
+    }
+    if lower.contains("run: lighthouse semesters") {
+        return "Command failed. Run: lighthouse semesters"
+    }
+    if lower.contains("run: lighthouse assignments") {
+        return "Command failed. Run: lighthouse assignments"
     }
     "Command failed."
 }
@@ -1056,7 +1080,8 @@ priv fn validate_course_destination(root: str, dest: str) -> Option<str> needs {
         }
     }
     let manifest_path = "${normalized_dest}/.lh-manifest.json"
-    if has_symlink_between(manifest_path, normalized_root) {
+    if has_symlink_between(manifest_path, normalized_root) ||
+       (lstat_opt(manifest_path) is .Some(mst) && mst.kind is .Symlink) {
         return .Some("Course manifest is a symlinked path".clone())
     }
     .None
@@ -1072,7 +1097,7 @@ enum DirResult {
     Err(str)
 }
 
-priv fn topic_directory(dest: str, raw_path: str, warnings: Vec<str>, mut warnings_mut: bool) -> DirResult needs {
+priv fn topic_directory(dest: str, raw_path: str, mut warnings: Vec<str>, warnings_mut: bool) -> DirResult needs {
     std.sys.Env,
     std.sys.Fs,
 } {
@@ -1224,7 +1249,7 @@ priv fn mcontains(manifest: Manifest, key: str) -> bool {
     mget(manifest, key) is .Some(dummy)
 }
 
-priv fn mset(manifest: Manifest, key: str, value: std.json.Value) {
+priv fn mset(mut manifest: Manifest, key: str, value: std.json.Value) {
     let i: u64 = 0
     while i < manifest.entries.len() {
         let e = manifest.entries.get(i) ?? break
@@ -1237,7 +1262,7 @@ priv fn mset(manifest: Manifest, key: str, value: std.json.Value) {
     manifest.entries.push(MEntry { key: key.clone(), value: value })
 }
 
-priv fn mremove(manifest: Manifest, key: str) {
+priv fn mremove(mut manifest: Manifest, key: str) {
     let rebuilt = Vec.new<MEntry>()
     let i: u64 = 0
     while i < manifest.entries.len() {
@@ -1314,12 +1339,32 @@ priv fn manifest_entry_valid(entry: std.json.Value) -> bool {
         if !p.is_str() { return false }
     }
     if entry.get_view("size") is .Some(sz) {
-        let ok_int = (sz.as_u64() is .Some(n) && n <= 9223372036854775807)
-        if !ok_int { return false }
+        if !strict_nonneg_size(sz.clone()) { return false }
     } else {
         return false
     }
     true
+}
+
+priv fn strict_nonneg_size(sz: std.json.Value) -> bool {
+    match sz {
+        .Number { value } => {
+            if value.text.is_empty() {
+                return false
+            }
+            let i: u64 = 0
+            while i < value.text.len() {
+                let c = value.text.byte(i)
+                if c < '0' || c > '9' {
+                    return false
+                }
+                i += 1
+            }
+            let parsed = std.num.parse_u64(value.text.clone()) ?? return false
+            parsed <= 9223372036854775807
+        },
+        _ => false,
+    }
 }
 
 priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
@@ -1354,23 +1399,22 @@ priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
     while i < keys.len() {
         let key = keys.get(i) ?? break
         let value = values.get(i) ?? break
-        if !manifest_entry_valid(value.clone()) {
+        let normalized = normalize_entry(value.clone())
+        if !manifest_entry_valid(normalized.clone()) {
             return .Corrupt
         }
-        let normalized = normalize_entry(value.clone())
-        let dup = false
+        let replaced = false
         let j: u64 = 0
         while j < entries.len() {
             let e = entries.get(j) ?? break
             if e.key == key {
-                dup = true
+                let _ = entries.set(j, MEntry { key: key.clone(), value: normalized.clone() })
+                replaced = true
                 break
             }
             j += 1
         }
-        if dup {
-            // Keep first occurrence to avoid duplicate key ambiguity.
-        } else {
+        if !replaced {
             entries.push(MEntry { key: key.clone(), value: normalized })
         }
         i += 1
@@ -1405,7 +1449,7 @@ priv fn save_manifest(manifest: Manifest, path: str) -> bool needs { lh.native.N
     atomic_write_file(path, bytes)
 }
 
-priv fn manifest_add_topic(manifest: Manifest, tid: str, content: Vec<u8>, filename: str, lm: str) -> bool needs { lh.native.Native, std.sys.Clock } {
+priv fn manifest_add_topic(mut manifest: Manifest, tid: str, content: Vec<u8>, filename: str, lm: str) -> bool needs { lh.native.Native, std.sys.Clock } {
     let digest = sha256_hex(content.clone())
     if digest.is_empty() {
         return false
@@ -1417,11 +1461,11 @@ priv fn manifest_add_topic(manifest: Manifest, tid: str, content: Vec<u8>, filen
     o.push("size", jint(content.len()))
     o.push("downloaded_at", jstr(now))
     o.push("last_modified", jstr(lm))
-    mset(manifest, tid, o.finish())
+    mset(mut manifest, tid, o.finish())
     true
 }
 
-priv fn manifest_add_assignment(manifest: Manifest, key: str, content: Vec<u8>, filename: str, path: str) -> bool needs { lh.native.Native, std.sys.Clock } {
+priv fn manifest_add_assignment(mut manifest: Manifest, key: str, content: Vec<u8>, filename: str, path: str) -> bool needs { lh.native.Native, std.sys.Clock } {
     let digest = sha256_hex(content.clone())
     if digest.is_empty() {
         return false
@@ -1434,7 +1478,7 @@ priv fn manifest_add_assignment(manifest: Manifest, key: str, content: Vec<u8>, 
     o.push("downloaded_at", jstr(now))
     o.push("last_modified", jstr("".clone()))
     o.push("path", jstr(path))
-    mset(manifest, key, o.finish())
+    mset(mut manifest, key, o.finish())
     true
 }
 
