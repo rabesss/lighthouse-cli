@@ -1,5 +1,6 @@
 #include <gio/gio.h>
 #include <glib.h>
+#include <libsecret/secret.h>
 #include <libsoup/soup.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -200,6 +201,59 @@ int lh_file_unlock(int fd) {
     flock(fd, LOCK_UN);
     close(fd);
     return 1;
+}
+
+// New-state keyring entry uses its own schema/service attributes so it never
+// reads or overwrites an old Python CLI keyring entry.
+static const SecretSchema lh_keyring_schema = {
+    "lh.credential-key",
+    SECRET_SCHEMA_NONE,
+    {
+        { "service", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        { "username", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        { NULL, 0 },
+    },
+};
+
+// Returns 1 and copies the stored key into out/out_len when found, 0 when no
+// entry exists, or -1 when the keyring is unavailable or unreadable.
+int lh_keyring_get(uint8_t *out, size_t out_cap, uint64_t *out_len) {
+    if (!out || !out_len || out_cap == 0) return -1;
+    *out_len = 0;
+    GError *err = NULL;
+    gchar *value = secret_password_lookup_sync(
+        &lh_keyring_schema, NULL, &err,
+        "service", "lh", "username", "credential-key", NULL);
+    if (!value) {
+        if (err) {
+            g_clear_error(&err);
+            return -1;
+        }
+        return 0;
+    }
+    gsize n = strlen(value);
+    if (n == 0 || n > out_cap) {
+        secret_password_free(value);
+        return -1;
+    }
+    memcpy(out, value, n);
+    *out_len = (uint64_t)n;
+    secret_password_free(value);
+    return 1;
+}
+
+// Returns 1 when the new keyring entry was stored, 0 otherwise.
+int lh_keyring_set(const uint8_t *value, size_t n) {
+    if (!value || n == 0 || n > 4096 || memchr(value, 0, n) != NULL) return 0;
+    char *copy = g_strndup((const char *)value, n);
+    GError *err = NULL;
+    gboolean ok = secret_password_store_sync(
+        &lh_keyring_schema, SECRET_COLLECTION_DEFAULT,
+        "lh credential key", copy, NULL, &err,
+        "service", "lh", "username", "credential-key", NULL);
+    if (err) g_clear_error(&err);
+    g_free(copy);
+    return ok ? 1 : 0;
 }
 
 static gboolean header_name_eq(const char *line, size_t name_len, const char *want) {

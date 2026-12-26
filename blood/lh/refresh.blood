@@ -1,0 +1,199 @@
+namespace lh.refresh
+
+pub enum RefreshOutcome {
+    Ok(lh.store.CookieSet)
+    Failed(str)
+}
+
+pub fn generic_error_message() -> str {
+    "Authentication failed. Check your credentials and try again."
+}
+
+priv fn accepted_domain(domain: str) -> bool {
+    let normalized = std.text.ascii_lower_str(domain.trim_matches(".").clone())
+    normalized == "manipal.edu" || normalized.ends_with(".manipal.edu")
+}
+
+priv fn loopback_ws_url(raw: str, port: u64) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw.clone())
+    if lower.contains("?") || lower.contains("#") || lower.contains("@") || lower.contains("\\") {
+        return .None
+    }
+    let prefix = "ws://"
+    if !lower.starts_with(prefix) {
+        return .None
+    }
+    let rest = raw[prefix.len()..]
+    let slash = std.text.find(rest.clone(), "/") ?? return .None
+    let authority = "${rest[..slash]}"
+    let path = "${rest[slash..]}"
+    if path.is_empty() || path == "/" {
+        return .None
+    }
+    let host = ""
+    let port_text = ""
+    if authority.contains(":") {
+        let split = authority.split_once(":") ?? return .None
+        host = split.before
+        port_text = split.after
+    } else {
+        host = authority
+        port_text = "80"
+    }
+    let host_ok = std.text.eq_ignore_ascii_case(host.clone(), "127.0.0.1") ||
+        std.text.eq_ignore_ascii_case(host.clone(), "localhost")
+    if !host_ok || !port_text.is_empty() && port_text.byte(0) == '0' {
+        return .None
+    }
+    let parsed_port = std.num.parse_u64(port_text) ?? return .None
+    if parsed_port != port {
+        return .None
+    }
+    .Some("ws://127.0.0.1:${parsed_port}$path")
+}
+
+priv fn http_get_json(port: u64) -> Option<std.json.Value> needs { lh.native.Native } {
+    let url = "http://127.0.0.1:$port/json/version"
+    let url_bytes = std.bytes.of_str(url)
+    let method = std.bytes.of_str("GET")
+    let headers = std.bytes.of_str("Accept: application/json\r\n")
+    let empty: Vec<u8> = Vec.new()
+    let resp_headers = Vec.filled<u8>(8192, 0)
+    let resp_body = Vec.filled<u8>(1048576, 0)
+    let meta = Vec.filled<u64>(4, 0)
+    let rc = lh.native.Native.http_request(
+        method,
+        url_bytes,
+        headers,
+        empty,
+        10000,
+        1048576,
+        mut resp_headers,
+        mut resp_body,
+        mut meta,
+    )
+    if rc != 0 || meta[0] != 200 {
+        return .None
+    }
+    if meta[2] > resp_body.len() {
+        return .None
+    }
+    let body = resp_body.slice(0, meta[2])
+    let text = std.text.from_utf8_slice(body) ?? return .None
+    try {
+        let value = std.json.Value.parse(text)?
+        if value.is_object() {
+            return .Some(value)
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .None
+}
+
+priv fn parse_cookies(reply_text: str) -> RefreshOutcome {
+    let value = try {
+        std.json.Value.parse(reply_text)?
+    } catch {
+        std.json.Bad { .. } => return .Failed(generic_error_message()),
+    }
+    if !value.is_object() {
+        return .Failed(generic_error_message())
+    }
+    let result = value.get_view("result") ?? return .Failed(generic_error_message())
+    if !result.is_object() {
+        return .Failed(generic_error_message())
+    }
+    let cookies = result.get_view("cookies") ?? return .Failed(generic_error_message())
+    if !cookies.is_array() {
+        return .Failed(generic_error_message())
+    }
+    let a = ""
+    let b = ""
+    let secure = ""
+    let session = ""
+    let have_a = false
+    let have_b = false
+    let have_secure = false
+    let have_session = false
+    let count = cookies.len()
+    let i: u64 = 0
+    while i < count {
+        let item_opt = cookies.at_view(i)
+        if item_opt is .Some(item) {
+            if item.is_object() {
+                let name = ""
+                let value_text = ""
+                let domain = ""
+                let mut_name = false
+                if item.get_view("name") is .Some(field) {
+                    if field.as_str() is .Some(text) {
+                        name = text.clone()
+                        mut_name = true
+                    }
+                }
+                if item.get_view("value") is .Some(field) {
+                    if field.as_str() is .Some(text) {
+                        value_text = text.clone()
+                    }
+                }
+                if item.get_view("domain") is .Some(field) {
+                    if field.as_str() is .Some(text) {
+                        domain = text.clone()
+                    }
+                }
+                if mut_name && name.starts_with("d2l") && accepted_domain(domain.clone()) &&
+                   lh.store.valid_cookie_value(value_text.clone()) {
+                    let normalized = std.text.ascii_lower_str(domain.trim_matches(".").clone())
+                    let is_host_only = normalized == "lighthouse.manipal.edu"
+                    if name == "d2lSameSiteCanaryA" {
+                        if is_host_only || !have_a {
+                            a = value_text.clone()
+                            have_a = true
+                        }
+                    } else if name == "d2lSameSiteCanaryB" {
+                        if is_host_only || !have_b {
+                            b = value_text.clone()
+                            have_b = true
+                        }
+                    } else if name == "d2lSecureSessionVal" {
+                        if is_host_only || !have_secure {
+                            secure = value_text.clone()
+                            have_secure = true
+                        }
+                    } else if name == "d2lSessionVal" {
+                        if is_host_only || !have_session {
+                            session = value_text.clone()
+                            have_session = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !have_a || !have_b || !have_secure || !have_session {
+        return .Failed("Browser session is missing required D2L cookies.")
+    }
+    .Ok(lh.store.CookieSet { a: a, b: b, secure: secure, session: session })
+}
+
+pub fn extract_cookies(port: u64) -> RefreshOutcome needs { lh.native.Native } {
+    if port < 1 || port > 65535 {
+        return .Failed("CDP port must be an integer from 1 to 65535")
+    }
+    let discovery = http_get_json(port) ?? return .Failed(generic_error_message())
+    let ws_value = discovery.get_view("webSocketDebuggerUrl") ?? return .Failed(generic_error_message())
+    let raw_ws = ws_value.as_str() ?? return .Failed(generic_error_message())
+    let ws_url = loopback_ws_url(raw_ws.clone(), port) ?? return .Failed(generic_error_message())
+    let url_bytes = std.bytes.of_str(ws_url)
+    let request = "{\"id\":1,\"method\":\"Network.getAllCookies\"}"
+    let request_bytes = std.bytes.of_str(request)
+    let reply = Vec.filled<u8>(2097152, 0)
+    let len = lh.native.Native.ws_exchange(url_bytes, request_bytes, mut reply, 10000)
+    if len == 0 || len > reply.len() {
+        return .Failed(generic_error_message())
+    }
+    let text = std.text.from_utf8_slice(reply[..len]) ?? return .Failed(generic_error_message())
+    parse_cookies(text)
+}

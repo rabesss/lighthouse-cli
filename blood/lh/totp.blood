@@ -1,0 +1,293 @@
+namespace lh.totp
+
+pub struct Secret {
+    pub key: Vec<u8>
+    pub canonical: str
+}
+
+pub enum ParseOutcome {
+    Ok(Secret)
+    Failed(str)
+}
+
+pub enum CodeOutcome {
+    Ok(str)
+    Failed { message: str, category: str }
+}
+
+const INVALID_SECRET: str = "The authenticator secret is not valid base32."
+const EMPTY_SECRET: str = "The authenticator secret is empty."
+const BAD_KEY_LENGTH: str = "The authenticator secret has an unexpected length."
+const INVALID_URI: str = "The otpauth:// URI could not be read."
+const UNSUPPORTED_URI: str = "Only otpauth://totp URIs with SHA1, 6 digits and a 30-second period are supported."
+
+priv fn b32_alphabet() -> str {
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+}
+
+priv fn b32_value(c: u8) -> u64 {
+    if c >= 'A' && c <= 'Z' {
+        return (c - 'A').to_u64()
+    }
+    if c >= '2' && c <= '7' {
+        return (c - '2').to_u64() + 26
+    }
+    64
+}
+
+priv fn decode_base32(text: str) -> ParseOutcome {
+    let bytes = std.bytes.of_str(text)
+    let kept = Vec.new<u8>()
+    for b in bytes {
+        if std.text.is_ascii_space(b) || b == '-' {
+            continue
+        }
+        kept.push(std.text.ascii_upper(b))
+    }
+    let trimmed = 0
+    while trimmed < kept.len() && kept[kept.len() - 1 - trimmed] == '=' {
+        trimmed += 1
+    }
+    let n = kept.len() - trimmed
+    if n == 0 {
+        return .Failed(EMPTY_SECRET)
+    }
+    let i: u64 = 0
+    while i < n {
+        if b32_value(kept[i]) == 64 {
+            return .Failed(INVALID_SECRET)
+        }
+        i += 1
+    }
+    let rem = n % 8
+    if rem == 1 || rem == 3 || rem == 6 {
+        return .Failed(INVALID_SECRET)
+    }
+    let out = Vec.new<u8>()
+    let buffer: u64 = 0
+    let bits: u64 = 0
+    let j: u64 = 0
+    while j < n {
+        buffer = (buffer << 5) | b32_value(kept[j])
+        bits += 5
+        while bits >= 8 {
+            bits -= 8
+            out.push(((buffer >> bits) & 255).to_u8())
+        }
+        j += 1
+    }
+    if bits > 0 && (buffer & ((1 << bits) - 1)) != 0 {
+        return .Failed(INVALID_SECRET)
+    }
+    if out.len() < 10 || out.len() > 64 {
+        return .Failed(BAD_KEY_LENGTH)
+    }
+    .Ok(Secret { key: out.clone(), canonical: encode_base32(out) })
+}
+
+priv fn encode_base32(data: Vec<u8>) -> str {
+    let alphabet = b32_alphabet()
+    let out = ""
+    let buffer: u64 = 0
+    let bits: u64 = 0
+    for b in data {
+        buffer = (buffer << 8) | b.to_u64()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let idx = (buffer >> bits) & 31
+            out.push(alphabet[idx..idx + 1].clone())
+        }
+    }
+    if bits > 0 {
+        let idx = (buffer << (5 - bits)) & 31
+        out.push(alphabet[idx..idx + 1].clone())
+    }
+    out
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(text, needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn decode_uri_value(raw: str) -> Option<str> {
+    let out = ""
+    try {
+        std.enc.push_percent_decode_form(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(out)
+}
+
+priv fn secret_from_uri(text: str) -> ParseOutcome {
+    let lowered = std.text.ascii_lower_str(text)
+    if !lowered.starts_with("otpauth://") {
+        return .Failed(INVALID_URI)
+    }
+    let rest = text[10..]
+    let rest_len = rest.len()
+    let auth_end = 0
+    while auth_end < rest_len && rest.byte(auth_end) != '/' && rest.byte(auth_end) != '?' &&
+          rest.byte(auth_end) != '#' {
+        auth_end += 1
+    }
+    let authority = "${rest[..auth_end]}"
+    if !std.text.eq_ignore_ascii_case(authority, "totp") {
+        return .Failed(UNSUPPORTED_URI)
+    }
+    let query = ""
+    if auth_end < rest_len && rest.byte(auth_end) == '?' {
+        let q = "${rest[auth_end + 1..]}"
+        let hash = std.text.find(q.clone(), "#") ?? q.len()
+        query = "${q[..hash]}"
+    } else if find_opt("${rest[auth_end..]}", "?") is .Some(rel) {
+        let q = "${rest[auth_end + rel + 1..]}"
+        let hash = std.text.find(q.clone(), "#") ?? q.len()
+        query = "${q[..hash]}"
+    }
+    let secret_val = ""
+    let have_secret = false
+    let algorithm = "SHA1"
+    let digits = "6"
+    let period = "30"
+    if !query.is_empty() {
+        for part in query.split("&") {
+            if part.is_empty() {
+                return .Failed(INVALID_URI)
+            }
+            let pair = part.split_once("=") ?? return .Failed(INVALID_URI)
+            let name = decode_uri_value(pair.before.clone()) ?? return .Failed(INVALID_URI)
+            let val = decode_uri_value(pair.after.clone()) ?? return .Failed(INVALID_URI)
+            let key = std.text.ascii_lower_str(name.clone())
+            if key == "secret" {
+                if have_secret {
+                    return .Failed(INVALID_URI)
+                }
+                have_secret = true
+                secret_val = val
+            } else if key == "algorithm" {
+                if algorithm != "SHA1" && !std.text.eq_ignore_ascii_case(algorithm, "SHA1") {
+                    return .Failed(INVALID_URI)
+                }
+                algorithm = val
+            } else if key == "digits" {
+                digits = val
+            } else if key == "period" {
+                period = val
+            }
+        }
+    }
+    if !have_secret || secret_val.is_empty() {
+        return .Failed(EMPTY_SECRET)
+    }
+    if !std.text.eq_ignore_ascii_case(algorithm, "SHA1") || digits != "6" || period != "30" {
+        return .Failed(UNSUPPORTED_URI)
+    }
+    decode_base32(secret_val)
+}
+
+pub fn parse_secret(input: str) -> ParseOutcome {
+    let text = input.trim()
+    if text.is_empty() {
+        return .Failed(EMPTY_SECRET)
+    }
+    if text.len() > 2048 {
+        return .Failed(BAD_KEY_LENGTH)
+    }
+    let lowered = std.text.ascii_lower_str(text)
+    if lowered.starts_with("otpauth://") {
+        return secret_from_uri(text)
+    }
+    decode_base32(text)
+}
+
+pub fn time_step(now_unix: i64) -> i64 {
+    if now_unix < 0 {
+        return 0
+    }
+    now_unix / 30
+}
+
+pub fn code_for_step(key: Vec<u8>, step: i64) -> str needs { lh.native.Native } {
+    let counter = Vec.filled<u8>(8, 0)
+    let val = if step > 0 { step.to_u64() } else { 0 }
+    let i: u64 = 0
+    while i < 8 {
+        counter[7 - i] = ((val >> (i * 8)) & 255).to_u8()
+        i += 1
+    }
+    let mac = Vec.filled<u8>(20, 0)
+    if lh.native.Native.hmac_sha1(key, counter, mut mac) != 1 {
+        return ""
+    }
+    let offset = (mac[19] & 15).to_u64()
+    let binary = ((mac[offset].to_u64() & 127) << 24) |
+        (mac[offset + 1].to_u64() << 16) |
+        (mac[offset + 2].to_u64() << 8) |
+        mac[offset + 3].to_u64()
+    let value = binary % 1000000
+    let digits = ""
+    std.text.push_u64(mut digits, value)
+    let out = ""
+    let zeros = 6 - digits.len()
+    while out.len() < zeros {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+pub fn provide_stored_code(
+    username: str,
+    secret_b32: str,
+    last_step: i64,
+    origin: str,
+) -> CodeOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let parsed = match parse_secret(secret_b32.clone()) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "store" },
+    }
+    let now = lh.native.Native.now_unix()
+    let step = time_step(now)
+    if last_step >= step {
+        let wait = (last_step + 1) * 30 - now
+        if wait > 0 && wait <= 31 {
+            let nap_ms = wait * 1000 + 50
+            std.time.sleep(std.time.millis(nap_ms))
+        }
+        let now_after = lh.native.Native.now_unix()
+        if time_step(now_after) <= last_step {
+            return .Failed {
+                message: "No fresh authenticator time step is available.",
+                category: "clock_skew",
+            }
+        }
+    }
+    let resume_now = lh.native.Native.now_unix()
+    let use_step = time_step(resume_now)
+    if use_step <= last_step {
+        return .Failed {
+            message: "No fresh authenticator time step is available.",
+            category: "clock_skew",
+        }
+    }
+    let stored = lh.store.seal_authenticator(username, parsed.canonical.clone(), use_step, origin)
+    match stored {
+        .Ok => (),
+        .NoKey => return .Failed { message: "No encryption key source is available.", category: "store" },
+        .Unsafe => return .Failed { message: "Local sign-in data could not be read or written.", category: "store" },
+        .IoError => return .Failed { message: "Local sign-in data could not be read or written.", category: "store" },
+        .CryptoError => return .Failed { message: "Local sign-in data could not be read or written.", category: "store" },
+    }
+    .Ok(code_for_step(parsed.key.clone(), use_step))
+}

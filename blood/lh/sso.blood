@@ -156,7 +156,7 @@ priv fn unsafe_endpoint_message() -> str {
 }
 
 pub fn no_key_message() -> str {
-    "No encryption key source is available. Set LH_SECRETS_PASSPHRASE."
+    "No encryption key source is available. Set LH_SECRETS_PASSPHRASE or configure a system keyring backend."
 }
 
 pub fn missing_credentials_message() -> str {
@@ -1877,5 +1877,201 @@ pub fn probe_methods(
         .PasswordChange(code) => .Failed(expired_message(code)),
         .Stop(page) => .Failed(stop_failure(page)),
         .Failed(msg) => .Failed(msg),
+    }
+}
+
+pub enum StoredLoginOutcome {
+    Success(lh.store.CookieSet)
+    Failed { message: str, category: str }
+}
+
+priv fn categorize_sso_code(code: Option<u64>) -> str {
+    if code is .Some(c) {
+        if c == 50034 || c == 50053 || c == 50055 || c == 50056 || c == 50057 ||
+           c == 50126 || c == 50133 || c == 50144 {
+            return "credentials_rejected"
+        }
+        if c == 50059 {
+            return "network"
+        }
+    }
+    "interrupt"
+}
+
+priv fn categorize_stop_page(page: Page) -> StoredLoginOutcome {
+    if page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    let config = page_config(page)
+    let code = lh.html.error_code(config)
+    .Failed { message: sso_failure_message(code), category: categorize_sso_code(code) }
+}
+
+priv fn finish_stored_success(mut c: Client, saml_page: Page) -> StoredLoginOutcome needs { lh.native.Native } {
+    let cookies = match post_saml_and_home(mut c, saml_page) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "interrupt" },
+    }
+    .Success(cookies)
+}
+
+priv fn stored_after_mfa_walk(mut c: Client, page: Page) -> StoredLoginOutcome needs { lh.native.Native } {
+    match walk_to_terminal(mut c, page) {
+        .Saml(saml_page, _) => finish_stored_success(mut c, saml_page),
+        .Mfa(_) => .Failed { message: "2FA verification failed. Request a new code and try again.", category: "interrupt" },
+        .PasswordChange(code) => .Failed { message: expired_message(code), category: "credentials_rejected" },
+        .Stop(stop_page) => categorize_stop_page(stop_page),
+        .Failed(msg) => .Failed { message: msg, category: "network" },
+    }
+}
+
+priv fn handle_stored_mfa(
+    mut c: Client,
+    mfa_page: Page,
+    original: MsConfig,
+    username: str,
+    secret_b32: str,
+    last_step: i64,
+) -> StoredLoginOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let proofs = parse_proofs(mfa_page.html)
+    if proofs.is_empty() {
+        return .Failed { message: "This sign-in page cannot use the stored authenticator.", category: "method_unavailable" }
+    }
+    let selected = match select_proof(proofs.clone(), "app") {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "method_unavailable" },
+    }
+    if selected.auth_method_id != "PhoneAppOTP" {
+        return .Failed { message: "The account offers no authenticator-app code method.", category: "method_unavailable" }
+    }
+    let mfa_config = match lh.html.find_config(mfa_page.html) {
+        .Some(value) => config_from_value(mfa_page.clone(), value),
+        .None => original.clone(),
+    };
+    let begin_url = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(mfa_config.begin_url.clone(), "/common/SAS/BeginAuth")) ?? return .Failed { message: unsafe_endpoint_message(), category: "interrupt" }
+    let begin_json = make_begin_payload(selected.auth_method_id.clone(), mfa_config.sctx.clone(), mfa_config.sft.clone())
+    let begin_headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+    let begin_resp = post_json(mut c, begin_url, begin_json, begin_headers)
+    let begin_page = match begin_resp {
+        .Transport => return .Failed { message: generic_error(), category: "network" },
+        .Ok(value) => value,
+    }
+    if begin_page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    let begin_value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(begin_page.html), 32)?
+    } catch {
+        std.json.Bad { .. } => return .Failed { message: "Microsoft MFA BeginAuth returned an invalid response.", category: "interrupt" },
+    }
+    if !begin_value.is_object() {
+        return .Failed { message: "Microsoft MFA BeginAuth returned an invalid response.", category: "interrupt" }
+    }
+    if !j_bool(begin_value, "Success") {
+        return .Failed { message: "MFA setup failed. Try a different --mfa-method.", category: "interrupt" }
+    }
+    let begin_session = j_str(begin_value, "SessionId")
+    let begin_flow = j_str(begin_value, "FlowToken")
+    let begin_ctx = j_str(begin_value, "Ctx")
+    let origin = lh.transport.lighthouse_origin()
+    let code = match lh.totp.provide_stored_code(username, secret_b32, last_step, origin) {
+        .Ok(value) => value,
+        .Failed { message, category } => return .Failed { message: message, category: category },
+    }
+    let end_url = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(mfa_config.end_url.clone(), "/common/SAS/EndAuth")) ?? return .Failed { message: unsafe_endpoint_message(), category: "interrupt" }
+    let process_url = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(mfa_config.url_post.clone(), "/common/SAS/ProcessAuth")) ?? return .Failed { message: unsafe_endpoint_message(), category: "interrupt" }
+    let mut_flow = if begin_flow.is_empty() { mfa_config.sft.clone() } else { begin_flow.clone() }
+    let mut_ctx = if begin_ctx.is_empty() { mfa_config.sctx.clone() } else { begin_ctx.clone() }
+    let payload = make_end_payload(selected.auth_method_id.clone(), mut_ctx.clone(), mut_flow.clone(), begin_session.clone(), code.clone())
+    let end_headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+    let end_resp = post_json(mut c, end_url, payload, end_headers)
+    let end_page = match end_resp {
+        .Transport => return .Failed { message: generic_error(), category: "network" },
+        .Ok(value) => value,
+    }
+    if end_page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    let end_data = parse_end_data(end_page.html) ?? return .Failed { message: "Microsoft MFA EndAuth returned an invalid response.", category: "interrupt" }
+    if !end_data.success {
+        return .Failed { message: "The authenticator code was rejected.", category: "code_rejected" }
+    }
+    if !end_data.flow.is_empty() {
+        mut_flow = end_data.flow.clone()
+    }
+    if !end_data.ctx.is_empty() {
+        mut_ctx = end_data.ctx.clone()
+    }
+    let fields = Vec.new<lh.html.Field>()
+    let sft_key = choice_or(mfa_config.sft_name.clone(), "flowToken")
+    fields.push(lh.html.Field { name: sft_key, value: mut_flow })
+    fields.push(lh.html.Field { name: "request", value: mut_ctx })
+    let login_name = mfa_config.s_post_username.clone()
+    if !login_name.is_empty() {
+        fields.push(lh.html.Field { name: "login", value: login_name })
+    }
+    if !mfa_config.canary.is_empty() {
+        fields.push(lh.html.Field { name: "canary", value: mfa_config.canary.clone() })
+    }
+    let fetched = post_form(mut c, process_url, fields)
+    let process_page = match fetched {
+        .Transport => return .Failed { message: generic_error(), category: "network" },
+        .Ok(value) => value,
+    }
+    let cfg_after = page_config(process_page)
+    if lh.html.password_change_code(cfg_after) is .Some(expired_code) {
+        return .Failed { message: expired_message(expired_code), category: "credentials_rejected" }
+    }
+    if lh.html.is_mfa_page(process_page.html, cfg_after) {
+        return .Failed { message: "2FA verification failed. Request a new code and try again.", category: "interrupt" }
+    }
+    stored_after_mfa_walk(mut c, process_page)
+}
+
+pub fn login_stored(
+    cfg: lh.transport.Config,
+    username: str,
+    password: str,
+    secret_b32: str,
+    last_step: i64,
+) -> StoredLoginOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let client = new_client(cfg)
+    let ms_url = initiate_saml(mut client) ?? return .Failed { message: "Failed to redirect to Microsoft SSO.", category: "network" }
+    let config = match get_ms_config(mut client, ms_url) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "interrupt" },
+    };
+    let config = config
+    if !config.url_get_credential_type.is_empty() {
+        config = match prepare_username_http(mut client, config, username.clone()) {
+            .Ok(value) => value,
+            .Failed(msg) => return .Failed { message: msg, category: "network" },
+        }
+    }
+    let page_opt = post_password(mut client, config.clone(), username.clone(), password.clone())
+    let page = match page_opt {
+        .Some(value) => value,
+        .None => return .Failed { message: generic_error(), category: "network" },
+    }
+    if page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    match walk_to_terminal(mut client, page) {
+        .Saml(saml_page, _) => finish_stored_success(mut client, saml_page),
+        .Mfa(mfa_page) => handle_stored_mfa(mut client, mfa_page, config.clone(), username, secret_b32, last_step),
+        .PasswordChange(code) => .Failed { message: expired_message(code), category: "credentials_rejected" },
+        .Stop(stop_page) => categorize_stop_page(stop_page),
+        .Failed(msg) => .Failed { message: msg, category: "network" },
     }
 }

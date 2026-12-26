@@ -22,6 +22,13 @@ no-follow `renewal.lock` batch. No additional coverage rows are marked done yet:
 the side-by-side comparison suite is being corrected, and rows stay `not started`
 until their full workflows pass both targets.
 
+Implementation checkpoint (renewal/TOTP batch, parent `c64baa2`) adds TOTP
+setup/remove, keyring and authenticator artifacts, renewal breaker/unattended
+status, browser refresh, legacy plaintext session upgrade, and refresh/TOTP
+help. No additional coverage rows are marked done yet pending the relayed
+corrected differential suite; rows stay `not started` unless their full
+workflow passes both targets.
+
 ## Root and CLI contract
 
 | ID | Old leaf | Old options / distinct workflow | Reference source | Reference tests | New command | Status | Comparison evidence |

@@ -72,6 +72,27 @@ priv struct ProbeData {
     methods: Vec<lh.sso.MethodInfo>
 }
 
+@derive(std.Json)
+priv struct ConfiguredData {
+    configured: bool
+}
+
+@derive(std.Json)
+priv struct RemovedData {
+    removed: bool
+}
+
+priv struct RefreshArgs {
+    json_output: bool
+    port_given: bool
+    port_value: str
+}
+
+priv enum RefreshParse {
+    Ok(RefreshArgs)
+    Invalid
+}
+
 priv struct LoginArgs {
     json_output: bool
     user_given: bool
@@ -120,6 +141,11 @@ priv enum CredentialResult {
     Missing
 }
 
+priv enum KeyCheck {
+    Ok
+    Failed(u8)
+}
+
 priv enum ImportParse {
     Ok(lh.store.CookieSet)
     Invalid
@@ -134,7 +160,7 @@ pub fn root_help() -> str {
 }
 
 pub fn auth_help() -> str {
-    "Usage: lh auth [OPTIONS] COMMAND [ARGS]...\n\n  Manage authentication (session cookies).\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  import-session  Import origin-bound cookies from JSON stdin into encrypted storage.\n  login           Log in to D2L through Microsoft SSO.\n  mfa-methods     List the account's MFA methods without triggering a challenge.\n  refresh         Refresh cookies from a signed-in browser through loopback CDP.\n  status          Check if stored cookies are still valid.\n  totp-remove     Delete the stored authenticator secret.\n  totp-setup      Store an authenticator-app secret so expired sessions sign in again unattended.\n  verify          Complete login with the verification code from the current auth login session.\n"
+    "Usage: lh auth [OPTIONS] COMMAND [ARGS]...\n\n  Manage authentication (session cookies).\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  import-session  Import origin-bound cookies from JSON stdin into encrypted storage.\n  login           Log in to D2L through Microsoft SSO.\n  mfa-methods     List the account's MFA methods without triggering a challenge.\n  refresh         Refresh cookies from a signed-in browser through loopback CDP.\n  status          Check if stored cookies are still valid.\n  totp            Manage the stored authenticator secret for unattended sign-in.\n  verify          Complete login with the verification code from the current auth login session.\n"
 }
 
 pub fn status_help() -> str {
@@ -151,6 +177,22 @@ pub fn login_help() -> str {
 
 pub fn verify_help() -> str {
     "Usage: lh auth verify [OPTIONS] CODE\n\n  Complete login with the verification code from the current auth login session.\n\n  Use after lh auth login prints \"Verification code sent.\" Do not run a second\n  lh auth login; that sends a new code and invalidates the previous one.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+pub fn refresh_help() -> str {
+    "Usage: lh auth refresh [OPTIONS]\n\n  Refresh cookies from a signed-in browser through loopback CDP.\n\n  The browser must already be running with a CDP port and signed in to\n  lighthouse.manipal.edu. LH_CDP_PORT supplies the default port.\n\nOptions:\n  --cdp-port TEXT  Loopback Chrome DevTools Protocol port (default: 34165).\n  --json           Output this command's JSON result.\n  --help           Show this message and exit.\n"
+}
+
+pub fn totp_help() -> str {
+    "Usage: lh auth totp [OPTIONS] COMMAND [ARGS]...\n\n  Manage the stored authenticator secret for unattended sign-in.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  remove  Delete the stored authenticator secret.\n  setup   Store an authenticator-app secret so expired sessions sign in again unattended.\n"
+}
+
+pub fn totp_setup_help() -> str {
+    "Usage: lh auth totp setup [OPTIONS]\n\n  Store an authenticator-app secret so expired sessions sign in again unattended.\n\n  The secret is read from stdin as a base32 key or otpauth://totp URI and is\n  never accepted as a command-line argument. Saved credentials are required.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+pub fn totp_remove_help() -> str {
+    "Usage: lh auth totp remove [OPTIONS]\n\n  Delete the stored authenticator secret.\n\n  Saved credentials and cookies stay. Remove the app from Microsoft security info\n  as well to finish revoking the stored authenticator.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
 }
 
 pub fn mfa_methods_help() -> str {
@@ -560,6 +602,55 @@ priv fn parse_mfa_methods(args: Vec<str>, from: u64) -> MfaMethodsParse {
     .Ok(parsed)
 }
 
+priv fn parse_refresh(args: Vec<str>, from: u64) -> RefreshParse {
+    let parsed = RefreshArgs { json_output: false, port_given: false, port_value: "" }
+    let i = from
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            parsed.json_output = true
+        } else if arg == "--cdp-port" {
+            if i + 1 >= args.len() {
+                return .Invalid
+            }
+            parsed.port_given = true
+            parsed.port_value = args[i + 1].clone()
+            i += 1
+        } else if arg.starts_with("--cdp-port=") {
+            parsed.port_given = true
+            parsed.port_value = arg[11..].clone()
+        } else if arg == "--" {
+            if i + 1 != args.len() {
+                return .Invalid
+            }
+        } else {
+            return .Invalid
+        }
+        i += 1
+    }
+    .Ok(parsed)
+}
+
+priv fn parse_cdp_port(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(trimmed) ?? return .None
+    if value < 1 || value > 65535 {
+        return .None
+    }
+    .Some(value)
+}
+
 priv fn valid_mfa_method(method: str) -> bool {
     method == "auto" || method == "sms" || method == "app" || method == "call" ||
         method == "push" || method == "choose"
@@ -650,6 +741,18 @@ priv fn persist_session(
         .Store => return auth_failure(json_output, "storage", store_error_text()),
     }
     let origin = lh.transport.lighthouse_origin()
+    let sealed = lh.store.seal_session(cookies.clone(), origin)
+    match sealed {
+        .Ok => (),
+        .NoKey => {
+            lh.store.release_sign_in_lock(fd)
+            return auth_failure(json_output, "storage", lh.sso.no_key_message())
+        },
+        _ => {
+            lh.store.release_sign_in_lock(fd)
+            return auth_failure(json_output, "storage", store_error_text())
+        },
+    }
     let cookie = lh.store.cookie_header(cookies.clone())
     let probe = lh.transport.http_get(
         lh.transport.clone_config(cfg),
@@ -667,18 +770,6 @@ priv fn persist_session(
         lh.store.release_sign_in_lock(fd)
         return auth_failure(json_output, "auth_failed", "Login completed but session verification failed. Try: lighthouse auth login")
     }
-    let sealed = lh.store.seal_session(cookies.clone(), origin)
-    match sealed {
-        .Ok => (),
-        .NoKey => {
-            lh.store.release_sign_in_lock(fd)
-            return auth_failure(json_output, "storage", lh.sso.no_key_message())
-        },
-        _ => {
-            lh.store.release_sign_in_lock(fd)
-            return auth_failure(json_output, "storage", store_error_text())
-        },
-    }
     if save_credentials {
         let saved = lh.store.seal_credentials(username.clone(), password.clone(), origin)
         if !(saved is .Ok) {
@@ -688,6 +779,29 @@ priv fn persist_session(
     }
     lh.store.clear_pending()
     lh.store.release_sign_in_lock(fd)
+    if json_output {
+        let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        emit_out("Login complete. Session saved and verified.\n")
+    }
+    0
+}
+
+priv fn require_key_source(json_output: bool, create: bool) -> KeyCheck needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    match lh.store.preflight_key(create) {
+        .Ok(_) => .Ok,
+        .NoKey => .Failed(auth_failure(json_output, "storage", lh.sso.no_key_message())),
+        .UnsafePath => .Failed(auth_failure(json_output, "auth_failed", lh.sso.generic_error_message())),
+    }
+}
+
+priv fn emit_login_success(json_output: bool) -> u8 needs { std.sys.Stdio } {
     if json_output {
         let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
         emit_out("${ok_envelope(data)}\n")
@@ -759,8 +873,50 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     } else {
         .None
     };
-    if !lh.store.has_key_source() {
-        return auth_failure(parsed.json_output, "storage", lh.sso.no_key_message())
+    match require_key_source(parsed.json_output, true) {
+        .Ok => (),
+        .Failed(code) => return code,
+    }
+    let explicit_method = if !configured.is_empty() { method.clone() } else { "" }
+    let stored_candidate = !parsed.totp_given && !totp_stdin &&
+        (explicit_method.is_empty() || explicit_method == "app")
+    if stored_candidate {
+        match lh.renewal.stored_lookup(creds.username.clone()) {
+            .Match(_) => {
+                emit_err_line(lh.renewal.stored_notice())
+                let outcome = lh.renewal.renew(
+                    lh.transport.clone_config(cfg),
+                    false,
+                    creds.username.clone(),
+                    creds.password.clone(),
+                    parsed.save_credentials,
+                )
+                match outcome {
+                    .Ok(_) => {
+                        lh.store.clear_pending()
+                        return emit_login_success(parsed.json_output)
+                    },
+                    .Unavailable => return auth_failure(
+                        parsed.json_output,
+                        "auth_failed",
+                        lh.renewal.no_matching_authenticator_message(),
+                    ),
+                    .Failed(category) => {
+                        let code = if category == "store" || category == "busy" { "storage" } else { "auth_failed" }
+                        return auth_failure(
+                            parsed.json_output,
+                            code,
+                            lh.renewal.stored_login_failure_message(category),
+                        )
+                    },
+                }
+            },
+            .Unreadable => {
+                emit_err_line("Warning: ignoring an unreadable stored authenticator (Authentication failed. Check your credentials and try again.).")
+            },
+            .Missing => (),
+            .Mismatch => (),
+        }
     }
     let defer = !interactive && !parsed.totp_given && !totp_stdin
     let outcome = lh.sso.login(
@@ -811,8 +967,9 @@ fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if !lh.store.pending_exists() {
         return auth_failure(parsed.json_output, "auth_failed", "No pending MFA session. Run: lighthouse auth login --mfa-method sms")
     }
-    if !lh.store.has_key_source() {
-        return auth_failure(parsed.json_output, "storage", lh.sso.no_key_message())
+    match require_key_source(parsed.json_output, true) {
+        .Ok => (),
+        .Failed(code) => return code,
     }
     let outcome = lh.sso.verify_pending(lh.transport.clone_config(cfg), code)
     match outcome {
@@ -870,6 +1027,354 @@ fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             }
             0
         },
+    }
+}
+
+priv fn unattended_convert(state: lh.renewal.UnattendedState) -> Unattended {
+    Unattended { configured: state.configured, blocked: state.blocked }
+}
+
+priv fn current_unattended() -> Unattended needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    unattended_convert(lh.renewal.unattended_status())
+}
+
+priv fn status_success_output(
+    json_output: bool,
+    names: Vec<str>,
+    renewed: bool,
+    extracted_at_unix: u64,
+    state: Unattended,
+) -> u8 needs { std.sys.Stdio, lh.native.Native } {
+    if json_output {
+        let data = std.json.encode(StatusSuccessData {
+            valid: true,
+            cookies: names.clone(),
+            renewed: renewed,
+            unattended_login: state.clone(),
+        })
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        if renewed {
+            emit_out("Session renewed.\n")
+        }
+        let joined = std.text.join(names, ", ")
+        emit_out("Session valid. Cookies: $joined\n")
+        if !renewed {
+            let now = lh.native.Native.now_unix()
+            if now > 0 && extracted_at_unix > 0 {
+                let now_u = now.to_u64()
+                if now_u > extracted_at_unix {
+                    let elapsed = now_u - extracted_at_unix
+                    if elapsed > 345600 {
+                        let tenths = elapsed * 10 / 86400
+                        let whole = tenths / 10
+                        let frac = tenths % 10
+                        emit_err_line("Warning: stored cookies are ${whole}.${frac} days old. Consider running: lighthouse auth login")
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn run_status_renewal(
+    cfg: lh.transport.Config,
+    json_output: bool,
+    had_names: Vec<str>,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let outcome = lh.renewal.renew(lh.transport.clone_config(cfg.clone()), true, "", "", false)
+    match outcome {
+        .Unavailable => {
+            let details = std.json.encode(StatusFailureDetails {
+                valid: false,
+                cookies: had_names.clone(),
+                renewed: false,
+                category: .None,
+                unattended_login: current_unattended(),
+            })
+            status_failure(
+                json_output,
+                "session_expired",
+                "Session expired. Run: lighthouse auth login",
+                details,
+            )
+        },
+        .Failed(category) => {
+            let details = std.json.encode(StatusFailureDetails {
+                valid: false,
+                cookies: had_names.clone(),
+                renewed: false,
+                category: .Some(category.clone()),
+                unattended_login: current_unattended(),
+            })
+            let code = if category == "network" {
+                "network"
+            } else if category == "store" {
+                "storage"
+            } else {
+                "session_expired"
+            }
+            status_failure(
+                json_output,
+                code,
+                lh.renewal.renewal_failure_message(category),
+                details,
+            )
+        },
+        .Ok(cookies) => {
+            let origin = lh.transport.lighthouse_origin()
+            let cookie = lh.store.cookie_header(cookies.clone())
+            let probe = lh.transport.http_get(
+                lh.transport.clone_config(cfg),
+                origin,
+                "/d2l/api/lp/1.47/users/whoami",
+                cookie,
+                30000,
+                262144,
+            )
+            let valid = match probe {
+                .Ok(response) => whoami_valid(response),
+                .Err(_) => false,
+            }
+            if valid {
+                let names = lh.store.cookie_names()
+                let state = current_unattended()
+                status_success_output(json_output, names, true, 0, state)
+            } else {
+                let details = std.json.encode(StatusFailureDetails {
+                    valid: false,
+                    cookies: Vec.new(),
+                    renewed: false,
+                    category: .None,
+                    unattended_login: current_unattended(),
+                })
+                status_failure(
+                    json_output,
+                    "session_expired",
+                    "Session expired. Run: lighthouse auth login",
+                    details,
+                )
+            }
+        },
+    }
+}
+
+priv fn persist_refresh(
+    cfg: lh.transport.Config,
+    json_output: bool,
+    cookies: lh.store.CookieSet,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return auth_failure(json_output, "storage", "Another sign-in is in progress. Run the command again."),
+        .Store => return auth_failure(json_output, "storage", store_error_text()),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let saved = lh.store.seal_session(cookies.clone(), origin)
+    if !(saved is .Ok) {
+        lh.store.release_sign_in_lock(fd)
+        return auth_failure(json_output, "storage", store_error_text())
+    }
+    let header = lh.store.cookie_header(cookies)
+    let probe = lh.transport.http_get(
+        lh.transport.clone_config(cfg),
+        origin,
+        "/d2l/api/lp/1.47/users/whoami",
+        header,
+        30000,
+        262144,
+    )
+    let valid = match probe {
+        .Ok(response) => whoami_valid(response),
+        .Err(_) => false,
+    }
+    lh.store.release_sign_in_lock(fd)
+    if !valid {
+        return auth_failure(
+            json_output,
+            "auth_failed",
+            "Login completed but session verification failed. Try: lh auth login",
+        )
+    }
+    lh.store.clear_pending()
+    if json_output {
+        let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        let joined = std.text.join(lh.store.cookie_names(), ", ")
+        emit_out("Auth refreshed and verified. Cookies: $joined\n")
+    }
+    0
+}
+
+fn run_refresh(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if has_help_flag(args, 2) {
+        emit_out(refresh_help())
+        return 0
+    }
+    let parsed = match parse_refresh(args.clone(), 2) {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 2, "lh auth refresh [OPTIONS]", "lh auth refresh", 2),
+    }
+    let port_text = if parsed.port_given {
+        parsed.port_value.clone()
+    } else if std.sys.Env.var_non_empty("LH_CDP_PORT") is .Some(raw) {
+        raw.trim().clone()
+    } else {
+        "34165"
+    }
+    let port = match parse_cdp_port(port_text) {
+        .Some(value) => value,
+        .None => return auth_failure(parsed.json_output, "validation", "CDP port must be an integer from 1 to 65535"),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return auth_failure(parsed.json_output, "auth_failed", lh.sso.generic_error_message())
+    }
+    match require_key_source(parsed.json_output, true) {
+        .Ok => (),
+        .Failed(code) => return code,
+    }
+    let outcome = lh.refresh.extract_cookies(port)
+    match outcome {
+        .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
+        .Ok(cookies) => persist_refresh(cfg, parsed.json_output, cookies),
+    }
+}
+
+priv fn read_secret_line() -> str needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(4096))
+    let line = try {
+        reader.next_line()?
+    } catch {
+        _ => .None,
+    }
+    match line {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+}
+
+fn run_totp(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    if args.len() == 2 || args[2] == "--help" {
+        emit_out(totp_help())
+        return 0
+    }
+    let sub = args[2]
+    if sub == "setup" {
+        return run_totp_setup(args)
+    }
+    if sub == "remove" {
+        return run_totp_remove(args)
+    }
+    usage_error(args, 2, "lh auth totp [OPTIONS] COMMAND [ARGS]...", "lh auth totp", 2)
+}
+
+fn run_totp_setup(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    if has_help_flag(args, 3) {
+        emit_out(totp_setup_help())
+        return 0
+    }
+    let parsed = parse_json_only(args.clone(), 3)
+    let json_output = match parsed {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 3, "lh auth totp setup [OPTIONS]", "lh auth totp setup", 2),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return auth_failure(json_output, "auth_failed", lh.sso.generic_error_message())
+    }
+    match require_key_source(json_output, true) {
+        .Ok => (),
+        .Failed(code) => return code,
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let creds = lh.store.read_credentials(origin) ?? return auth_failure(
+        json_output,
+        "validation",
+        lh.renewal.no_saved_credentials_message(),
+    )
+    if creds.username.is_empty() || creds.password.is_empty() {
+        return auth_failure(json_output, "validation", lh.renewal.no_saved_credentials_message())
+    }
+    let raw = read_secret_line()
+    let secret = match lh.totp.parse_secret(raw) {
+        .Ok(value) => value,
+        .Failed(msg) => return auth_failure(json_output, "validation", msg),
+    }
+    match lh.renewal.store_authenticator(creds.username, secret.canonical) {
+        .Ok => {
+            if json_output {
+                let data = std.json.encode(ConfiguredData { configured: true })
+                emit_out("${ok_envelope(data)}\n")
+            } else {
+                emit_out("Authenticator secret stored. Next: lh auth login\n")
+            }
+            0
+        },
+        .Busy => auth_failure(json_output, "auth_failed", "Another sign-in is in progress. Run the command again."),
+        .Unreadable => auth_failure(json_output, "validation", lh.renewal.unreadable_authenticator_message()),
+        .Store => auth_failure(json_output, "storage", lh.renewal.storage_error_message()),
+    }
+}
+
+fn run_totp_remove(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if has_help_flag(args, 3) {
+        emit_out(totp_remove_help())
+        return 0
+    }
+    let parsed = parse_json_only(args.clone(), 3)
+    let json_output = match parsed {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 3, "lh auth totp remove [OPTIONS]", "lh auth totp remove", 2),
+    }
+    match lh.renewal.remove_authenticator() {
+        .Ok(removed) => {
+            if json_output {
+                let data = std.json.encode(RemovedData { removed: removed })
+                emit_out("${ok_envelope(data)}\n")
+            } else if removed {
+                emit_out("Stored authenticator removed.\n")
+            } else {
+                emit_out("No stored authenticator was configured.\n")
+            }
+            0
+        },
+        .Busy => auth_failure(json_output, "auth_failed", "Another sign-in is in progress. Run the command again."),
+        .Store => auth_failure(json_output, "storage", lh.renewal.storage_error_message()),
     }
 }
 
@@ -935,6 +1440,12 @@ fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if sub == "mfa-methods" {
         return run_mfa_methods(args, cfg)
     }
+    if sub == "refresh" {
+        return run_refresh(args, cfg)
+    }
+    if sub == "totp" {
+        return run_totp(args)
+    }
     if has_json_flag(args, 1) {
         emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
         return 1
@@ -952,6 +1463,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     lh.native.Native,
+    std.sys.Clock,
 } {
     if has_help_flag(args, 2) {
         emit_out(status_help())
@@ -963,7 +1475,16 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Invalid => return usage_error(args, 2, "lh auth status [OPTIONS]", "lh auth status", 2),
     }
     let origin = lh.transport.lighthouse_origin()
-    let read_result = lh.store.read_session(origin)
+    let state = current_unattended()
+    let config_root = lh.store.config_dir()
+    if lh.store.has_symlink_component(config_root) {
+        let details = std.json.encode(StatusNoCookiesDetails {
+            valid: false,
+            unattended_login: state.clone(),
+        })
+        return status_failure(json_output, "storage", "Command failed.", details)
+    }
+    let read_result = lh.store.load_session_status(origin)
     let found: Option<lh.store.SessionSecret> = match read_result {
         .Ok(secret) => .Some(secret),
         .Missing => .None,
@@ -979,11 +1500,19 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             emit_err_line("Warning: ignoring unreadable stored cookies.")
             .None
         },
+        .LegacyIgnored => {
+            emit_err_line("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")
+            .None
+        },
     }
+    let current_state = current_unattended()
     if found is .None {
+        if current_state.configured {
+            return run_status_renewal(cfg, json_output, Vec.new())
+        }
         let details = std.json.encode(StatusNoCookiesDetails {
             valid: false,
-            unattended_login: unattended_none(),
+            unattended_login: current_state,
         })
         return status_failure(
             json_output,
@@ -993,12 +1522,12 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         )
     }
     let secret = found ?? return 1
-    let cookie_header = lh.store.cookie_header(secret.cookies)
+    let header = lh.store.cookie_header(secret.cookies)
     let probe = lh.transport.http_get(
-        cfg,
+        lh.transport.clone_config(cfg.clone()),
         origin,
         "/d2l/api/lp/1.47/users/whoami",
-        cookie_header,
+        header,
         30000,
         262144,
     )
@@ -1009,7 +1538,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 valid: false,
                 renewed: false,
                 category: .None,
-                unattended_login: unattended_none(),
+                unattended_login: current_unattended(),
             })
             status_failure(json_output, "network", message, details)
         },
@@ -1024,7 +1553,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                         valid: false,
                         renewed: false,
                         category: .None,
-                        unattended_login: unattended_none(),
+                        unattended_login: current_unattended(),
                     })
                     return status_failure(
                         json_output,
@@ -1035,39 +1564,19 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 }
             }
             if whoami_valid(response) {
-                if json_output {
-                    let data = std.json.encode(StatusSuccessData {
-                        valid: true,
-                        cookies: names,
-                        renewed: false,
-                        unattended_login: unattended_none(),
-                    })
-                    emit_out("${ok_envelope(data)}\n")
-                } else {
-                    let joined = std.text.join(names, ", ")
-                    emit_out("Session valid. Cookies: $joined\n")
-                    let now = lh.native.Native.now_unix()
-                    if now > 0 && secret.extracted_at_unix > 0 {
-                        let now_u = now.to_u64()
-                        if now_u > secret.extracted_at_unix {
-                            let elapsed = now_u - secret.extracted_at_unix
-                            if elapsed > 345600 {
-                                let tenths = elapsed * 10 / 86400
-                                let whole = tenths / 10
-                                let frac = tenths % 10
-                                emit_err_line("Warning: stored cookies are ${whole}.${frac} days old. Consider running: lighthouse auth login")
-                            }
-                        }
-                    }
-                }
-                0
+                let state_now = current_unattended()
+                status_success_output(json_output, names, false, secret.extracted_at_unix, state_now)
             } else {
+                let state_now = current_unattended()
+                if state_now.configured {
+                    return run_status_renewal(cfg, json_output, names)
+                }
                 let details = std.json.encode(StatusFailureDetails {
                     valid: false,
                     cookies: names,
                     renewed: false,
                     category: .None,
-                    unattended_login: unattended_none(),
+                    unattended_login: state_now,
                 })
                 status_failure(
                     json_output,

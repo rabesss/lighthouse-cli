@@ -351,3 +351,26 @@ milestone.
   selection, TOTP setup/remove, stored-authenticator renewal, circuit breaker,
   unattended renewal, browser refresh, interactive TTY prompts, Playwright
   bootstrap, legacy plaintext cookie upgrade, reads/content/sync and writes.
+
+## Implementation checkpoint (renewal/TOTP batch)
+
+- `auth totp setup|remove` implements D-04's two-word group with stdin-only
+  secrets/otpauth URIs, canonical base32 binding, current-step reservation,
+  newer-step preservation, lock-protected sealing to `authenticator.json`
+  (`purpose: authenticator`), breaker clear, and idempotent removal/help.
+- Renewal state is plaintext `renewal.json` with `{v,blocked,category,since,
+  last_attempt}` under the existing `renewal.lock`. Automatic status renewal
+  and explicit stored login share the stored PhoneAppOTP flow, step reservation,
+  whoami validation, fixed renewal/stored-login messages and breaker semantics.
+- The OS keyring binding uses libsecret with a new schema
+  `lh.credential-key` and attributes `service=lh`, `username=credential-key`
+  so old Python CLI keyring entries are not silently read or migrated.
+  Keyring-sealed envelopes use `key_source: keyring`, `kdf: secret-service`,
+  and the same AES-256-GCM purpose/origin AAD.
+- `auth refresh` validates CLI/env CDP port and key preflight before loopback
+  `/json/version` discovery and a libsoup WebSocket `Network.getAllCookies`
+  exchange; failures collapse to fixed auth errors without touching state.
+- Legacy plaintext sessions at the new `session.json` path are upgraded under
+  the sign-in lock when a key source exists, preserving `extracted_at_unix`;
+  without a key source they stay byte-for-byte unchanged and warn. Old Python
+  CLI state directories and files are never read.
