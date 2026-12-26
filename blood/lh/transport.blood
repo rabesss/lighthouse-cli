@@ -189,6 +189,28 @@ pub fn http_get(
     )
 }
 
+pub fn http_get_binary(
+    cfg: Config,
+    origin: str,
+    path: str,
+    cookie: str,
+    timeout_ms: u64,
+    max_body: u64,
+) -> HttpResult needs { lh.native.Native } {
+    let empty_body: Vec<u8> = Vec.new()
+    http_send(
+        cfg,
+        "GET",
+        origin,
+        path,
+        cookie,
+        "",
+        empty_body,
+        timeout_ms,
+        max_body,
+    )
+}
+
 pub fn failure_message(err: HttpError) -> str {
     match err {
         .Tls => "Network error. Check your connection and try again.",

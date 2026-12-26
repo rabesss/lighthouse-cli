@@ -308,6 +308,16 @@ those rows are credited in `coverage.md`. The D-04 split keeps summary
 `lh assessment quiz|assignment list|show`. Root help rewrite, downloads/sync,
 remaining CLI/NET/auth gaps and writes/attempts/previews stay pending.
 
+## Download/sync WIP checkpoint
+
+The released download/sync and shared-parity comparison suites are staged
+with the partial raw-download transport (`http_get_binary`, bounded/retrying
+`api.get_raw`, `lh_sha256` FFI). Native `lh content download|sync` is not wired
+yet and no DL/SYNC row is credited: coverage remains 59 done / 100 not started
+/ 159 total. The download reference-only development run passes 21/21 (not
+acceptance); shared-parity evidence remains the earlier reference 29/29 and
+native fixture 10 pass / 19 open gaps recorded in `rewrite/shared-parity.md`.
+
 ## Proposed modular boundaries (for independent test/review help)
 
 Exact file names can shift as Blood module support is exercised, but these

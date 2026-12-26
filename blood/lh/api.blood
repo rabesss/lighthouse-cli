@@ -38,6 +38,16 @@ pub enum ResolveResult {
     Err(str)
 }
 
+pub struct RawResponse {
+    pub headers: str
+    pub body: Vec<u8>
+}
+
+pub enum RawResult {
+    Ok(RawResponse)
+    Err(str)
+}
+
 pub const ENROLLMENTS_PATH: str = "/d2l/api/lp/1.47/enrollments/myenrollments/"
 pub const SEMESTERS_PATH: str = "/d2l/le/manageCourses/api/mysemesters"
 pub const COURSES_PATH: str = "/d2l/le/manageCourses/api/mycourses"
@@ -280,6 +290,167 @@ pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
                     std.json.Bad { .. } => return .Err("Command failed."),
                 }
                 return .Ok(parsed)
+            },
+        }
+    }
+    .Err(network_message())
+}
+
+pub fn raw_size_limit_valid(limit: u64) -> bool {
+    limit > 0 && limit <= 1073741824
+}
+
+fn raw_status_error(status: u64) -> str {
+    if status == 400 { return "Bad Request (HTTP 400)." }
+    if status == 404 { return "Not found (HTTP 404)." }
+    if status == 409 { return "Conflict (HTTP 409)." }
+    if status == 410 { return "Gone (HTTP 410)." }
+    if status == 422 { return "Unprocessable Entity (HTTP 422)." }
+    "HTTP error (HTTP ${status})."
+}
+
+fn retry_after_ms(headers: str) -> u64 {
+    let raw = response_header(headers, "retry-after")
+    let text = raw.trim()
+    if text.is_empty() || text.len() > 10 {
+        return 0
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return 0
+        }
+        i += 1
+    }
+    let secs = std.num.parse_u64(text.clone()) ?? 0
+    if secs > 60 {
+        return 60000
+    }
+    secs * 1000
+}
+
+pub fn header_value(headers: str, want: str) -> str {
+    response_header(headers, want)
+}
+
+pub fn parse_decimal_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 10 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    std.num.parse_u64(trimmed.clone())
+}
+
+pub fn get_raw(mut api: Api, raw_path: str, max_bytes: u64) -> RawResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if !raw_size_limit_valid(max_bytes) {
+        return .Err("Binary download size limit is invalid.")
+    }
+    let path = match resolve_api_path(raw_path) {
+        .Some(value) => value,
+        .None => return .Err("Invalid API URL."),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let attempts: u64 = 0
+    let recovered = false
+    while attempts < 4 {
+        let cookie = lh.store.cookie_header(api.cookies.clone())
+        let cap = if max_bytes < 16777216 { max_bytes } else { 16777216 }
+        let response = lh.transport.http_get_binary(
+            lh.transport.clone_config(api.cfg),
+            origin,
+            path.clone(),
+            cookie,
+            30000,
+            cap,
+        )
+        match response {
+            .Err(.BodyTooLarge) => {
+                return .Err("Binary download exceeds the configured size limit.")
+            },
+            .Err(_) => {
+                attempts += 1
+                if attempts < 4 {
+                    std.time.sleep(std.time.millis(200))
+                    continue
+                }
+                return .Err(network_message())
+            },
+            .Ok(resp) => {
+                let status = resp.status
+                if status == 429 {
+                    attempts += 1
+                    if attempts < 4 {
+                        let wait = retry_after_ms(resp.headers)
+                        std.time.sleep(std.time.millis(wait))
+                        continue
+                    }
+                    return .Err("Rate limited (HTTP 429).")
+                }
+                if status >= 500 {
+                    return .Err("Remote server error (HTTP ${status}).")
+                }
+                let redirect = status == 301 || status == 302 || status == 303 ||
+                    status == 307 || status == 308
+                if redirect {
+                    let location = response_header(resp.headers, "location")
+                    if login_redirect(location) {
+                        if !recovered && try_renew(mut api) {
+                            recovered = true
+                            continue
+                        }
+                        return .Err(session_expired_message())
+                    }
+                    return .Err("The server returned an unexpected redirect.")
+                }
+                if status == 401 {
+                    if !recovered && try_renew(mut api) {
+                        recovered = true
+                        continue
+                    }
+                    return .Err(session_expired_message())
+                }
+                if status == 403 {
+                    if !probe_whoami_signed_out(api.clone()) {
+                        return .Err(permission_message())
+                    }
+                    if !recovered && try_renew(mut api) {
+                        recovered = true
+                        continue
+                    }
+                    return .Err(session_expired_message())
+                }
+                if status < 200 || status >= 300 {
+                    return .Err(raw_status_error(status))
+                }
+                let length_header = response_header(resp.headers, "content-length")
+                if parse_decimal_u64(length_header.clone()) is .Some(declared) {
+                    if declared > max_bytes {
+                        return .Err("Binary download exceeds the configured size limit.")
+                    }
+                }
+                let count = resp.body.len()
+                if count > max_bytes {
+                    return .Err("Binary download exceeds the configured size limit.")
+                }
+                return .Ok(RawResponse {
+                    headers: resp.headers.clone(),
+                    body: resp.body,
+                })
             },
         }
     }

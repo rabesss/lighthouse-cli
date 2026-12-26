@@ -124,6 +124,16 @@ int lh_hmac_sha1(const uint8_t *key, size_t key_len,
     return got && written == 20 ? 1 : 0;
 }
 
+int lh_sha256(const uint8_t *msg, size_t msg_len,
+              uint8_t *out, size_t out_len) {
+    if (!msg || !out || out_len != 32 || msg_len > (size_t)INT32_MAX) {
+        return 0;
+    }
+    unsigned int written = 0;
+    int ok = EVP_Digest(msg, msg_len, out, &written, EVP_sha256(), NULL);
+    return ok == 1 && written == 32 ? 1 : 0;
+}
+
 int lh_set_ca_file(const uint8_t *path, size_t n) {
     if (!path || n == 0 || n > 4096 || memchr(path, 0, n) != NULL) return 0;
     char *candidate = g_strndup((const char *)path, n);

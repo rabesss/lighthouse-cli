@@ -29,6 +29,13 @@ help. No additional coverage rows are marked done yet pending the relayed
 corrected differential suite; rows stay `not started` unless their full
 workflow passes both targets.
 
+Download/sync WIP checkpoint stages the released `download_parity` and
+`shared_parity` comparison suites plus the raw binary GET/Content-Length and
+SHA-256 FFI plumbing. Native download/sync CLI wiring is not implemented yet,
+so DL/SYNC rows stay `not started`. The reference-only development run of
+`download_parity` passes 21/21 (not acceptance); shared-parity gaps recorded
+in `rewrite/shared-parity.md` remain open.
+
 ## Root and CLI contract
 
 | ID | Old leaf | Old options / distinct workflow | Reference source | Reference tests | New command | Status | Comparison evidence |
