@@ -1378,6 +1378,40 @@ fn run_totp_remove(args: Vec<str>) -> u8 needs {
     }
 }
 
+priv fn emit_read_result(json_output: bool, result: lh.reads.ReadResult) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(value) => {
+            let encoded = std.json.encode(value)
+            if json_output {
+                emit_out("${ok_envelope(encoded)}\n")
+            } else {
+                emit_out("$encoded\n")
+            }
+            0
+        },
+        .Err(msg) => auth_failure(json_output, "auth_failed", msg),
+    }
+}
+
+priv fn run_semester(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
+} {
+    if args.len() == 2 || has_help_flag(args, 2) {
+        emit_out("Usage: lh semester list [--json]\n)\n".clone())
+        return 0
+    }
+    if args[2] != "list" {
+        return usage_error(args, 2, "lh semester [OPTIONS] COMMAND [ARGS]...", "lh semester", 2)
+    }
+    let parsed = parse_json_only(args.clone(), 3)
+    let json_output = match parsed {
+        .Ok(v) => v,
+        .Invalid => return usage_error(args, 3, "lh semester list [--json]", "lh semester list", 2),
+    }
+    let result = lh.reads.semesters(lh.transport.clone_config(cfg))
+    emit_read_result(json_output, result)
+}
+
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -1400,6 +1434,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if first == "auth" {
         return run_auth(args, cfg)
+    }
+    if first == "semester" {
+        return run_semester(args, cfg)
     }
     if has_json_flag(args, 0) {
         emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")

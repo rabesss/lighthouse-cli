@@ -362,13 +362,13 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
 }
 
 pub fn safe_text(value: std.json.Value, fallback: str) -> str {
-    let text = value.as_str() ?? return fallback
+    let text = value.as_str() ?? return fallback.clone().clone()
     let cleaned = ""
     let last_space = false
     for c in text.chars() {
         if c < 32 || c == 127 {
             if !last_space {
-                std.text.push_char(mut cleaned, ' ')
+                std.text.push(mut cleaned, " ")
                 last_space = true
             }
             continue
@@ -378,7 +378,7 @@ pub fn safe_text(value: std.json.Value, fallback: str) -> str {
     }
     let trimmed = cleaned.trim()
     if trimmed.is_empty() {
-        return fallback
+        return fallback.clone()
     }
     trimmed.clone()
 }

@@ -12,6 +12,24 @@ pub enum ResolveValue {
 
 pub const API_LE: str = "/d2l/api/le/1.93"
 
+pub fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let text = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            text.push(",")
+        }
+        text.push(std.json.encode(items[i].clone()))
+        i += 1
+    }
+    text.push("]")
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
 priv fn obj() -> std.json.ObjectBuilder {
     std.json.object()
 }
@@ -86,7 +104,7 @@ pub fn semesters(cfg: lh.transport.Config) -> ReadResult needs {
         }
         i += 1
     }
-    .Ok(std.json.Value.List { items: out })
+    .Ok(list_value(out))
 }
 
 pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: bool) -> ReadResult needs {
@@ -129,7 +147,7 @@ pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: boo
     if !semester_filter.is_empty() && out.is_empty() {
         return .Err("No tracked courses mapped to the requested semester. Run: lh config course setup")
     }
-    .Ok(std.json.Value.List { items: out })
+    .Ok(list_value(out))
 }
 
 priv fn project_content_modules(value: std.json.Value, depth: u64) -> Vec<std.json.Value> {
@@ -184,13 +202,13 @@ priv fn project_content_modules(value: std.json.Value, depth: u64) -> Vec<std.js
                 }
             }
         }
-        o.push("Topics", std.json.Value.List { items: topics_out })
+        o.push("Topics", list_value(topics_out))
         let modules_out = if item.get_view("Modules") is .Some(children) {
             project_content_modules(children.clone(), depth + 1)
         } else {
             Vec.new()
         }
-        o.push("Modules", std.json.Value.List { items: modules_out })
+        o.push("Modules", list_value(modules_out))
         out.push(o.finish())
     }
     out
@@ -225,7 +243,7 @@ pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult nee
     };
     let o = obj()
     o.push("course_id", intv(course))
-    o.push("modules", std.json.Value.List { items: modules })
+    o.push("modules", list_value(modules))
     .Ok(o.finish())
 }
 
@@ -293,14 +311,14 @@ pub fn course_collection(
                     let o = obj()
                     o.push("course_id", intv(course.id))
                     let key = if kind == "events" { "events".clone() } else if kind == "quizzes" { "quizzes".clone() } else { "${kind}s" }
-                    o.push(key, .List { items: Vec.new() })
+                    o.push(key, list_value(Vec.new()))
                     o.push("error", strv(msg))
                     o.finish()
                 },
             };
             results.push(data)
         }
-        return .Ok(.List { items: results })
+        return .Ok(list_value(results))
     }
     let course = match lh.api.resolve_course(mut api, course_selector) {
         .Ok(v) => v,
@@ -357,7 +375,7 @@ priv fn collection_for_course(
         }
         let o = obj()
         o.push("course_id", intv(course))
-        o.push("grades", .List { items: out })
+        o.push("grades", list_value(out))
         return .Ok(o.finish())
     }
     if kind == "assignments" {
@@ -381,7 +399,7 @@ priv fn collection_for_course(
             o.push("name", strv(name))
             o.push("due_date", strv(due))
             o.push("attachment_count", intv(0))
-            o.push("attachments", .List { items: Vec.new() })
+            o.push("attachments", list_value(Vec.new()))
             o.push("custom_instructions", .Null)
             o.push("custom_instructions_preview", .Null)
             o.push("submission_type", strv(sub_label))
@@ -390,7 +408,7 @@ priv fn collection_for_course(
         }
         let o = obj()
         o.push("course_id", intv(course))
-        o.push("assignments", .List { items: out })
+        o.push("assignments", list_value(out))
         return .Ok(o.finish())
     }
     let (path, key, list_key) = if kind == "announcements" {
@@ -438,7 +456,7 @@ priv fn collection_for_course(
     }
     let o = obj()
     o.push("course_id", intv(course))
-    o.push(list_key, .List { items: out })
+    o.push(list_key, list_value(out))
     .Ok(o.finish())
 }
 

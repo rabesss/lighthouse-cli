@@ -397,3 +397,10 @@ eliminating GLib-CRITICAL stderr. Acceptance: reference 144/144 and native
 fixture 144/144 passing; credited AUTH coverage rows list their exact case IDs.
 Interactive TTY prompts, cookie-reuse-in-renewal, automatic read recovery, and
 Playwright bootstrap remain deferred and their rows stay uncredited.
+
+## Read wiring checkpoint
+
+`lh semester list` is wired to the new `reads`/`api` stack (D-06 envelope),
+and the API/read drafts now typecheck with the production build. The remaining
+read groups, config mutations, download/sync and role/write groups are still
+pending.
