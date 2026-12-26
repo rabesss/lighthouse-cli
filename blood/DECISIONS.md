@@ -81,7 +81,9 @@ lh grade list
 lh announcement list
 lh calendar list
 lh quiz list|show
-lh assignment list|show|submit
+lh assignment list|submit
+lh assessment quiz list|show COURSE [QUIZ]
+lh assessment assignment list|show COURSE [FOLDER]
 lh survey list|show
 lh checklist list|show|items
 lh discussion forums|topics|posts|post
@@ -93,16 +95,23 @@ lh instructor assignment create|submissions|feedback draft
 lh instructor preview start|page|reconcile|status|answer|next|submit|abandon
 ```
 
-Shared role-neutral reads (for example `quiz show`, `assignment list`,
-`classlist`, `discussion posts`) replace duplicated `student`/`instructor`
-read spellings. Role groups do not grant permissions; Brightspace enforces
-the account's actual role. No aliases for old spellings are added; the usage
-guide maps every old workflow. Help marks each leaf as read, local write, or
-remote write, and documents guarded remote writes.
+Summary reads and detailed assessment records use separate role-neutral
+leaves: `quiz list|show` and `assignment list` keep the summary/workflow
+projections, while `assessment quiz list|show COURSE [QUIZ]` and
+`assessment assignment list|show COURSE [FOLDER]` expose the detailed
+assessment projections for both instructor and student accounts. Other shared
+role-neutral reads (`course sections|group-categories|groups`, `survey`,
+`checklist`, `discussion`, `classlist`) replace duplicated
+`student`/`instructor` read spellings. Role groups do not grant permissions;
+Brightspace enforces the account's actual role. No aliases for old spellings
+are added; the usage guide maps every old workflow. Help marks each leaf as
+read, local write, or remote write, and documents guarded remote writes.
 
 **Reason:** The user asked for a discoverable redesigned interface without
 requiring old script compatibility. Objects stay together and risky actions
-stay role-explicit.
+stay role-explicit. The assessment split avoids giving `quiz show` or
+`assignment show` two incompatible projections while keeping detailed
+assessment reads role-neutral; verified by the RD-11..14 role differential.
 
 ### D-05 — Separate state, download root and environment
 
@@ -285,6 +294,19 @@ push, open a PR or contact upstream. TASK-3 independent review is assigned by
 the orchestrator after packaging.
 
 **Reason:** Shared task requirements TASK-4/TASK-8/TASK-9.
+
+## Role reads and assessment-split checkpoint
+
+Role-oriented reads now share `role.blood` (207-field assessment allowlist,
+bounded recursion, paged and single fetches, assignment-history closed-folder
+handling) behind D-04's assessment/course/survey/checklist/discussion/
+classlist/instructor/student leaves. The role differential on 2026-12-26
+passed reference 15/15 and native fixture 15/15 (RD-11..25), with fixture
+sha256 `bda2b4254e7b8fec84cbb8a64efe13723268734ad710c67f8c463fc624e1766d`;
+those rows are credited in `coverage.md`. The D-04 split keeps summary
+`lh quiz list|show` and `lh assignment list` distinct from detailed
+`lh assessment quiz|assignment list|show`. Root help rewrite, downloads/sync,
+remaining CLI/NET/auth gaps and writes/attempts/previews stay pending.
 
 ## Proposed modular boundaries (for independent test/review help)
 

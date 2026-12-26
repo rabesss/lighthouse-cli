@@ -1,0 +1,293 @@
+namespace lh.role
+
+const API_LE_PATH: str = "/d2l/api/le/1.93"
+const API_LP_PATH: str = "/d2l/api/lp/1.47"
+
+// Exact allowlist mirrored from the reference assessment projection. Unknown
+// fields, URLs and authentication material never enter CLI output.
+const ROLE_FIELDS: str = " AllocateAfterExpiry AllowAnonymous AllowAnonymousPosts AllowOnlyUsersWithSpecialAccess Answer AnswerFeedback AnswerKey AnswerText Answers Assessment AttachmentCount Attachments AttemptDueDate AttemptEnforceTimeLimit AttemptFeedback AttemptId AttemptIsSynchronous AttemptNumber AttemptSubmissionTimeLimit AttemptsAllowed AutoEnroll AutoExportToGrades Availability Blanks Bonus Boxes CanRate CategoryId ChecklistId ChecklistItemId ClasslistRoleDisplayName Code Columns Comment Completed CompletionDate CompletionType Content CreatedDate Criteria CriterionId CustomInstructions DatePosted Description DescriptionsVisibleToEnrolees Difficulty DisplayName DropboxType DueDate DueDateDisplay EnableAttachments EnableStudentEditor EndDate EndDateAvailabilityType EnrollmentQuantity EnrollmentStyle Enrollments Entity EntityId EntityType Enumeration EvaluationType ExpiryDate FalseFeedback FalsePartId FalseWeight Feedback FeedbackLastModified FileId FileName Files ForumId GradeItemId GradedSymbol GradingType GroupCategoryId GroupId Groups HasDueDate HasExpiryDate HasInstantFeedback Hint Html Id Identifier IncludeNonScoredValues InitialText Instructions IsActive IsAnonymous IsApproved IsAutoScore IsComplete IsCorrect IsDeleted IsDisplayed IsEnforced IsFlagged IsGraded IsHidden IsLocked IsOnline IsPinned IsPublished IsRead IsRetakeIncorrectOnly IsSingleSession IsUnlimited LastAccessed LastEditDate LastEdited LastEditedBy LastModifiedDate LevelId Mandatory MaxUsersPerGroup Message MustPostToParticipate NaOption Name NumberOfAttemptsAllowed Options OverallLevel OverallScore PagingTypeId ParentPostId PartId PartIds PinnedPostCount Points PostEndDate PostId PostStartDate PostingUserDisplayName PostingUserId PreventMovingBackwards QuestionId QuestionInfo QuestionTemplateId QuestionTemplateVersionId QuestionText QuestionTypeId QuizId Randomize RandomizeEnrollments RatingsCount RatingsSum ReplyCount ReplyPostIds RequiresApproval RoleId Rows RubricAssessments RubricId Scale Score ScoreDenominator ScoreOutOf ScoredCount ScoringType SectionId SelfEnrollmentExpiryDate Shuffle Size SortOrder StartDate StartDateAvailabilityType Started Statement Statements Status Style Subject Submission SubmissionDate SubmissionTimeLimit SubmissionType Submissions SubmittedBy SurveyId Text TextAnswer Texts ThreadId TimeLimitValue Title TopicId TotalFiles TotalPostCount TotalUsers TotalUsersWithFeedback TotalUsersWithSubmissions TrueFeedback TruePartId TrueWeight Type UnapprovedPostCount UnlockEndDate UnlockStartDate UnreadFiles UnreadPostCount UserId UserResponses Weight WordCount isFlagged isRead "
+
+pub enum RoleResult {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+pub enum ProjectResult {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+enum ProjectWalk {
+    Ok(std.json.Value, i64)
+    Err
+}
+
+fn allowed_field(key: str) -> bool {
+    if key.is_empty() || key.contains(" ") {
+        return false
+    }
+    let needle = " $key "
+    ROLE_FIELDS.contains(needle)
+}
+
+// Python accepts finite JSON numbers whose absolute value is below 1e18.
+// Comparing the integer-part width avoids f64 rounding at that boundary.
+fn number_under_limit(text: str) -> bool {
+    let lower = std.text.lower(text.clone())
+    if lower.contains("e") {
+        let parsed = try {
+            std.num.parse_f64(text)?
+        } catch {
+            _ => return false,
+        }
+        if parsed != parsed {
+            return false
+        }
+        let abs = if parsed < 0.0 { -parsed } else { parsed }
+        return abs < 1.0e18
+    }
+    let start = if !text.is_empty() && text.byte(0) == '-' { 1 } else { 0 }
+    let end = text.len()
+    let dot = text.find(".") ?? end
+    let int_end = if dot < end { dot } else { end }
+    if int_end <= start {
+        return false
+    }
+    int_end - start <= 18
+}
+
+fn project_walk(item: std.json.Value, depth: u64, remaining: i64) -> ProjectWalk {
+    if remaining < 0 || depth > 16 {
+        return .Err
+    }
+    let left = remaining - 1
+    match item {
+        .Null => .Ok(.Null, left),
+        .Bool { value } => .Ok(.Bool { value: value }, left),
+        .Number { value } => {
+            if number_under_limit(value.text.clone()) {
+                .Ok(.Number { value: value.clone() }, left)
+            } else {
+                .Ok(.Null, left)
+            }
+        },
+        .Str { value } => {
+            let safe = lh.display.safe_display_text_str(value, "", 65536)
+            .Ok(.Str { value: safe }, left)
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            let i: u64 = 0
+            let rem = left
+            let failed = false
+            while i < items.len() && !failed {
+                let child = items.get(i)
+                match project_walk(child.clone(), depth + 1, rem) {
+                    .Ok(v, r) => {
+                        std.buf.push(mut out, v.clone())
+                        rem = r
+                    },
+                    .Err => {
+                        failed = true
+                    },
+                }
+                i += 1
+            }
+            if failed {
+                return .Err
+            }
+            .Ok(.List { items: out }, rem)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            let i: u64 = 0
+            let rem = left
+            let failed = false
+            while i < keys.len() && !failed {
+                let key = keys.get(i)
+                if allowed_field(key.clone()) {
+                    let child = values.get(i)
+                    match project_walk(child.clone(), depth + 1, rem) {
+                        .Ok(v, r) => {
+                            out.push(key.clone(), v.clone())
+                            rem = r
+                        },
+                        .Err => {
+                            failed = true
+                        },
+                    }
+                }
+                i += 1
+            }
+            if failed {
+                return .Err
+            }
+            .Ok(out.finish(), rem)
+        },
+    }
+}
+
+pub fn project(value: std.json.Value) -> ProjectResult {
+    match project_walk(value, 0, 20000) {
+        .Ok(v, _) => .Ok(v),
+        .Err => .Err("Command failed."),
+    }
+}
+
+fn list_from_vec(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    let i: u64 = 0
+    while i < items.len() {
+        std.buf.push(mut out, items[i].clone())
+        i += 1
+    }
+    .List { items: out }
+}
+
+pub fn wrap(course: u64, data: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("course_id", std.json.Value.from_u64(course))
+    o.push("data", data)
+    o.finish()
+}
+
+pub fn fetch_single(
+    cfg: lh.transport.Config,
+    path: str,
+) -> RoleResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let raw = match lh.api.get_value(mut api, path) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match project(raw) {
+        .Ok(v) => .Ok(v),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+pub fn fetch_paged(
+    cfg: lh.transport.Config,
+    path: str,
+) -> RoleResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let items = match lh.api.get_paged(mut api, path, "Objects") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match project(list_from_vec(items)) {
+        .Ok(v) => .Ok(v),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+fn closed_at_utc(folder: std.json.Value) -> Option<str> needs { lh.native.Native } {
+    if !folder.is_object() {
+        return .None
+    }
+    let availability = folder.get_view("Availability") ?? return .None
+    if !availability.is_object() {
+        return .None
+    }
+    let restriction = availability.get_view("EndDateAvailabilityType") ?? return .None
+    let restriction_value = restriction.as_i64() ?? return .None
+    if restriction_value != 0 {
+        return .None
+    }
+    let end = availability.get_view("EndDate") ?? return .None
+    let end_text = end.as_str() ?? return .None
+    if end_text.is_empty() || end_text.len() > 40 {
+        return .None
+    }
+    let parsed = try {
+        std.time.parse_rfc3339(end_text)?
+    } catch {
+        _ => return .None,
+    }
+    let now = lh.native.Native.now_unix()
+    if now <= 0 {
+        return .None
+    }
+    let now_ns = now * 1000000000
+    if parsed.ns >= now_ns {
+        return .None
+    }
+    let dt = std.time.utc(parsed)
+    .Some(std.time.format_civil(dt, "%Y-%m-%d %H:%M"))
+}
+
+fn closed_folder_message(
+    cfg: lh.transport.Config,
+    course: u64,
+    folder_id: u64,
+) -> Option<str> needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let path = "${API_LE_PATH}/${course}/dropbox/folders/${folder_id}"
+    let folder = match lh.api.get_value(mut api, path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let stamp = closed_at_utc(folder) ?? return .None
+    .Some("Brightspace refused this (HTTP 403): the assignment closed on ${stamp} UTC and restricts access after that, so its submissions and feedback cannot be read here. Check released grades with: lh grade list ${course}")
+}
+
+pub fn fetch_assignment_history(
+    cfg: lh.transport.Config,
+    course: u64,
+    folder_id: u64,
+) -> RoleResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let path = "${API_LE_PATH}/${course}/dropbox/folders/${folder_id}/submissions/mysubmissions/"
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let raw = match lh.api.get_value(mut api, path) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            if msg == lh.api.permission_message() {
+                let closed = closed_folder_message(lh.transport.clone_config(cfg), course, folder_id)
+                if closed is .Some(closed_message) {
+                    return .Err(closed_message)
+                }
+            }
+            return .Err(msg)
+        },
+    }
+    match project(raw) {
+        .Ok(v) => .Ok(v),
+        .Err(msg) => .Err(msg),
+    }
+}
