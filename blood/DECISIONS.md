@@ -434,3 +434,15 @@ The seven stable read comparison files (`__init__.py`, `support.py`,
 Honest status at this commit: reference 25/25 pass, native 16/25 pass
 (CFG-01..13, CONTENT-01/02, RD-01); RD-02..10 remain native failures and no
 read coverage rows are credited yet. Role comparison files are not staged.
+
+## Read parity tranche 1 complete
+
+`lh api`, `lh display` and `lh reads` now cover D-06 pagination, 403
+whoami probe semantics, allowlisted grade/announcement/calendar/quiz/assignment
+projections, assignment detail fetch and dedupe, quiz navigation rules, and
+shared all-course fanout/budget behavior. Full read differential on 2026-12-26:
+reference 25/25 and native fixture 25/25 passing (CFG-01..13, CONTENT-01/02,
+RD-01..10); those 25 coverage rows are credited with the case IDs. Production
+and fixture binaries build. Role comparison files remain unstaged pending the
+orchestrator relay; downloads/sync, role/write groups and remaining CLI/NET/auth
+gaps stay pending.

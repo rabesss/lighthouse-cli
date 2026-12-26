@@ -2034,73 +2034,249 @@ priv fn json_scalar_text(value: std.json.Value) -> str {
     "".clone()
 }
 
-priv fn render_grades_human(result: lh.reads.ReadResult, course: str) -> u8 needs { std.sys.Stdio } {
-    match result {
-        .Err(msg) => {
-            let lowered = std.text.lower(msg.clone())
-            let is_session = lowered.starts_with("session expired") || lowered.starts_with("no cookies")
-            let is_selector = lowered.starts_with("course not found") || lowered.starts_with("ambiguous course") ||
-                lowered.starts_with("command failed. run:") || lowered.starts_with("no course config")
-            if !is_session && !is_selector {
-                emit_err_line("Warning: failed to fetch grades: $msg")
-            } else {
-                emit_err_line("Error: $msg")
-            }
-            1
-        },
-        .Ok(value) => {
-            if value.is_array() {
-                // all-course rendering: print each non-empty course payload
-                let i: u64 = 0
-                let rc: u8 = 0
-                while i < value.len() {
-                    let item = value.at(i) ?? break
-                    i += 1
-                    if item.is_object() {
-                        if item.get_view("error") is .Some(v) {
-                            if v.as_str() is .Some(msg) { emit_err_line("Warning: failed to fetch grades: $msg") }
-                        }
-                        render_grade_object(item, "")
-                    }
-                }
-                return rc
-            }
-            render_grade_object(value, course)
-        },
+priv fn item_course_id(value: std.json.Value) -> Option<u64> {
+    if value.get_view("course_id") is .Some(v) {
+        if v.as_u64() is .Some(n) { return .Some(n) }
+        if v.as_i64() is .Some(n) { if n > 0 { return .Some(n.to_u64()) } }
     }
+    .None
 }
 
-priv fn render_grade_object(value: std.json.Value, course_label: str) -> u8 needs { std.sys.Stdio } {
+priv fn item_error_text(value: std.json.Value) -> Option<str> {
+    if value.get_view("error") is .Some(v) {
+        if v.as_str() is .Some(text) {
+            if !text.is_empty() { return .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn course_label_for(labels: Vec<lh.reads.CourseLabel>, course_id: u64) -> str {
+    for item in labels {
+        if item.id == course_id {
+            return item.label.clone()
+        }
+    }
+    "Course-${course_id}"
+}
+
+priv fn field_text(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(v) { return json_scalar_text(v.clone()) }
+    "".clone()
+}
+
+priv fn field_bool(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+priv fn collection_list(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(v) {
+        if v.is_array() { return v.to_owned() }
+    }
+    lh.reads.list_value(Vec.new())
+}
+
+priv fn human_kb(size: u64) -> u64 {
+    let whole = size / 1024
+    let rem = size % 1024
+    if rem < 512 { return whole }
+    if rem > 512 { return whole + 1 }
+    if whole % 2 == 1 { whole + 1 } else { whole }
+}
+
+priv fn render_grades_object(value: std.json.Value, title: str, single: bool) -> u8 needs { std.sys.Stdio } {
     if !value.is_object() { return 0 }
     let rows = Vec.new<Vec<str>>()
-    if value.get_view("grades") is .Some(grades) {
-        if grades.is_array() {
-            let i: u64 = 0
-            while i < grades.len() {
-                let g = grades.at(i) ?? break
-                i += 1
-                if g.is_object() {
-                    let name = if g.get_view("name") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
-                    let grade = if g.get_view("grade") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
-                    let weight = if g.get_view("weight") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
-                    let gtype = if g.get_view("type") is .Some(v) { json_scalar_text(v.clone()) } else { "".clone() }
-                    let row = Vec.new<str>()
-                    row.push(name); row.push(grade); row.push(weight); row.push(gtype)
-                    rows.push(row)
-                }
-            }
+    let grades = collection_list(value.clone(), "grades")
+    let i: u64 = 0
+    while i < grades.len() {
+        let g = grades.at(i) ?? break
+        i += 1
+        if g.is_object() {
+            let row = Vec.new<str>()
+            row.push(field_text(g.clone(), "name"))
+            row.push(field_text(g.clone(), "grade"))
+            row.push(field_text(g.clone(), "weight"))
+            row.push(field_text(g.clone(), "type"))
+            rows.push(row)
         }
     }
     if rows.is_empty() {
-        if !course_label.is_empty() {
-            emit_out("No grades found for this course.\n")
+        if single { emit_out("No grades found for this course.\n") }
+        return 0
+    }
+    emit_out("\nGrades – $title\n")
+    emit_out(human_table(["Item", "Grade", "Weight", "Type"], rows))
+    0
+}
+
+priv fn render_announcements_object(value: std.json.Value, title: str, single: bool) -> u8 needs { std.sys.Stdio } {
+    if !value.is_object() { return 0 }
+    let items = collection_list(value.clone(), "announcements")
+    if items.len() == 0 {
+        if single { emit_out("No announcements found for this course.\n") }
+        return 0
+    }
+    emit_out("\n📢 $title\n")
+    let i: u64 = 0
+    while i < items.len() {
+        let a = items.at(i) ?? break
+        i += 1
+        if !a.is_object() { continue }
+        let a_title = field_text(a.clone(), "Title")
+        let date = lh.display.fmt_date(field_text(a.clone(), "CreatedDate"))
+        emit_out("  [$date] $a_title\n")
+        if a.get_view("Body") is .Some(v) {
+            if v.as_str() is .Some(raw) {
+                if !raw.is_empty() {
+                    let stripped = lh.display.strip_html_text(raw.clone())
+                    let preview = lh.display.short_text(stripped, 80)
+                    emit_out("    $preview\n")
+                }
+            }
+        }
+        if a.get_view("Attachments") is .Some(atts) {
+            if atts.is_array() {
+                let j: u64 = 0
+                while j < atts.len() {
+                    let att = atts.at(j) ?? break
+                    j += 1
+                    if att.is_object() {
+                        let fname = field_text(att.clone(), "FileName")
+                        let size: u64 = if att.get_view("Size") is .Some(sv) { sv.as_u64() ?? 0 } else { 0 }
+                        let kb = human_kb(size)
+                        emit_out("    📎 $fname (${kb} KB)\n")
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn render_events_object(value: std.json.Value, title: str, single: bool) -> u8 needs { std.sys.Stdio } {
+    if !value.is_object() { return 0 }
+    let items = collection_list(value.clone(), "events")
+    if items.len() == 0 {
+        if single { emit_out("No calendar events found for this course.\n") }
+        return 0
+    }
+    let rows = Vec.new<Vec<str>>()
+    let i: u64 = 0
+    while i < items.len() {
+        let e = items.at(i) ?? break
+        i += 1
+        if e.is_object() {
+            let row = Vec.new<str>()
+            row.push(lh.display.fmt_date(field_text(e.clone(), "StartDateTime")))
+            row.push(lh.display.short_text(field_text(e.clone(), "Title"), 40))
+            row.push(field_text(e.clone(), "OrgUnitName"))
+            rows.push(row)
+        }
+    }
+    emit_out("\nCalendar – $title\n")
+    emit_out(human_table(["Date", "Title", "Course"], rows))
+    0
+}
+
+priv fn render_quizzes_object(value: std.json.Value, title: str, single: bool) -> u8 needs { std.sys.Stdio } {
+    if !value.is_object() { return 0 }
+    let items = collection_list(value.clone(), "quizzes")
+    if items.len() == 0 {
+        if single { emit_out("No quizzes found for this course.\n") }
+        return 0
+    }
+    let rows = Vec.new<Vec<str>>()
+    let i: u64 = 0
+    while i < items.len() {
+        let q = items.at(i) ?? break
+        i += 1
+        if q.is_object() {
+            let row = Vec.new<str>()
+            row.push(field_text(q.clone(), "QuizId"))
+            row.push(lh.display.short_text(field_text(q.clone(), "Name"), 35))
+            row.push(lh.display.fmt_date(field_text(q.clone(), "StartDate")))
+            row.push(lh.display.fmt_date(field_text(q.clone(), "EndDate")))
+            rows.push(row)
+        }
+    }
+    emit_out("\nQuizzes – $title\n")
+    emit_out(human_table(["ID", "Name", "Start", "End"], rows))
+    0
+}
+
+priv fn render_assignments_object(value: std.json.Value, title: str, single: bool) -> u8 needs { std.sys.Stdio } {
+    if !value.is_object() { return 0 }
+    let items = collection_list(value.clone(), "assignments")
+    if items.len() == 0 {
+        if single {
+            emit_out("\n📋 $title\n")
+            emit_out("  No assignments found for this course.\n")
         }
         return 0
     }
-    let id_text = if value.get_view("course_id") is .Some(v) { "${v.as_u64() ?? 0}" } else { course_label.clone() }
-    let title = if course_label.is_empty() { id_text } else { course_label.clone() }
-    emit_out("\nGrades – $title\n")
-    emit_out(human_table(["Item", "Grade", "Weight", "Type"], rows))
+    emit_out("\n📋 $title\n")
+    let rows = Vec.new<Vec<str>>()
+    let i: u64 = 0
+    while i < items.len() {
+        let a = items.at(i) ?? break
+        i += 1
+        if a.is_object() {
+            let row = Vec.new<str>()
+            row.push(field_text(a.clone(), "folder_id"))
+            row.push(lh.display.short_text(field_text(a.clone(), "name"), 40))
+            row.push(lh.display.fmt_date(field_text(a.clone(), "due_date")))
+            row.push(field_text(a.clone(), "attachment_count"))
+            rows.push(row)
+        }
+    }
+    emit_out(human_table(["ID", "Name", "Due Date", "Attachments"], rows))
+    i = 0
+    while i < items.len() {
+        let a = items.at(i) ?? break
+        i += 1
+        if !a.is_object() { continue }
+        let id_text = field_text(a.clone(), "folder_id")
+        if a.get_view("custom_instructions_preview") is .Some(v) {
+            if v.as_str() is .Some(preview) {
+                if !preview.is_empty() {
+                    emit_out("  → [$id_text] Instructions: $preview\n")
+                }
+            }
+        }
+        if a.get_view("availability") is .Some(av) {
+            if av.is_object() {
+                if av.get_view("start") is .Some(v) {
+                    if v.as_str() is .Some(start) {
+                        if !start.is_empty() {
+                            let opened = lh.display.fmt_date(start.clone())
+                            emit_out("  → [$id_text] Opens: $opened\n")
+                        }
+                    }
+                }
+                if av.get_view("end") is .Some(v) {
+                    if v.as_str() is .Some(end) {
+                        if !end.is_empty() {
+                            let closed = lh.display.fmt_date(end.clone())
+                            emit_out("  → [$id_text] Closes: $closed\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn render_collection_item(value: std.json.Value, kind: str, title: str, single: bool) -> u8 needs { std.sys.Stdio } {
+    if kind == "grades" { return render_grades_object(value, title, single) }
+    if kind == "announcements" { return render_announcements_object(value, title, single) }
+    if kind == "events" { return render_events_object(value, title, single) }
+    if kind == "quizzes" { return render_quizzes_object(value, title, single) }
+    if kind == "assignments" { return render_assignments_object(value, title, single) }
     0
 }
 
@@ -2123,34 +2299,102 @@ priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, titl
         else { return usage_error(args,2,"lh $group list [COURSE] [--json]","lh $group list",2) }
         i += 1
     }
-    let result = lh.reads.course_collection(lh.transport.clone_config(cfg), course, kind)
-    if !json_output && kind == "grades" {
-        return render_grades_human(result, course.clone())
-    }
+    let result = lh.reads.course_collection(lh.transport.clone_config(cfg), course.clone(), kind.clone())
     match result {
-        .Ok(value) => emit_read_result(json_output, .Ok(value), "{}"),
-        .Err(msg) => {
+        .Ok(data) => {
+            if data.budget_error is .Some(budget_message) {
+                emit_err_line("Error: $budget_message")
+                if json_output {
+                    emit_out("${ok_envelope(std.json.encode(data.value.clone()))}\n")
+                }
+                return 1
+            }
+            if json_output {
+                let rc: u8 = 0
+                let items = data.value.clone()
+                if items.is_array() {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let item = items.at(i) ?? break
+                        i += 1
+                        if item_error_text(item.clone()) is .Some(errmsg) {
+                            emit_err_line("Warning: failed to fetch $collection_key: $errmsg")
+                            rc = 1
+                        }
+                    }
+                }
+                emit_out("${ok_envelope(std.json.encode(data.value.clone()))}\n")
+                return rc
+            }
+            if data.all_courses {
+                let rc: u8 = 0
+                let items = data.value.clone()
+                if items.is_array() {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        let item = items.at(i) ?? break
+                        i += 1
+                        if !item.is_object() { continue }
+                        if item_error_text(item.clone()) is .Some(errmsg) {
+                            emit_err_line("Warning: failed to fetch $collection_key: $errmsg")
+                            rc = 1
+                            continue
+                        }
+                        let cid = match item_course_id(item.clone()) {
+                            .Some(n) => n,
+                            .None => continue,
+                        }
+                        let label = course_label_for(data.labels.clone(), cid)
+                        render_collection_item(item, kind.clone(), label, false)
+                    }
+                }
+                return rc
+            }
+            if !data.value.is_object() { return 0 }
+            let cid = match item_course_id(data.value.clone()) {
+                .Some(n) => n,
+                .None => return 0,
+            }
+            let title = "${cid}"
+            render_collection_item(data.value.clone(), kind, title, true)
+        },
+        .Err(msg, resolved) => {
             let lowered = std.text.lower(msg.clone())
             let is_session = lowered.starts_with("session expired") || lowered.starts_with("no cookies")
             let is_selector = lowered.starts_with("course not found") || lowered.starts_with("ambiguous course") ||
                 lowered.starts_with("command failed. run:") || lowered.starts_with("no course config")
-            let details = "{\"course_id\":${course_identifier_json(course)},\"$collection_key\":[]}"
-            if !is_session && !is_selector && !course.trim().is_empty() {
+            let details_course = match resolved {
+                .Some(n) => "${n}",
+                .None => course_identifier_json(course.clone()),
+            }
+            let details = "{\"course_id\":$details_course,\"$collection_key\":[]}"
+            if is_session {
+                emit_err_line("Error: $msg")
                 if json_output {
-                    emit_err_line("Warning: failed to fetch ${collection_key}: $msg")
                     emit_out("${fail_envelope_details(read_error_code(msg.clone()), msg, details)}\n")
-                    return 1
                 }
-                emit_err_line("Warning: failed to fetch ${collection_key}: $msg")
                 return 1
             }
-            let cid_text = course_identifier_json(course.clone())
-            let shown = if cid_text == "null" { "None".clone() } else { cid_text }
-            if !is_session {
-                emit_err_line("Warning: course $shown failed: $msg")
+            if course.is_empty() {
+                if json_output {
+                    emit_err_line("Warning: course None failed: $msg")
+                    emit_out("${fail_envelope_details(read_error_code(msg.clone()), msg, details)}\n")
+                } else {
+                    emit_err_line("Error: $msg")
+                }
+                return 1
             }
-            let error_line = if is_session { "Error: $msg" } else { "Error: $msg" }
-            emit_err_line(error_line)
+            if is_selector {
+                if json_output {
+                    let shown = if details_course == "null" { "None".clone() } else { details_course.clone() }
+                    emit_err_line("Warning: course $shown failed: $msg")
+                    emit_out("${fail_envelope_details(read_error_code(msg.clone()), msg, details)}\n")
+                } else {
+                    emit_err_line("Error: $msg")
+                }
+                return 1
+            }
+            emit_err_line("Warning: failed to fetch $collection_key: $msg")
             if json_output {
                 emit_out("${fail_envelope_details(read_error_code(msg.clone()), msg, details)}\n")
             }
@@ -2159,18 +2403,145 @@ priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, titl
     }
 }
 
+priv enum QuizIdParse {
+    Ok(u64)
+    NonPositive
+    Invalid
+}
+
+priv fn parse_quiz_id(raw: str) -> QuizIdParse {
+    let text = raw.trim()
+    if text.is_empty() { return .Invalid }
+    let start: u64 = 0
+    let negative = false
+    let first = text.byte(0)
+    if first == '-' {
+        negative = true
+        start = 1
+    } else if first == '+' {
+        start = 1
+    }
+    if start >= text.len() { return .Invalid }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .Invalid }
+        i += 1
+    }
+    let digits_start = start
+    while digits_start + 1 < text.len() && text.byte(digits_start) == '0' {
+        digits_start += 1
+    }
+    let digits = text[digits_start..].clone()
+    if negative { return .NonPositive }
+    if digits == "0" { return .NonPositive }
+    let parsed = std.num.parse_u64(digits) ?? return .Invalid
+    if parsed == 0 { return .NonPositive }
+    .Ok(parsed)
+}
+
+priv fn quiz_human(value: std.json.Value, quiz_id: u64) -> u8 needs { std.sys.Stdio } {
+    let outer_course = item_course_id(value.clone()) ?? 0
+    let quiz = match value.get_view("quiz") {
+        .Some(q) => q.clone(),
+        .None => return 0,
+    }
+    if !quiz.is_object() { return 0 }
+    let mut_name = field_text(quiz.clone(), "Name")
+    let name = if mut_name.is_empty() { "Quiz".clone() } else { mut_name }
+    let id_text = if quiz.get_view("QuizId") is .Some(v) {
+        if v.as_u64() is .Some(n) { "${n}" } else { "?" }
+    } else { "?" }
+    emit_out("\n📝 $name\n   ID: $id_text\n")
+    let flag_labels = ["Active", "Shuffle Questions", "Prevent Moving Back", "Single Session", "Allow Hints", "Auto-export to Grades"]
+    let flag_keys = ["IsActive", "Shuffle", "PreventMovingBackwards", "IsSingleSession", "AllowHints", "AutoExportToGrades"]
+    let fi: u64 = 0
+    while fi < flag_labels.len() {
+        let yes = field_bool(quiz.clone(), flag_keys[fi])
+        let answer = if yes { "Yes" } else { "No" }
+        emit_out("   ${flag_labels[fi]}: $answer\n")
+        fi += 1
+    }
+    let date_labels = ["Start", "End", "Due"]
+    let date_keys = ["StartDate", "EndDate", "DueDate"]
+    let di: u64 = 0
+    while di < date_labels.len() {
+        let dt = lh.display.fmt_date(field_text(quiz.clone(), date_keys[di]))
+        emit_out("   ${date_labels[di]}: $dt\n")
+        di += 1
+    }
+    let attempts_text = if quiz.get_view("AttemptsAllowed") is .Some(att) {
+        let unlimited = field_bool(att.clone(), "IsUnlimited")
+        if unlimited {
+            "Unlimited".clone()
+        } else if att.get_view("NumberOfAttemptsAllowed") is .Some(v) {
+            let txt = json_scalar_text(v.clone())
+            if txt.is_empty() { "?".clone() } else { txt }
+        } else {
+            "?".clone()
+        }
+    } else { "?".clone() }
+    emit_out("   Attempts: $attempts_text\n")
+    let nav = if quiz.get_view("Navigation") is .Some(n) { n.clone() } else { quiz.clone() }
+    let layout = if nav.get_view("layout") is .Some(v) {
+        let txt = json_scalar_text(v.clone())
+        if txt.is_empty() { "Unknown or classic paging".clone() } else { txt }
+    } else { "Unknown or classic paging".clone() }
+    emit_out("   Question Layout: $layout\n")
+    let prevent_real = field_bool(nav.clone(), "prevent_moving_backwards")
+    if prevent_real {
+        emit_out("   Save answers before advancing; previous pages cannot be revisited.\n")
+    }
+    let enforced = if quiz.get_view("SubmissionTimeLimit") is .Some(t) {
+        field_bool(t.clone(), "IsEnforced")
+    } else { false }
+    if enforced {
+        let time_text = if quiz.get_view("SubmissionTimeLimit") is .Some(t) {
+            if t.get_view("TimeLimitValue") is .Some(v) {
+                let txt = json_scalar_text(v.clone())
+                if txt.is_empty() { "?".clone() } else { txt }
+            } else { "?".clone() }
+        } else { "?".clone() }
+        emit_out("   Time Limit: $time_text min\n")
+    } else {
+        emit_out("   Time Limit: None\n")
+    }
+    if quiz.get_view("Description") is .Some(v) {
+        if v.as_str() is .Some(text) {
+            if !text.is_empty() {
+                let desc_short = lh.display.short_text(text.clone(), 200)
+                emit_out("\n   Description: $desc_short\n")
+            }
+        }
+    }
+    if quiz.get_view("Instructions") is .Some(v) {
+        if v.as_str() is .Some(text) {
+            if !text.is_empty() {
+                let instr_short = lh.display.short_text(text.clone(), 200)
+                emit_out("   Instructions: $instr_short\n")
+            }
+        }
+    }
+    emit_out("\n   Take it (starts a graded attempt): lh student attempt start $outer_course $quiz_id\n")
+    emit_out("   Past attempts in browser: https://lighthouse.manipal.edu/d2l/lms/quizzing/user/quiz_submissions.d2l?ou=$outer_course&qi=$quiz_id\n")
+    0
+}
+
 priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() < 2 || has_help_flag(args,1) {
-        emit_out("Usage: lh quiz [OPTIONS] COMMAND [ARGS]...\n\nCommands: list, show\n");
+        emit_out("Usage: lh quiz [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  list  List quizzes.\n  show  Show quiz details and point to `lh student attempt start`.\n");
         return 0
     }
     if args[1] == "list" {
         return run_collection(args, cfg, "quizzes".clone(), "Quizzes".clone(), "quizzes".clone(), "Name".clone())
     }
     if args[1] == "show" {
-        if has_help_flag(args,2) { emit_out("Usage: lh quiz show COURSE QUIZ [--json]\n"); return 0 }
+        if has_help_flag(args,2) {
+            emit_out("Usage: lh quiz show COURSE QUIZ [--json]\n\n  Show detailed quiz settings and navigation rules.\n  To take the quiz, use: lh student attempt start COURSE_ID QUIZ_ID\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n")
+            return 0
+        }
         let json_output = has_json_flag(args, 2)
         let positionals = Vec.new<str>()
         let i: u64 = 2
@@ -2183,11 +2554,38 @@ priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             i += 1
         }
         if positionals.len() != 2 { return usage_error(args,2,"lh quiz show COURSE QUIZ [--json]","lh quiz show",2) }
-        let quiz_text = positionals[1].trim()
-        let quiz_id = std.num.parse_u64(quiz_text) ?? return usage_error(args,2,"lh quiz show COURSE QUIZ [--json]","lh quiz show",2)
-        if quiz_id == 0 { return auth_failure(json_output, "validation", "Command failed.") }
-        let result = lh.reads.quiz_show(lh.transport.clone_config(cfg), positionals[0].clone(), quiz_id)
-        emit_read_result(json_output, result, "{\"course_id\":null,\"quiz\":{}}")
+        let quiz_id = match parse_quiz_id(positionals[1].clone()) {
+            .Ok(n) => n,
+            .Invalid => return usage_error(args,2,"lh quiz show COURSE QUIZ [--json]","lh quiz show",2),
+            .NonPositive => {
+                let details = "{\"course_id\":${course_identifier_json(positionals[0].clone())},\"quiz\":{}}"
+                return read_failure(json_output, "Command failed.", details)
+            },
+        }
+        let selector = positionals[0].clone()
+        match lh.reads.quiz_show(lh.transport.clone_config(cfg), selector.clone(), quiz_id) {
+            .Ok(value) => {
+                if json_output {
+                    emit_out("${ok_envelope(std.json.encode(value.clone()))}\n")
+                    0
+                } else {
+                    quiz_human(value.clone(), quiz_id)
+                }
+            },
+            .Err(msg, resolved) => {
+                let is_shape = msg == "Quiz response has an invalid shape."
+                let details_course = if is_shape {
+                    match resolved {
+                        .Some(n) => "${n}",
+                        .None => course_identifier_json(selector.clone()),
+                    }
+                } else {
+                    course_identifier_json(selector.clone())
+                }
+                let details = "{\"course_id\":$details_course,\"quiz\":{}}"
+                read_failure(json_output, msg, details)
+            },
+        }
     } else {
         usage_error(args,1,"lh quiz [OPTIONS] COMMAND [ARGS]...","lh quiz",2)
     }

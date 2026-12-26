@@ -2,6 +2,7 @@ namespace lh.api
 
 pub struct CourseHit {
     pub id: u64
+    pub raw_name: str
     pub name: str
     pub code: str
     pub active: bool
@@ -142,26 +143,7 @@ priv fn login_redirect(location: str) -> bool {
     lower.contains("/d2l/lp/auth/") || lower.contains("/d2l/login") || lower.ends_with("/login")
 }
 
-fn whoami_valid_value(body: Vec<u8>) -> bool {
-    let value = std.json.decode_value_bytes(body, 32) ?? return false
-    if !value.is_object() {
-        return false
-    }
-    let id_value = value.get_view("Identifier") ?? return false
-    if id_value.as_u64() is .Some(n) {
-        return n > 0
-    }
-    if id_value.as_i64() is .Some(n) {
-        return n > 0
-    }
-    if id_value.as_str() is .Some(text) {
-        let number = std.num.parse_u64(text.trim()) ?? 0
-        return number > 0
-    }
-    false
-}
-
-priv fn probe_whoami_value(api: Api) -> i32 needs { lh.native.Native } {
+priv fn probe_whoami_signed_out(api: Api) -> bool needs { lh.native.Native } {
     let origin = lh.transport.lighthouse_origin()
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let response = lh.transport.http_get(
@@ -173,12 +155,18 @@ priv fn probe_whoami_value(api: Api) -> i32 needs { lh.native.Native } {
         262144,
     )
     match response {
-        .Err(_) => -1,
+        .Err(_) => false,
         .Ok(resp) => {
-            if whoami_valid_value(resp.body) {
-                return 1
+            if resp.status == 401 || resp.status == 403 {
+                return true
             }
-            0
+            let redirect = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+                resp.status == 307 || resp.status == 308
+            if redirect {
+                let location = response_header(resp.headers, "location")
+                return login_redirect(location)
+            }
+            false
         },
     }
 }
@@ -262,22 +250,20 @@ pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
                     }
                     return .Err("The server returned an unexpected redirect.")
                 }
-                if status == 401 || status == 403 {
-                    if status == 403 {
-                        let probe_state = probe_whoami_value(api.clone())
-                        if probe_state == 1 {
-                            return .Err(permission_message())
-                        }
-                        if probe_state == -1 {
-                            return .Err(network_message())
-                        }
-                    }
+                if status == 401 {
                     if !recovered && try_renew(mut api) {
                         recovered = true
                         continue
                     }
-                    if status == 403 {
+                    return .Err(session_expired_message())
+                }
+                if status == 403 {
+                    if !probe_whoami_signed_out(api.clone()) {
                         return .Err(permission_message())
+                    }
+                    if !recovered && try_renew(mut api) {
+                        recovered = true
+                        continue
                     }
                     return .Err(session_expired_message())
                 }
@@ -333,23 +319,33 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
         if !value.is_object() {
             return .Err(network_message())
         }
-        let collection = value.get(items_key) ?? return .Err(network_message())
-        if !collection.is_array() {
-            return .Err(network_message())
+        if value.get_view(items_key) is .Some(collection) {
+            if !collection.is_array() {
+                return .Err(network_message())
+            }
+            let count = collection.len()
+            let i: u64 = 0
+            while i < count {
+                let item = collection.at(i) ?? break
+                items.push(item)
+                i += 1
+            }
         }
-        let count = collection.len()
-        let i: u64 = 0
-        while i < count {
-            let item = collection.at(i) ?? break
-            items.push(item)
-            i += 1
+        if value.get_view("Next") is .None {
+            return .Ok(items)
         }
-        let next_raw = value.get("Next") ?? return .Ok(items)
-        let next = next_raw.as_str() ?? return .Ok(items)
+        let next_raw = value.get_view("Next") ?? return .Ok(items)
+        if next_raw.is_null() {
+            return .Ok(items)
+        }
+        let next = match next_raw.as_str() {
+            .Some(v) => v.clone(),
+            .None => return .Err(network_message()),
+        }
         if next.is_empty() {
             return .Ok(items)
         }
-        let resolved = match resolve_api_path(next) {
+        let resolved = match pagination_next(current.clone(), next) {
             .Some(v) => v,
             .None => return .Err(network_message()),
         }
@@ -357,6 +353,47 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
         pages += 1
     }
     .Err("Pagination exceeded the maximum page count.")
+}
+
+priv fn pagination_next(base_path: str, next: str) -> Option<str> {
+    if next.is_empty() || next != next.trim() || next.contains("\\") || next.contains("#") || next.starts_with("//") {
+        return .None
+    }
+    for c in next.chars() {
+        if c < 32 || c == 127 {
+            return .None
+        }
+    }
+    if next.starts_with("https://") {
+        let parsed = lh.url.parse_absolute(next) ?? return .None
+        if parsed.origin != lh.transport.lighthouse_origin() {
+            return .None
+        }
+        return .Some(parsed.path)
+    }
+    let i: u64 = 0
+    while i < next.len() {
+        let c = next.byte(i)
+        if c == ':' {
+            return .None
+        }
+        if c == '/' || c == '?' {
+            break
+        }
+        i += 1
+    }
+    if next.starts_with("/") {
+        if next.starts_with("/d2l/") {
+            return .Some(next.clone())
+        }
+        return .Some("/d2l/api/le/1.93${next}")
+    }
+    if next.starts_with("?") {
+        let query_at = base_path.find("?") ?? base_path.len()
+        let base = "${base_path[..query_at]}"
+        return .Some("$base$next")
+    }
+    .Some("/d2l/api/le/1.93/$next")
 }
 
 pub fn safe_text(value: std.json.Value, fallback: str) -> str {
@@ -490,6 +527,11 @@ pub fn enrolled_courses(mut api: Api) -> CourseListResult needs {
             continue
         }
         let name_node = org.get_view("Name")
+        let raw_name_opt: Option<str> = if name_node is .Some(n) { n.as_str().clone() } else { .None }
+        let raw_name = match raw_name_opt {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
         let name = if name_node is .Some(n) { safe_text(n.clone(), "") } else { "".clone() }
         let code_node = org.get_view("Code")
         let code = if code_node is .Some(n) { safe_text(n.clone(), "") } else { "".clone() }
@@ -502,7 +544,7 @@ pub fn enrolled_courses(mut api: Api) -> CourseListResult needs {
         } else {
             true
         }
-        courses.push(CourseHit { id: id, name: name, code: code, active: active })
+        courses.push(CourseHit { id: id, raw_name: raw_name, name: name, code: code, active: active })
     }
     let sorted = Vec.new<CourseHit>()
     let remaining = courses

@@ -1,0 +1,1131 @@
+namespace lh.display
+
+// Display-safe text projection, HTML rendering and filename helpers shared by
+// read commands and (later) download/write paths.
+
+fn match_lit(text: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if text.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_sep_char(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11 || b == '_' || b == '-'
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11
+}
+
+fn skip_ws(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_space_byte(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+fn boundary_ok(text: str, pos: u64) -> bool {
+    pos >= text.len() || !std.text.is_ascii_alnum(text.byte(pos))
+}
+
+fn word_boundary_ok(text: str, pos: u64) -> bool {
+    pos >= text.len() || !is_word_byte(text.byte(pos))
+}
+
+fn match_word(text: str, pos: u64, word: str) -> Option<u64> {
+    if !match_lit(text, pos, word) {
+        return .None
+    }
+    let end = pos + word.len()
+    if !boundary_ok(text, end) {
+        return .None
+    }
+    .Some(end)
+}
+
+fn match_joined(text: str, pos: u64, parts: Vec<str>) -> Option<u64> {
+    let at = pos
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 && at < text.len() && is_sep_char(text.byte(at)) {
+            at += 1
+        }
+        if !match_lit(text, at, parts[i]) {
+            return .None
+        }
+        at += parts[i].len()
+        i += 1
+    }
+    if !boundary_ok(text, at) {
+        return .None
+    }
+    .Some(at)
+}
+
+fn match_base_value(text: str, pos: u64, base: str) -> Option<u64> {
+    if !match_lit(text, pos, base) {
+        return .None
+    }
+    let p = pos + base.len()
+    if match_lit(text, p, "value") {
+        let end = p + 5
+        if boundary_ok(text, end) {
+            return .Some(end)
+        }
+    }
+    if p < text.len() && is_sep_char(text.byte(p)) && match_lit(text, p + 1, "value") {
+        let end = p + 6
+        if boundary_ok(text, end) {
+            return .Some(end)
+        }
+    }
+    if boundary_ok(text, p) {
+        return .Some(p)
+    }
+    .None
+}
+
+fn match_pass_family(text: str, pos: u64) -> Option<u64> {
+    for base in ["passphrase".clone(), "password".clone(), "passwd".clone(), "pass".clone()] {
+        if match_base_value(text, pos, base) is .Some(end) {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+fn match_session(text: str, pos: u64, allow_id: bool, allow_empty: bool, allow_sep: bool) -> Option<u64> {
+    if !match_lit(text, pos, "session") {
+        return .None
+    }
+    let p = pos + 7
+    let suffixes = Vec.new<str>()
+    suffixes.push("value")
+    suffixes.push("val")
+    suffixes.push("token")
+    if allow_id {
+        suffixes.push("id")
+    }
+    for suffix in suffixes {
+        let at = if allow_sep && p < text.len() && is_sep_char(text.byte(p)) { p + 1 } else { p }
+        if match_lit(text, at, suffix) {
+            let end = at + suffix.len()
+            if boundary_ok(text, end) {
+                return .Some(end)
+            }
+        }
+    }
+    if allow_empty && boundary_ok(text, p) {
+        return .Some(p)
+    }
+    .None
+}
+
+fn match_d2l_canary(text: str, pos: u64) -> Option<u64> {
+    let joined = match_joined(text, pos, ["d2l".clone(), "same".clone(), "site".clone(), "canary".clone()])
+    // match_joined requires a boundary after canary, so a/b suffixes are
+    // checked by joining a final part would not allow the optional suffix.
+    if joined is .Some(_) {
+        return joined
+    }
+    for suffix in ["canarya".clone(), "canaryb".clone()] {
+        let parts = ["d2l".clone(), "same".clone(), "site".clone(), suffix]
+        if match_joined(text, pos, parts) is .Some(end) {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+fn match_d2l_canary_loose(text: str, pos: u64) -> Option<u64> {
+    // Match optional a/b suffix by inspecting the character immediately after
+    // the base literal sequence.
+    let at = pos
+    if !match_lit(text, at, "d2l") {
+        return .None
+    }
+    let mut_at = at + 3
+    if mut_at < text.len() && is_sep_char(text.byte(mut_at)) { mut_at += 1 }
+    if !match_lit(text, mut_at, "same") { return .None }
+    mut_at += 4
+    if mut_at < text.len() && is_sep_char(text.byte(mut_at)) { mut_at += 1 }
+    if !match_lit(text, mut_at, "site") { return .None }
+    mut_at += 4
+    if mut_at < text.len() && is_sep_char(text.byte(mut_at)) { mut_at += 1 }
+    if !match_lit(text, mut_at, "canary") { return .None }
+    mut_at += 6
+    if mut_at < text.len() && (text.byte(mut_at) == 'a' || text.byte(mut_at) == 'b') {
+        let end = mut_at + 1
+        if boundary_ok(text, end) { return .Some(end) }
+    }
+    if boundary_ok(text, mut_at) { return .Some(mut_at) }
+    .None
+}
+
+fn match_d2l_session(text: str, pos: u64, allow_empty: bool, allow_id: bool, allow_sep: bool) -> Option<u64> {
+    if !match_lit(text, pos, "d2l") {
+        return .None
+    }
+    let mut_at = pos + 3
+    if match_lit(text, mut_at, "secure") {
+        mut_at += 6
+    }
+    if !match_lit(text, mut_at, "session") {
+        return .None
+    }
+    // match_session starts at the session word; reuse by computing its end
+    let session_at = mut_at
+    let p = session_at + 7
+    let suffixes = Vec.new<str>()
+    suffixes.push("value")
+    suffixes.push("val")
+    suffixes.push("token")
+    if allow_id { suffixes.push("id") }
+    for suffix in suffixes {
+        let at = if allow_sep && p < text.len() && is_sep_char(text.byte(p)) { p + 1 } else { p }
+        if match_lit(text, at, suffix) {
+            let end = at + suffix.len()
+            if boundary_ok(text, end) { return .Some(end) }
+        }
+    }
+    if allow_empty && boundary_ok(text, p) {
+        return .Some(p)
+    }
+    .None
+}
+
+fn match_x_api_key(text: str, pos: u64) -> Option<u64> {
+    if text.byte(pos) != 'x' {
+        return .None
+    }
+    match_joined(text, pos, ["x".clone(), "api".clone(), "key".clone()])
+}
+
+// kind: 0 = display display-safe key list, 1 = assignment filename key list,
+// 2 = display key-only substring list.
+fn key_end_at(lower: str, pos: u64, kind: u64) -> Option<u64> {
+    let b = lower.byte(pos)
+    if b == 'p' {
+        if kind != 2 {
+            let pass_end = match_pass_family(lower, pos)
+            if pass_end is .Some(end) { return .Some(end) }
+        }
+        if kind == 0 || kind == 2 {
+            if match_word(lower, pos, "postparams") is .Some(end) { return .Some(end) }
+        }
+        return .None
+    }
+    if b == 'o' {
+        if kind != 2 {
+            if match_word(lower, pos, "otp") is .Some(end) { return .Some(end) }
+        }
+        if kind == 0 || kind == 2 {
+            if match_word(lower, pos, "opostparams") is .Some(end) { return .Some(end) }
+        }
+        return .None
+    }
+    if b == 's' {
+        if kind == 2 {
+            let sess = match_session(lower, pos, true, false, true)
+            if sess is .Some(end) { return .Some(end) }
+        } else {
+            if match_word(lower, pos, "secret") is .Some(end) { return .Some(end) }
+            let sess = match_session(lower, pos, kind == 0, true, true)
+            if sess is .Some(end) { return .Some(end) }
+        }
+        if match_word(lower, pos, "sctx") is .Some(end) { return .Some(end) }
+        if match_word(lower, pos, "sft") is .Some(end) { return .Some(end) }
+        if kind == 1 {
+            if match_word(lower, pos, "samlresponse") is .Some(end) { return .Some(end) }
+        } else {
+            if match_joined(lower, pos, ["saml".clone(), "response".clone()]) is .Some(end) { return .Some(end) }
+            if match_joined(lower, pos, ["saml".clone(), "request".clone()]) is .Some(end) { return .Some(end) }
+        }
+        return .None
+    }
+    if b == 't' {
+        if kind == 2 { return .None }
+        let tok = match_base_value(lower, pos, "token")
+        if tok is .Some(end) { return .Some(end) }
+        if match_word(lower, pos, "totp") is .Some(end) { return .Some(end) }
+        return .None
+    }
+    if b == 'c' {
+        if match_word(lower, pos, "cookies") is .Some(end) { return .Some(end) }
+        if match_word(lower, pos, "cookievalue") is .Some(end) { return .Some(end) }
+        if match_word(lower, pos, "cookie") is .Some(end) { return .Some(end) }
+        if kind == 1 {
+            if match_word(lower, pos, "canary") is .Some(end) { return .Some(end) }
+        } else {
+            if match_joined(lower, pos, ["client".clone(), "secret".clone()]) is .Some(end) { return .Some(end) }
+        }
+        return .None
+    }
+    if b == 'a' {
+        if match_word(lower, pos, "authorization") is .Some(end) { return .Some(end) }
+        if match_joined(lower, pos, ["access".clone(), "token".clone()]) is .Some(end) { return .Some(end) }
+        if match_joined(lower, pos, ["api".clone(), "canary".clone()]) is .Some(end) { return .Some(end) }
+        if match_joined(lower, pos, ["api".clone(), "key".clone()]) is .Some(end) { return .Some(end) }
+        return .None
+    }
+    if b == 'x' {
+        return match_x_api_key(lower, pos)
+    }
+    if b == 'b' {
+        return match_word(lower, pos, "bearer")
+    }
+    if b == 'd' {
+        let can = match_d2l_canary_loose(lower, pos)
+        if can is .Some(end) { return .Some(end) }
+        if kind == 1 {
+            let ses = match_d2l_session(lower, pos, true, false, false)
+            if ses is .Some(end) { return .Some(end) }
+        } else if kind == 2 {
+            let ses = match_d2l_session(lower, pos, false, false, false)
+            if ses is .Some(end) { return .Some(end) }
+        }
+        return .None
+    }
+    if b == 'f' {
+        if kind == 1 { return .None }
+        return match_joined(lower, pos, ["flow".clone(), "token".clone()])
+    }
+    if b == 'r' {
+        if kind == 1 { return .None }
+        if match_joined(lower, pos, ["response".clone(), "body".clone()]) is .Some(end) { return .Some(end) }
+        return match_joined(lower, pos, ["response".clone(), "text".clone()])
+    }
+    .None
+}
+
+fn is_secret_value_char(b: u8) -> bool {
+    !is_space_byte(b) && b != ',' && b != ';' && b != '}' && b != ']'
+}
+
+fn has_secret_separator_value(lower: str, key_end: u64, assignment: bool) -> bool {
+    let p = skip_ws(lower, key_end)
+    if p >= lower.len() {
+        return false
+    }
+    let b = lower.byte(p)
+    let value_at = if b == ':' || b == '=' {
+        skip_ws(lower, p + 1)
+    } else if match_lit(lower, p, "is") && word_boundary_ok(lower, p + 2) {
+        skip_ws(lower, p + 2)
+    } else if match_lit(lower, p, "was") && word_boundary_ok(lower, p + 3) {
+        skip_ws(lower, p + 3)
+    } else {
+        return false
+    }
+    if value_at >= lower.len() {
+        return false
+    }
+    let first = lower.byte(value_at)
+    if is_space_byte(first) || first == ',' || first == ';' {
+        return false
+    }
+    if !assignment && (first == '}' || first == ']') {
+        return false
+    }
+    true
+}
+
+fn has_secret_key_value(lower: str, kind: u64) -> bool {
+    let i: u64 = 0
+    while i < lower.len() {
+        if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
+            let end = key_end_at(lower, i, kind)
+            if end is .Some(key_end) {
+                if has_secret_separator_value(lower, key_end, kind == 1) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_key_only(lower: str) -> bool {
+    let i: u64 = 0
+    while i < lower.len() {
+        if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
+            if key_end_at(lower, i, 2) is .Some(_) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_bearer_value(lower: str) -> bool {
+    let i: u64 = 0
+    while i < lower.len() {
+        if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
+            if match_word(lower, i, "bearer") is .Some(end) {
+                let p = end
+                if p < lower.len() && is_space_byte(lower.byte(p)) {
+                    let v = skip_ws(lower, p)
+                    if v < lower.len() && is_secret_value_char(lower.byte(v)) {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn bare_key_end(lower: str, pos: u64) -> Option<u64> {
+    for word in [
+        "password".clone(), "passphrase".clone(), "passwd".clone(), "secret".clone(),
+        "token".clone(), "cookies".clone(), "cookievalue".clone(), "cookie".clone(),
+        "otp".clone(), "totp".clone(), "canary".clone(),
+    ] {
+        if match_lit(lower, pos, word) {
+            let end = pos + word.len()
+            if word_boundary_ok(lower, end) {
+                return .Some(end)
+            }
+        }
+    }
+    .None
+}
+
+fn ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn lower_latin(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || ascii_digit(b) || b == '.' || b == '_' || b == '-'
+}
+
+fn has_bare_secret_value(lower: str) -> bool {
+    let i: u64 = 0
+    while i < lower.len() {
+        if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
+            if bare_key_end(lower, i) is .Some(end) {
+                let p = end
+                if p < lower.len() && is_space_byte(lower.byte(p)) {
+                    let v = skip_ws(lower, p)
+                    if v < lower.len() {
+                        let mut_e = v
+                        let has_digit = false
+                        while mut_e < lower.len() && lower_latin(lower.byte(mut_e)) {
+                            if ascii_digit(lower.byte(mut_e)) { has_digit = true }
+                            mut_e += 1
+                        }
+                        let count = mut_e - v
+                        if count > 0 {
+                            if has_digit {
+                                return true
+                            }
+                            let first = lower.byte(v)
+                            if first >= 'a' && first <= 'z' && count >= 8 {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn upper_value_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || ascii_digit(b) || b == '_' || b == '-'
+}
+
+fn mixed_value_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || ascii_digit(b) || b == '_' || b == '-'
+}
+
+fn has_upper_secret_value(lower: str) -> bool {
+    let i: u64 = 0
+    while i < lower.len() {
+        if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
+            if bare_key_end(lower, i) is .Some(end) {
+                let p = end
+                if p < lower.len() && is_space_byte(lower.byte(p)) {
+                    let v = skip_ws(lower, p)
+                    if v < lower.len() {
+                        let mut_u = v
+                        while mut_u < lower.len() && upper_value_byte(lower.byte(mut_u)) {
+                            mut_u += 1
+                        }
+                        let upper_len = mut_u - v
+                        if upper_len >= 2 {
+                            let next_ok = mut_u >= lower.len() || !(lower.byte(mut_u) >= 'a' && lower.byte(mut_u) <= 'z') && !ascii_digit(lower.byte(mut_u))
+                            if next_ok {
+                                return true
+                            }
+                        }
+                        let mut_m = v
+                        let has_digit = false
+                        while mut_m < lower.len() && mixed_value_byte(lower.byte(mut_m)) {
+                            if ascii_digit(lower.byte(mut_m)) { has_digit = true }
+                            mut_m += 1
+                        }
+                        if mut_m - v >= 3 && has_digit {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_secret_flag(lower: str) -> bool {
+    let i: u64 = 0
+    while i + 2 < lower.len() {
+        if lower.byte(i) == '-' && lower.byte(i + 1) == '-' &&
+           (i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1))) {
+            for key in [
+                "passphrase".clone(), "password".clone(), "pass".clone(), "secret".clone(),
+                "token".clone(), "cookie".clone(), "otp".clone(), "totp".clone(),
+                "saml-response".clone(), "samlresponse".clone(), "saml".clone(),
+                "api-key".clone(), "access-token".clone(),
+            ] {
+                if match_lit(lower, i + 2, key) {
+                    let after = i + 2 + key.len()
+                    if after < lower.len() && (lower.byte(after) == '=' || is_space_byte(lower.byte(after))) {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn normalize_key_chars(raw: str) -> str {
+    let lowered = std.text.ascii_lower_str(raw.clone())
+    let out = ""
+    for c in lowered.chars() {
+        if c == '_' || c == '-' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            continue
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+fn quoted_key_sensitive(raw: str) -> bool {
+    let lower = normalize_key_chars(raw)
+    for key in [
+        "pass".clone(), "password".clone(), "passwd".clone(), "passphrase".clone(),
+        "passwordvalue".clone(), "passwdvalue".clone(), "passphrasevalue".clone(), "passvalue".clone(),
+        "secret".clone(), "token".clone(), "tokenvalue".clone(), "otp".clone(), "totp".clone(),
+        "cookie".clone(), "cookies".clone(), "cookievalue".clone(), "authorization".clone(), "bearer".clone(),
+        "flowtoken".clone(), "d2lsamesitecanarya".clone(), "d2lsamesitecanaryb".clone(),
+        "d2lsamesitecanary".clone(), "apicanary".clone(), "ctx".clone(), "sctx".clone(), "sft".clone(),
+        "responsebody".clone(), "responsetext".clone(), "session".clone(), "sessionval".clone(),
+        "sessionvalue".clone(), "sessiontoken".clone(), "sessionid".clone(), "accesstoken".clone(),
+        "clientsecret".clone(), "apikey".clone(), "xapikey".clone(),
+    ] {
+        if lower == key { return true }
+    }
+    false
+}
+
+fn has_quoted_secret_key(lower: str) -> bool {
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if b == '"' || b == '\'' {
+            let j = i + 1
+            while j < lower.len() && lower.byte(j) != b {
+                j += 1
+            }
+            if j < lower.len() {
+                let p = skip_ws(lower, j + 1)
+                if p < lower.len() && lower.byte(p) == ':' {
+                    if quoted_key_sensitive(lower[i + 1..j].clone()) {
+                        return true
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn is_bare_secret_word(lower: str) -> bool {
+    let trimmed = lower.trim()
+    for key in [
+        "pass".clone(), "password".clone(), "passwd".clone(), "passphrase".clone(),
+        "passwordvalue".clone(), "passwdvalue".clone(), "passphrasevalue".clone(), "passvalue".clone(),
+        "secret".clone(), "token".clone(), "tokenvalue".clone(), "otp".clone(), "totp".clone(),
+        "cookie".clone(), "cookies".clone(), "authorization".clone(), "bearer".clone(),
+        "session".clone(), "sessionval".clone(), "sessionvalue".clone(), "sessiontoken".clone(),
+        "access_token".clone(), "accesstoken".clone(), "client_secret".clone(), "clientsecret".clone(),
+        "api_key".clone(), "apikey".clone(), "x-api-key".clone(),
+    ] {
+        if trimmed == key { return true }
+    }
+    false
+}
+
+fn has_sensitive_query(lower: str) -> bool {
+    let i: u64 = 1
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if (b == '?' || b == '&') && i + 1 < lower.len() {
+            let start = i + 1
+            let j = start
+            while j < lower.len() {
+                let c = lower.byte(j)
+                if c == '=' { break }
+                if c == '&' || c == ' ' || c == '\t' { break }
+                if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { break }
+                j += 1
+            }
+            if j > start && j < lower.len() && lower.byte(j) == '=' {
+                let normalized = normalize_key_chars(lower[start..j].clone())
+                for key in [
+                    "password".clone(), "passwd".clone(), "passphrase".clone(), "secret".clone(),
+                    "token".clone(), "otp".clone(), "totp".clone(), "cookie".clone(), "cookies".clone(),
+                    "cookievalue".clone(), "session".clone(), "sessionval".clone(), "sessionvalue".clone(),
+                    "accesstoken".clone(), "clientsecret".clone(), "apikey".clone(),
+                    "d2lsamesitecanarya".clone(), "d2lsamesitecanaryb".clone(), "d2lsamesitecanary".clone(),
+                    "apicanary".clone(), "ctx".clone(), "sctx".clone(), "sft".clone(),
+                ] {
+                    if normalized == key { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_object_shape(text: str) -> bool {
+    for opener in ["{".clone(), "[".clone()] {
+        let close = if opener == "{" { "}".clone() } else { "]".clone() }
+        let open_at = std.text.find(text.clone(), opener) ?? continue
+        let colon_at = std.text.find_from(text.clone(), ":", open_at) ?? continue
+        let _close_at = std.text.find_from(text.clone(), close, colon_at) ?? continue
+        return true
+    }
+    false
+}
+
+fn char_is_printable(cp: u32) -> bool {
+    if cp == 32 { return true }
+    if cp < 32 || cp == 127 { return false }
+    if cp >= 0x80 && cp <= 0x9f { return false }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_whitespace(ch) { return false }
+    }
+    if cp >= 0x200b && cp <= 0x200f { return false }
+    if cp >= 0x202a && cp <= 0x202e { return false }
+    if cp >= 0x2060 && cp <= 0x206f { return false }
+    if cp == 0xfeff { return false }
+    true
+}
+
+fn is_printable_text(text: str) -> bool {
+    for c in text.chars() {
+        if !char_is_printable(c) {
+            return false
+        }
+    }
+    true
+}
+
+fn collapse_whitespace(text: str) -> str {
+    let out = ""
+    let pending = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if !out.is_empty() {
+                pending = true
+            }
+        } else {
+            if pending {
+                out.push(" ")
+                pending = false
+            }
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn safe_display_text_str(value: str, fallback: str, max_len: u64) -> str {
+    let candidate = value.trim()
+    if candidate.is_empty() || max_len == 0 || std.text.char_count(candidate.clone()) > max_len ||
+       !is_printable_text(candidate.clone()) || candidate.starts_with("{") || candidate.starts_with("[") {
+        return fallback.clone()
+    }
+    if has_object_shape(candidate.clone()) {
+        return fallback.clone()
+    }
+    let lower = std.text.ascii_lower_str(candidate.clone())
+    if has_quoted_secret_key(lower.clone()) ||
+       has_secret_key_value(lower.clone(), 0) ||
+       has_bare_secret_value(lower.clone()) ||
+       has_upper_secret_value(lower.clone()) ||
+       has_bearer_value(lower.clone()) ||
+       has_key_only(lower.clone()) ||
+       is_bare_secret_word(lower.clone()) ||
+       has_secret_flag(lower.clone()) ||
+       has_sensitive_query(lower.clone()) {
+        return fallback.clone()
+    }
+    let compact = collapse_whitespace(candidate.clone())
+    if compact.is_empty() || std.text.char_count(compact.clone()) > max_len {
+        return fallback.clone()
+    }
+    compact
+}
+
+pub fn safe_display_text(value: std.json.Value, fallback: str, max_len: u64) -> str {
+    let text = value.as_str() ?? return fallback.clone()
+    safe_display_text_str(text.clone(), fallback, max_len)
+}
+
+pub fn contains_secret_shaped_assignment(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text.clone())
+    has_secret_key_value(lower.clone(), 1)
+}
+
+pub fn rich_text_string(value: std.json.Value, max_depth: u64) -> str {
+    let stack = Vec.new<(std.json.Value, u64)>()
+    stack.push((value.clone(), 0))
+    while stack.len() > 0 {
+        let current = stack.pop() ?? break
+        let node = current.0
+        let depth = current.1
+        if node.as_str() is .Some(text) {
+            return text.clone()
+        }
+        if !node.is_object() || depth >= max_depth {
+            continue
+        }
+        if node.get_view("Text") is .Some(text_node) {
+            if text_node.is_object() || text_node.is_str() {
+                stack.push((clone_value(text_node), depth + 1))
+            }
+        }
+        if node.get_view("Html") is .Some(html_node) {
+            let nonempty_str = html_node.as_str() is .Some(text) && !text.is_empty()
+            if html_node.is_object() || nonempty_str {
+                stack.push((clone_value(html_node), depth + 1))
+            }
+        }
+    }
+    "".clone()
+}
+
+fn clone_value(value: std.json.Value) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(value.clone())) ?? .Null
+}
+
+fn named_entity(name: str) -> Option<str> {
+    if name == "amp" { return .Some("&") }
+    if name == "lt" { return .Some("<") }
+    if name == "gt" { return .Some(">") }
+    if name == "quot" { return .Some("\"") }
+    if name == "apos" { return .Some("'") }
+    if name == "nbsp" { return .Some(std.text.from_scalar(160)) }
+    if name == "copy" { return .Some(std.text.from_scalar(169)) }
+    if name == "reg" { return .Some(std.text.from_scalar(174)) }
+    if name == "mdash" { return .Some("–") }
+    if name == "ndash" { return .Some("–") }
+    if name == "hellip" { return .Some("…") }
+    if name == "rsquo" { return .Some(std.text.from_scalar(8217)) }
+    if name == "lsquo" { return .Some(std.text.from_scalar(8216)) }
+    if name == "rdquo" { return .Some(std.text.from_scalar(8221)) }
+    if name == "ldquo" { return .Some(std.text.from_scalar(8220)) }
+    .None
+}
+
+pub fn html_unescape(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != '&' {
+            std.text.push_char(mut out, std.text.decode_char(text.clone(), i).c)
+            i += std.text.decode_char(text.clone(), i).len
+            continue
+        }
+        // Numeric decimal or hexadecimal entity, terminated by ';'.
+        if i + 1 < text.len() && text.byte(i + 1) == '#' {
+            let j = i + 2
+            let hex = false
+            if j < text.len() && (text.byte(j) == 'x' || text.byte(j) == 'X') {
+                hex = true
+                j += 1
+            }
+            let digits = j
+            let value: u32 = 0
+            let overflow = false
+            while j < text.len() {
+                let c = text.byte(j)
+                let digit: u64 = if c >= '0' && c <= '9' {
+                    (c - '0').to_u64()
+                } else if hex && c >= 'a' && c <= 'f' {
+                    (c - 'a').to_u64() + 10
+                } else if hex && c >= 'A' && c <= 'F' {
+                    (c - 'A').to_u64() + 10
+                } else {
+                    99
+                }
+                if digit > 15 || (!hex && digit > 9) { break }
+                if value > 0x10ffff { overflow = true } else {
+                    value = value * (if hex { 16 } else { 10 }) + digit.to_u32()
+                }
+                j += 1
+            }
+            if j > digits && j < text.len() && text.byte(j) == ';' {
+                let cp: u32 = if overflow || value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff { 0xfffd } else { value }
+                std.text.push_scalar(mut out, cp)
+                i = j + 1
+                continue
+            }
+        }
+        // Named entity.
+        let j = i + 1
+        while j < text.len() && ((text.byte(j) >= 'a' && text.byte(j) <= 'z') || (text.byte(j) >= 'A' && text.byte(j) <= 'Z')) && j - i <= 16 {
+            j += 1
+        }
+        if j > i + 1 && j < text.len() && text.byte(j) == ';' {
+            if named_entity(text[i + 1..j].clone()) is .Some(replacement) {
+                out.push(replacement)
+                i = j + 1
+                continue
+            }
+        }
+        out.push("&")
+        i += 1
+    }
+    out
+}
+
+fn strip_tags(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '<' {
+            let j = i + 1
+            while j < text.len() && text.byte(j) != '>' {
+                j += 1
+            }
+            // <[^>]+> needs at least one character between the brackets.
+            if j > i + 1 && j < text.len() {
+                i = j + 1
+                continue
+            }
+        }
+        let decoded = std.text.decode_char(text.clone(), i)
+        std.text.push_char(mut out, decoded.c)
+        i += decoded.len
+    }
+    out
+}
+
+fn normalize_control_runs(text: str) -> str {
+    let out = ""
+    let run = false
+    for c in text.chars() {
+        if c == '\r' || c == '\n' || c == '\t' || c == 12 || c == 11 {
+            if !run {
+                out.push(" ")
+                run = true
+            }
+        } else {
+            std.text.push_char(mut out, c)
+            run = false
+        }
+    }
+    out
+}
+
+fn has_bad_control(text: str) -> bool {
+    for c in text.chars() {
+        if c == '\r' || c == '\n' || c == '\t' || c == 12 || c == 11 {
+            return true
+        }
+        if !char_is_printable(c) {
+            let is_ws = if std.text.Char.check(c) is .Some(ch) { std.text.is_whitespace(ch) } else { false }
+            if !is_ws { return true }
+        }
+    }
+    false
+}
+
+pub fn strip_tags_only(text: str) -> str {
+    strip_tags(text.clone())
+}
+
+pub fn strip_tags_collapse(text: str) -> str {
+    let stripped = strip_tags(text.clone())
+    collapse_whitespace(stripped)
+}
+
+pub fn strip_html_text(text: str) -> str {
+    if text.is_empty() || std.text.char_count(text.clone()) > 4096 {
+        return "".clone()
+    }
+    let without_tags = strip_tags(text.clone())
+    let spaced = normalize_control_runs(without_tags.clone())
+    let decoded = html_unescape(spaced.clone()).trim()
+    if has_bad_control(decoded.clone()) {
+        return "".clone()
+    }
+    let normalized = collapse_whitespace(decoded.clone())
+    safe_display_text_str(normalized, "", 4096)
+}
+
+pub fn strip_html_value(value: std.json.Value) -> str {
+    let raw = rich_text_string(value, 64)
+    strip_html_text(raw)
+}
+
+pub fn short_text(text: str, max_len: u64) -> str {
+    if max_len == 0 {
+        return "".clone()
+    }
+    if std.text.char_count(text.clone()) <= max_len {
+        return text.clone()
+    }
+    let out = ""
+    let taken: u64 = 0
+    for c in text.chars() {
+        if taken >= max_len - 1 {
+            break
+        }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    out.push("…")
+    out
+}
+
+pub fn fmt_date(raw: str) -> str {
+    if raw.is_empty() {
+        return "—".clone()
+    }
+    let stripped = std.text.replace(raw.clone(), "Z", "")
+    let cleaned = std.text.replace(stripped.clone(), "+00:00", "")
+    let out = ""
+    let taken: u64 = 0
+    for c in cleaned.chars() {
+        if taken >= 16 { break }
+        std.text.push_char(mut out, c)
+        taken += 1
+    }
+    out
+}
+
+priv fn hex_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+pub fn unquote_percent(text: str) -> str {
+    let raw = std.bytes.of_str(text.clone())
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '%' && i + 2 < raw.len() {
+            let hi = hex_value(raw[i + 1])
+            let lo = hex_value(raw[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte(((hi * 16 + lo) & 255).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn sanitize_filename(name: str) -> str {
+    let decoded = unquote_percent(name.clone())
+    let out = ""
+    for c in decoded.chars() {
+        let cp: u32 = c
+        let forbidden = cp == '<' || cp == '>' || cp == ':' || cp == '"' || cp == '/' ||
+            cp == '\\' || cp == '|' || cp == '?' || cp == '*' || cp < 32
+        if forbidden {
+            out.push("_")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    let trimmed = trim_dot_space(out.clone())
+    let dot_at = std.text.find(trimmed.clone(), ".") ?? trimmed.len()
+    let stem = trimmed[..dot_at].clone()
+    let upper = std.text.ascii_upper_str(stem.clone())
+    let reserved = upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
+        upper == "COM1" || upper == "COM2" || upper == "COM3" || upper == "COM4" || upper == "COM5" ||
+        upper == "COM6" || upper == "COM7" || upper == "COM8" || upper == "COM9" ||
+        upper == "LPT1" || upper == "LPT2" || upper == "LPT3" || upper == "LPT4" || upper == "LPT5" ||
+        upper == "LPT6" || upper == "LPT7" || upper == "LPT8" || upper == "LPT9"
+    if reserved {
+        return "_${trimmed}"
+    }
+    trimmed
+}
+
+fn trim_dot_space(text: str) -> str {
+    let start = 0
+    while start < text.len() && (text.byte(start) == '.' || text.byte(start) == ' ') {
+        start += 1
+    }
+    let end = text.len()
+    while end > start && (text.byte(end - 1) == '.' || text.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+pub fn fit_filename(name: str, max_bytes: u64) -> str {
+    if name.len() <= max_bytes {
+        return name.clone()
+    }
+    let dot = std.text.rfind(name.clone(), ".") ?? name.len()
+    let mut_suffix = ""
+    let mut_stem = name.clone()
+    if dot > 0 && dot + 1 < name.len() {
+        let candidate = name[dot..].clone()
+        if candidate.len() <= 17 {
+            mut_suffix = candidate
+            mut_stem = name[..dot].clone()
+        }
+    }
+    if mut_suffix.is_empty() {
+        mut_stem = name.clone()
+    }
+    let budget = if max_bytes > mut_suffix.len() { max_bytes - mut_suffix.len() } else { 0 }
+    let kept = ""
+    let count: u64 = 0
+    for c in mut_stem.chars() {
+        let size = std.text.len(std.text.from_scalar(c))
+        if count + size > budget {
+            break
+        }
+        std.text.push_char(mut kept, c)
+        count += size
+    }
+    let stem = if kept.is_empty() { "file".clone() } else { kept }
+    "$stem$mut_suffix"
+}
+
+pub fn safe_assignment_folder_name(value: str, folder_id: u64, fallback: bool) -> str {
+    let sanitized = sanitize_filename(value.clone())
+    let valid_input = safe_display_text_str(value.clone(), "", 256)
+    if valid_input.is_empty() ||
+       contains_secret_shaped_assignment(value.clone()) ||
+       sanitized.is_empty() ||
+       std.text.char_count(sanitized.clone()) > 256 ||
+       contains_secret_shaped_assignment(sanitized.clone()) ||
+       safe_display_text_str(sanitized.clone(), "", 256).is_empty() {
+        if fallback {
+            return "Folder-${folder_id}"
+        }
+        return "".clone()
+    }
+    fit_filename(sanitized.clone(), 255)
+}
+
+fn simple_suffix(name: str) -> str {
+    let dot = std.text.rfind(name.clone(), ".") ?? return "".clone()
+    let suffix = name[dot..].clone()
+    if suffix.len() < 2 || suffix.len() > 17 { return "".clone() }
+    let i: u64 = 1
+    while i < suffix.len() {
+        let c = suffix.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ascii_digit(c)) {
+            return "".clone()
+        }
+        i += 1
+    }
+    suffix
+}
+
+pub fn safe_attachment_filename(value: str, attachment_id: u64, fallback: bool) -> str {
+    let sanitized = sanitize_filename(value.clone())
+    if safe_display_text_str(value.clone(), "", 4096).is_empty() ||
+       sanitized.is_empty() ||
+       contains_secret_shaped_assignment(value.clone()) ||
+       contains_secret_shaped_assignment(sanitized.clone()) ||
+       safe_display_text_str(sanitized.clone(), "", 4096).is_empty() {
+        if fallback {
+            return "attachment_${attachment_id}${simple_suffix(sanitized.clone())}"
+        }
+        return "".clone()
+    }
+    fit_filename(sanitized.clone(), 200)
+}
+
+pub fn submission_type_code(value: std.json.Value) -> Option<i64> {
+    if value.as_bool() is .Some(_) { return .None }
+    if value.as_i64() is .Some(n) { return .Some(n) }
+    if value.as_u64() is .Some(n) { return .Some(n.to_i64()) }
+    if value.as_str() is .Some(raw) {
+        let text = raw.trim()
+        if text.is_empty() { return .None }
+        let i: u64 = 0
+        while i < text.len() {
+            let c = text.byte(i)
+            if c < '0' || c > '9' { return .None }
+            i += 1
+        }
+        let mut_start: u64 = 0
+        while mut_start + 1 < text.len() && text.byte(mut_start) == '0' {
+            mut_start += 1
+        }
+        let digits = text[mut_start..].clone()
+        if digits.len() > 9 { return .None }
+        let parsed = std.num.parse_u64(digits.clone()) ?? return .None
+        return .Some(parsed.to_i64())
+    }
+    .None
+}
+
+pub fn submission_type_label(code: Option<i64>) -> str {
+    match code {
+        .Some(value) => {
+            if value == 0 { return "File submission" }
+            if value == 1 { return "Text submission" }
+            if value == 2 { return "On paper submission" }
+            if value == 3 { return "Observed in person" }
+            if value == 4 { return "File or text submission" }
+            return ""
+        },
+        .None => "".clone(),
+    }
+}
