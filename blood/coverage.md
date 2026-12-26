@@ -16,6 +16,12 @@ is generated from the live reference Click tree by
 [`tests/reference_inventory.py`](tests/reference_inventory.py). Every registered leaf and
 every registered option must be represented here.
 
+Implementation checkpoint 56e33fe09f719d3a841f6e8fb1e92ee7c463fe59 adds the
+Blood SSO/login, MFA verify, mfa-methods, sealed credentials/pending artifacts and
+no-follow `renewal.lock` batch. No additional coverage rows are marked done yet:
+the side-by-side comparison suite is being corrected, and rows stay `not started`
+until their full workflows pass both targets.
+
 ## Root and CLI contract
 
 | ID | Old leaf | Old options / distinct workflow | Reference source | Reference tests | New command | Status | Comparison evidence |

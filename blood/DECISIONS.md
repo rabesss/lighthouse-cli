@@ -331,3 +331,23 @@ milestone.
   runtime packages and the build stages private copies.
 - **Review:** independent review (TASK-3) is not started by this session and
   will be assigned by the orchestrator once a package exists.
+
+## Implementation checkpoint 56e33fe
+
+- Shared SSO implementation lives in Blood modules `url`, `cookie`, `html` and
+  `sso`, with `transport` extended for POST/headers and `store` for generic
+  sealed artifacts. C adds only `lh_file_lock`/`lh_file_unlock` (no-follow
+  `O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK` + nonblocking `flock`,
+  0.25 s poll, 120 s deadline).
+- New sealed artifacts reuse the existing AES-256-GCM envelope with distinct
+  `purpose` (`credentials`, `mfa_pending`) and AAD. Native state uses
+  `session.json`, `credentials.json`, `mfa_pending.json` and `renewal.lock`.
+- Successful login/verify seals cookies only after a verified whoami probe and
+  the sign-in lock; `--save-credentials` seals credentials only after that
+  verification. Login failures print only fixed sanitized messages; deferred
+  login uses the D-06 success envelope with `data.mfa_pending=true` and
+  `stderr: Error: <message>` for JSON.
+- Still deferred to following batches: keyring and passphrase parity for key
+  selection, TOTP setup/remove, stored-authenticator renewal, circuit breaker,
+  unattended renewal, browser refresh, interactive TTY prompts, Playwright
+  bootstrap, legacy plaintext cookie upgrade, reads/content/sync and writes.
