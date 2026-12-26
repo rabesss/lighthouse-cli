@@ -107,7 +107,7 @@ priv fn b64_alphabet() -> str {
 pub fn b64_encode(data: [u8]) -> str {
     let alphabet = b64_alphabet()
     let out = std.bytes.Bytes.new()
-    let i = 0
+    let i: u64 = 0
     while i + 3 <= data.len() {
         let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8) | data[i + 2].to_u64()
         out.push_byte(alphabet.byte((n >> 18) & 63))
@@ -135,7 +135,7 @@ pub fn b64_encode(data: [u8]) -> str {
 
 priv fn b64_idx(c: u8) -> u64 {
     let alphabet = b64_alphabet()
-    let i = 0
+    let i: u64 = 0
     while i < alphabet.len() {
         if alphabet.byte(i) == c {
             return i
@@ -150,7 +150,7 @@ pub fn b64_decode(text: str) -> Option<Vec<u8>> {
         return .None
     }
     let out = Vec.with_capacity(text.len() / 4 * 3)
-    let i = 0
+    let i: u64 = 0
     while i < text.len() {
         let c0 = text.byte(i)
         let c1 = text.byte(i + 1)
@@ -222,19 +222,46 @@ pub fn has_symlink_component(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv fn make_dirs_safe(path: str) -> bool needs { std.sys.Fs } {
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    for part in path.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        if prefix.is_empty() {
+            prefix = part.clone()
+        } else if prefix == "/" {
+            prefix = "/$part"
+        } else {
+            prefix = "$prefix/$part"
+        }
+        let existing = lstat_opt(prefix)
+        if existing is .Some(st) {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                return false
+            }
+        } else {
+            let made = try {
+                std.sys.Fs.create_dir(prefix)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !made {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn ensure_config_dir() -> StoreWrite needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
     let dir = config_dir()
     if has_symlink_component(dir) {
         return .Unsafe
     }
-    let existing = lstat_opt(dir)
-    if existing is .None {
-        std.sys.Fs.make_dir_all(dir) ?? return .IoError
-    } else {
-        let st = existing ?? return .IoError
-        if st.kind is .Symlink || !(st.kind is .Dir) {
-            return .Unsafe
-        }
+    if !make_dirs_safe(dir) {
+        return .IoError
     }
     let st = lstat_opt(dir) ?? return .IoError
     if st.kind is .Symlink || !(st.kind is .Dir) {

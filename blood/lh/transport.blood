@@ -1,0 +1,167 @@
+namespace lh.transport
+
+pub struct Route {
+    pub canonical: str
+    pub loopback: str
+}
+
+pub struct Config {
+    pub fixture_mode: bool
+    pub routes: Vec<Route>
+    pub routes_invalid: bool
+    pub ca_ready: bool
+}
+
+pub struct Response {
+    pub status: u64
+    pub headers: str
+    pub body: Vec<u8>
+}
+
+pub enum HttpError {
+    InvalidOrigin
+    BadRequest
+    MissingRoute
+    FixtureConfig
+    Tls
+    Network
+    BodyTooLarge
+    HeadersTooLarge
+    RequestFailed
+}
+
+pub enum HttpResult {
+    Ok(Response)
+    Err(HttpError)
+}
+
+pub fn lighthouse_origin() -> str {
+    "https://lighthouse.manipal.edu"
+}
+
+pub fn is_canonical_origin(origin: str) -> bool {
+    origin == "https://lighthouse.manipal.edu" ||
+        origin == "https://login.microsoftonline.com" ||
+        origin == "https://login.live.com" ||
+        origin == "https://autologon.microsoftazuread-sso.com"
+}
+
+pub fn production_config() -> Config {
+    Config {
+        fixture_mode: false,
+        routes: Vec.new(),
+        routes_invalid: false,
+        ca_ready: false,
+    }
+}
+
+fn valid_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("#") || path.contains(" ") {
+        return false
+    }
+    for c in path.chars() {
+        if c < 32 || c == 127 {
+            return false
+        }
+    }
+    true
+}
+
+fn route_loopback(cfg: Config, origin: str) -> Option<str> {
+    for route in cfg.routes {
+        if route.canonical == origin {
+            return .Some(route.loopback.clone())
+        }
+    }
+    .None
+}
+
+pub fn http_get(
+    cfg: Config,
+    origin: str,
+    path: str,
+    cookie: str,
+    timeout_ms: u64,
+    max_body: u64,
+) -> HttpResult needs { lh.native.Native } {
+    if !is_canonical_origin(origin) {
+        return .Err(.InvalidOrigin)
+    }
+    if !valid_path(path) {
+        return .Err(.BadRequest)
+    }
+    if cfg.routes_invalid {
+        return .Err(.FixtureConfig)
+    }
+    let url = if cfg.fixture_mode {
+        if !cfg.ca_ready {
+            return .Err(.FixtureConfig)
+        }
+        let loopback = route_loopback(cfg, origin) ?? return .Err(.MissingRoute)
+        "$loopback$path"
+    } else {
+        "$origin$path"
+    }
+    if max_body == 0 || max_body > 16777216 {
+        return .Err(.BadRequest)
+    }
+    if cookie.contains("\r") || cookie.contains("\n") {
+        return .Err(.BadRequest)
+    }
+    let headers = "Accept: application/json\r\n"
+    if !cookie.is_empty() {
+        headers.push("Cookie: $cookie\r\n")
+    }
+    let method = std.bytes.of_str("GET")
+    let url_bytes = std.bytes.of_str(url)
+    let header_bytes = std.bytes.of_str(headers)
+    let empty_body: Vec<u8> = Vec.new()
+    let resp_headers = Vec.filled<u8>(65536, 0)
+    let resp_body = Vec.filled<u8>(max_body, 0)
+    let meta = Vec.filled<u64>(4, 0)
+    let rc = lh.native.Native.http_request(
+        method,
+        url_bytes,
+        header_bytes,
+        empty_body,
+        timeout_ms,
+        max_body,
+        mut resp_headers,
+        mut resp_body,
+        mut meta,
+    )
+    match rc {
+        0 => {
+            let header_len = meta[1]
+            let body_len = meta[2]
+            if header_len > resp_headers.len() || body_len > resp_body.len() {
+                return .Err(.RequestFailed)
+            }
+            let header_text = std.text.from_utf8_slice(resp_headers[..header_len]) ?? ""
+            .Ok(Response {
+                status: meta[0],
+                headers: header_text,
+                body: resp_body.slice(0, body_len),
+            })
+        },
+        -1 => .Err(.Tls),
+        -2 => .Err(.Network),
+        -3 => .Err(.BodyTooLarge),
+        -4 => .Err(.HeadersTooLarge),
+        _ => .Err(.RequestFailed),
+    }
+}
+
+pub fn failure_message(err: HttpError) -> str {
+    match err {
+        .Tls => "Network error. Check your connection and try again.",
+        .Network => "Network error. Check your connection and try again.",
+        .BodyTooLarge => "Response exceeded the size limit.",
+        .HeadersTooLarge => "Response headers exceeded the size limit.",
+        .InvalidOrigin => "Invalid request origin.",
+        .BadRequest => "Invalid request.",
+        .MissingRoute => "Test transport route is not configured.",
+        .FixtureConfig => "Test transport is not configured.",
+        .RequestFailed => "Network error. Check your connection and try again.",
+    }
+}

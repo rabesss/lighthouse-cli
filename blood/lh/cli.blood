@@ -1,0 +1,540 @@
+namespace lh.cli
+
+@derive(std.Json)
+priv struct ErrorObj {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct Unattended {
+    configured: bool
+    blocked: bool
+}
+
+@derive(std.Json)
+priv struct StatusSuccessData {
+    valid: bool
+    cookies: Vec<str>
+    renewed: bool
+    unattended_login: Unattended
+}
+
+@derive(std.Json)
+priv struct StatusNoCookiesDetails {
+    valid: bool
+    unattended_login: Unattended
+}
+
+@derive(std.Json)
+priv struct StatusFailureDetails {
+    valid: bool
+    cookies: Vec<str>
+    renewed: bool
+    category: Option<str>
+    unattended_login: Unattended
+}
+
+@derive(std.Json)
+priv struct StatusTransportDetails {
+    valid: bool
+    renewed: bool
+    category: Option<str>
+    unattended_login: Unattended
+}
+
+@derive(std.Json)
+priv struct ImportSuccessData {
+    imported: bool
+    verified: bool
+}
+
+@derive(std.Json)
+priv struct ImportFailureDetails {
+    imported: bool
+}
+
+priv enum ImportParse {
+    Ok(lh.store.CookieSet)
+    Invalid
+}
+
+priv fn version_line() -> str {
+    "lh, version 0.1.0\n"
+}
+
+pub fn root_help() -> str {
+    "Usage: lh [OPTIONS] COMMAND [ARGS]...\n\n  Lighthouse CLI for D2L Brightspace LMS at lighthouse.manipal.edu.\n\n  Read course data and manage local downloads through the D2L REST API.\n  Run 'lh auth login' first to set up your session. Commands with --json\n  emit one command-specific JSON document on stdout; diagnostics go to\n  stderr. submit and instructor creation commands write remotely.\n  download and sync write local files and manifests across a course or\n  semester scope.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  announcements  Show announcements.\n  assignments    Show dropbox folders (assignments) for a course.\n  auth           Manage authentication (session cookies).\n  calendar       Show calendar events.\n  config         Manage configuration (course tracking, semester mapping).\n  content        Show content tree for a course (modules > submodules > topics).\n  courses        List all courses.\n  download       LOCAL WRITE: download files from a course or semester scope.\n  grades         Show grades.\n  instructor     Instructor assessment workflows and submission records.\n  quiz           Show detailed info for a specific quiz.\n  quizzes        Show quizzes.\n  semesters      List all semesters.\n  student        Student assessment workflows and submission records.\n  submit         REMOTE WRITE: submit a file to a D2L dropbox folder.\n  sync           LOCAL WRITE: incrementally sync new or changed files.\n"
+}
+
+pub fn auth_help() -> str {
+    "Usage: lh auth [OPTIONS] COMMAND [ARGS]...\n\n  Manage authentication (session cookies).\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  import-session  Import origin-bound cookies from JSON stdin into encrypted storage.\n  login           Log in to D2L through Microsoft SSO.\n  mfa-methods     List the account's MFA methods without triggering a challenge.\n  refresh         Refresh cookies from a signed-in browser through loopback CDP.\n  status          Check if stored cookies are still valid.\n  totp-remove     Delete the stored authenticator secret.\n  totp-setup      Store an authenticator-app secret so expired sessions sign in again unattended.\n  verify          Complete login with the verification code from the current auth login session.\n"
+}
+
+pub fn status_help() -> str {
+    "Usage: lh auth status [OPTIONS]\n\n  Check if stored cookies are still valid.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+pub fn import_help() -> str {
+    "Usage: lh auth import-session [OPTIONS]\n\n  Import origin-bound cookies from JSON stdin into encrypted storage.\n\n  Input shape: {\"origin\": \"https://lighthouse.manipal.edu\", \"cookies\": {...}}.\n  The origin must match exactly. This does not extract browser cookies or\n  prove the imported session is still authenticated.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+fn ok_envelope(data_json: str) -> str {
+    "{\"ok\":true,\"data\":$data_json}"
+}
+
+fn fail_envelope(code: str, message: str) -> str {
+    let error_obj = ErrorObj { code: code.clone(), message: message.clone() }
+    let error_json = std.json.encode(error_obj)
+    "{\"ok\":false,\"error\":$error_json}"
+}
+
+fn fail_envelope_details(code: str, message: str, details_json: str) -> str {
+    let error_obj = ErrorObj { code: code.clone(), message: message.clone() }
+    let error_json = std.json.encode(error_obj)
+    "{\"ok\":false,\"error\":$error_json,\"details\":$details_json}"
+}
+
+fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn emit_err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn unattended_none() -> Unattended {
+    Unattended { configured: false, blocked: false }
+}
+
+fn has_json_flag(args: Vec<str>, from: u64) -> bool {
+    let i = from
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_help_flag(args: Vec<str>, from: u64) -> bool {
+    let i = from
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--help" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv enum LeafOptions {
+    Ok(bool)
+    Invalid
+}
+
+fn parse_json_only(args: Vec<str>, from: u64) -> LeafOptions {
+    let json_output = false
+    let i = from
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json_output = true
+        } else if arg == "--" {
+            if i + 1 != args.len() {
+                return .Invalid
+            }
+        } else {
+            return .Invalid
+        }
+        i += 1
+    }
+    .Ok(json_output)
+}
+
+fn usage_error(args: Vec<str>, from: u64, usage: str, path: str, human_exit: u8) -> u8 needs { std.sys.Stdio } {
+    let json_requested = has_json_flag(args, from)
+    emit_err_line("Usage: $usage\nTry '$path --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if json_requested {
+        emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
+        1
+    } else {
+        human_exit
+    }
+}
+
+fn status_failure(
+    json_output: bool,
+    code: str,
+    message: str,
+    details_json: str,
+) -> u8 needs { std.sys.Stdio } {
+    emit_err_line("Error: $message")
+    if json_output {
+        emit_out("${fail_envelope_details(code, message, details_json)}\n")
+    }
+    1
+}
+
+fn import_failure(json_output: bool, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    emit_err_line(message)
+    if json_output {
+        let details = std.json.encode(ImportFailureDetails { imported: false })
+        emit_out("${fail_envelope_details(code, message, details)}\n")
+    }
+    1
+}
+
+fn whoami_valid(response: lh.transport.Response) -> bool {
+    if response.status < 200 || response.status >= 300 {
+        return false
+    }
+    let value = std.json.decode_value_bytes(response.body, 32) ?? return false
+    if !value.is_object() {
+        return false
+    }
+    let id_value = value.get_view("Identifier") ?? return false
+    if id_value.as_u64() is .Some(n) {
+        return n > 0
+    }
+    if id_value.as_i64() is .Some(n) {
+        return n > 0
+    }
+    if id_value.as_str() is .Some(text) {
+        let number = std.num.parse_u64(text.trim()) ?? 0
+        return number > 0
+    }
+    false
+}
+
+fn parse_import(text: str) -> ImportParse {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let root_kind = root.kind() ?? return .Invalid
+    if !(root_kind is .Object) {
+        return .Invalid
+    }
+    let origin = ""
+    let have_origin = false
+    let have_cookies = false
+    let a = ""
+    let b = ""
+    let secure = ""
+    let session = ""
+    let seen_a = false
+    let seen_b = false
+    let seen_secure = false
+    let seen_session = false
+    loop {
+        let field_opt = root.next_field() ?? return .Invalid
+        if field_opt is .Some(field) {
+            let key = std.json.key_str(field.key_raw) ?? return .Invalid
+            if key == "origin" {
+                if have_origin {
+                    return .Invalid
+                }
+                have_origin = true
+                origin = field.value.as_str() ?? return .Invalid
+            } else if key == "cookies" {
+                if have_cookies {
+                    return .Invalid
+                }
+                have_cookies = true
+                let cookies_kind = field.value.kind() ?? return .Invalid
+                if !(cookies_kind is .Object) {
+                    return .Invalid
+                }
+                let cookies_cursor = field.value
+                loop {
+                    let cookie_opt = cookies_cursor.next_field() ?? return .Invalid
+                    if cookie_opt is .Some(cookie_field) {
+                        let cookie_key = std.json.key_str(cookie_field.key_raw) ?? return .Invalid
+                        let cookie_value = cookie_field.value.as_str() ?? return .Invalid
+                        if !lh.store.valid_cookie_value(cookie_value) {
+                            return .Invalid
+                        }
+                        if cookie_key == "d2lSameSiteCanaryA" {
+                            if seen_a {
+                                return .Invalid
+                            }
+                            seen_a = true
+                            a = cookie_value
+                        } else if cookie_key == "d2lSameSiteCanaryB" {
+                            if seen_b {
+                                return .Invalid
+                            }
+                            seen_b = true
+                            b = cookie_value
+                        } else if cookie_key == "d2lSecureSessionVal" {
+                            if seen_secure {
+                                return .Invalid
+                            }
+                            seen_secure = true
+                            secure = cookie_value
+                        } else if cookie_key == "d2lSessionVal" {
+                            if seen_session {
+                                return .Invalid
+                            }
+                            seen_session = true
+                            session = cookie_value
+                        } else {
+                            return .Invalid
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if !root.at_end() {
+        return .Invalid
+    }
+    if !have_origin || origin != lh.transport.lighthouse_origin() || !have_cookies ||
+       !seen_a || !seen_b || !seen_secure || !seen_session {
+        return .Invalid
+    }
+    .Ok(lh.store.CookieSet { a: a, b: b, secure: secure, session: session })
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if args.is_empty() {
+        emit_out(root_help())
+        return 0
+    }
+    let first = args[0]
+    if first == "--help" {
+        emit_out(root_help())
+        return 0
+    }
+    if first == "--version" {
+        emit_out(version_line())
+        return 0
+    }
+    if first == "auth" {
+        return run_auth(args, cfg)
+    }
+    if has_json_flag(args, 0) {
+        emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
+        return 1
+    }
+    emit_err_line("Usage: lh [OPTIONS] COMMAND [ARGS]...\nTry 'lh --help' for help.\n\nError: Command not available in this build yet.")
+    1
+}
+
+fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if args.len() == 1 {
+        emit_out(auth_help())
+        return 0
+    }
+    let sub = args[1]
+    if sub == "--help" {
+        emit_out(auth_help())
+        return 0
+    }
+    if sub == "status" {
+        return run_status(args, cfg)
+    }
+    if sub == "import-session" {
+        return run_import(args)
+    }
+    if has_json_flag(args, 1) {
+        emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
+        return 1
+    }
+    if has_help_flag(args, 1) {
+        emit_out(auth_help())
+        return 0
+    }
+    emit_err_line("Usage: lh auth [OPTIONS] COMMAND [ARGS]...\nTry 'lh auth --help' for help.\n\nError: Command not available in this build yet.")
+    1
+}
+
+fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if has_help_flag(args, 2) {
+        emit_out(status_help())
+        return 0
+    }
+    let parsed = parse_json_only(args, 2)
+    let json_output = match parsed {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 2, "lh auth status [OPTIONS]", "lh auth status", 2),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let read_result = lh.store.read_session(origin)
+    let found: Option<lh.store.SessionSecret> = match read_result {
+        .Ok(secret) => .Some(secret),
+        .Missing => .None,
+        .Locked => {
+            emit_err_line("Warning: ignoring unreadable stored cookies.")
+            .None
+        },
+        .Corrupt => {
+            emit_err_line("Warning: ignoring unreadable stored cookies.")
+            .None
+        },
+        .Unsafe => {
+            emit_err_line("Warning: ignoring unreadable stored cookies.")
+            .None
+        },
+    }
+    if found is .None {
+        let details = std.json.encode(StatusNoCookiesDetails {
+            valid: false,
+            unattended_login: unattended_none(),
+        })
+        return status_failure(
+            json_output,
+            "session_expired",
+            "No cookies found. Run: lighthouse auth login",
+            details,
+        )
+    }
+    let secret = found ?? return 1
+    let cookie_header = lh.store.cookie_header(secret.cookies)
+    let probe = lh.transport.http_get(
+        cfg,
+        origin,
+        "/d2l/api/lp/1.47/users/whoami",
+        cookie_header,
+        30000,
+        262144,
+    )
+    match probe {
+        .Err(err) => {
+            let message = lh.transport.failure_message(err)
+            let details = std.json.encode(StatusTransportDetails {
+                valid: false,
+                renewed: false,
+                category: .None,
+                unattended_login: unattended_none(),
+            })
+            status_failure(json_output, "network", message, details)
+        },
+        .Ok(response) => {
+            let names = lh.store.cookie_names()
+            if whoami_valid(response) {
+                if json_output {
+                    let data = std.json.encode(StatusSuccessData {
+                        valid: true,
+                        cookies: names,
+                        renewed: false,
+                        unattended_login: unattended_none(),
+                    })
+                    emit_out("${ok_envelope(data)}\n")
+                } else {
+                    let joined = std.text.join(names, ", ")
+                    emit_out("Session valid. Cookies: $joined\n")
+                    let now = lh.native.Native.now_unix()
+                    if now > 0 && secret.extracted_at_unix > 0 {
+                        let now_u = now.to_u64()
+                        if now_u > secret.extracted_at_unix {
+                            let elapsed = now_u - secret.extracted_at_unix
+                            if elapsed > 345600 {
+                                let tenths = elapsed * 10 / 86400
+                                let whole = tenths / 10
+                                let frac = tenths % 10
+                                emit_err_line("Warning: stored cookies are ${whole}.${frac} days old. Consider running: lighthouse auth login")
+                            }
+                        }
+                    }
+                }
+                0
+            } else {
+                let details = std.json.encode(StatusFailureDetails {
+                    valid: false,
+                    cookies: names,
+                    renewed: false,
+                    category: .None,
+                    unattended_login: unattended_none(),
+                })
+                status_failure(
+                    json_output,
+                    "session_expired",
+                    "Session expired. Run: lighthouse auth login",
+                    details,
+                )
+            }
+        },
+    }
+}
+
+fn run_import(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    if has_help_flag(args, 2) {
+        emit_out(import_help())
+        return 0
+    }
+    let parsed = parse_json_only(args, 2)
+    let json_output = match parsed {
+        .Ok(value) => value,
+        .Invalid => return usage_error(args, 2, "lh auth import-session [OPTIONS]", "lh auth import-session", 2),
+    }
+    let message = "Session import failed. Check the input origin, required cookies and encryption key source."
+    if lh.native.Native.isatty(0) != 0 {
+        return import_failure(json_output, "validation", message)
+    }
+    let raw = try {
+        std.sys.Stdio.read_all_bytes(65536)?
+    } catch {
+        std.sys.IoError { .. } => return import_failure(json_output, "validation", message),
+    }
+    let text = raw.to_str() ?? return import_failure(json_output, "validation", message)
+    let document = parse_import(text)
+    let cookies = match document {
+        .Ok(value) => value,
+        .Invalid => return import_failure(json_output, "validation", message),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let stored = lh.store.seal_session(cookies, origin)
+    let ok = match stored {
+        .Ok => true,
+        .NoKey => false,
+        .Unsafe => false,
+        .IoError => false,
+        .CryptoError => false,
+    }
+    if !ok {
+        return import_failure(json_output, "storage", message)
+    }
+    if json_output {
+        let data = std.json.encode(ImportSuccessData { imported: true, verified: false })
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        emit_out("Session sealed; authentication has not been verified.\n")
+    }
+    0
+}
