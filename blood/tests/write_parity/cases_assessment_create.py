@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 from auth_parity.harness import parse_json_document
@@ -5120,4 +5121,687 @@ def fb_03_assignment_feedback_preflight_target_validation(tc: Any) -> dict[str, 
         failures.append("final: config tree changed")
     if failures:
         raise AssertionError("FB-03 failed: " + " | ".join(failures))
+    return {"scenarios": counter}
+
+
+# ---------------------------------------------------------------------------
+# FB-04 — draft feedback confirmation and re-preflight
+# ---------------------------------------------------------------------------
+
+FB04_COURSE = 12
+FB04_FOLDER = 34
+FB04_USER = 56
+FB04_COMMENT = "Synthetic FB04_COMMENT_CANARY confirmation probe."
+FB04_VISIBILITY = "draft: not published, not visible to the learner, no score"
+FB04_HOST = "lighthouse.manipal.edu"
+FB04_ROOT = "/d2l/api/le/1.93"
+FB04_FOLDER_PATH = f"{FB04_ROOT}/{FB04_COURSE}/dropbox/folders/{FB04_FOLDER}"
+FB04_SUBMISSIONS_PATH = f"{FB04_FOLDER_PATH}/submissions/user/{FB04_USER}"
+FB04_HIDDEN = "FB04_HIDDEN_RESPONSE_NEVER_PRINT"
+FB04_CANCEL = "Feedback cancelled. Use --yes for non-interactive saving."
+FB04_PROMPT_CANCEL = "Feedback cancelled."
+FB04_CHANGED = (
+    "The feedback changed while you were confirming. Nothing was sent; run the command again."
+)
+FB04_PUBLISHED = (
+    "Feedback for this submission is already published; it is never turned back into a draft. "
+    "Nothing was sent."
+)
+FB04_REPLACE = (
+    "This submission already has a draft comment. Pass --replace-draft to replace it. Nothing was sent."
+)
+FB04_GROUP = "This is a group assignment; group feedback is not supported. Nothing was sent."
+
+
+@case(
+    "FB-04-assignment-feedback-confirmation-repreflight",
+    "draft feedback interactive confirmation, cancellation, destination/visibility prompt and post-prompt re-preflight refusal without writes",
+    "FB-04",
+)
+def fb_04_assignment_feedback_confirmation_repreflight(tc: Any) -> dict[str, Any]:
+    _, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+    files = tc.root / "fb04-files"
+    files.mkdir(mode=0o700, exist_ok=True)
+    files.chmod(0o700)
+    comment = files / "comment.txt"
+    comment.write_bytes(FB04_COMMENT.encode("utf-8"))
+    comment.chmod(0o600)
+    counter = 0
+
+    def _base() -> list[str]:
+        if tc.is_native:
+            return ["instructor", "assignment", "feedback", "draft"]
+        return ["instructor", "assignment-feedback"]
+
+    def _folder(**overrides: Any) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "Id": FB04_FOLDER,
+            "Name": "Synthetic assignment",
+            "GroupTypeId": None,
+        }
+        value.update(overrides)
+        return value
+
+    def _base_entity() -> dict[str, Any]:
+        return {
+            "Entity": {
+                "EntityId": FB04_USER,
+                "EntityType": "User",
+                "DisplayName": "Synthetic Learner",
+            },
+            "Status": 1,
+            "Feedback": None,
+            "Submissions": [
+                {
+                    "Id": 901,
+                    "SubmittedBy": {"Id": str(FB04_USER), "DisplayName": "Synthetic Learner"},
+                    "Files": [],
+                }
+            ],
+        }
+
+    def _entity_with(feedback: Any = None, **overrides: Any) -> dict[str, Any]:
+        entity = _base_entity()
+        entity["Feedback"] = feedback
+        entity.update(overrides)
+        return entity
+
+    def _draft_fb(content: str = "Older synthetic draft", **overrides: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "Score": None,
+            "Feedback": {"Text": content, "Html": None},
+            "RubricAssessments": [],
+            "IsGraded": False,
+            "Files": [],
+            "Links": [],
+            "GradedSymbol": None,
+        }
+        out.update(overrides)
+        return out
+
+    def _question(replacing: bool) -> str:
+        suffix = ", replacing the existing draft comment" if replacing else ""
+        return (
+            "Save DRAFT feedback (not published, not visible to the learner, no score) "
+            f"for user {FB04_USER} in assignment {FB04_FOLDER}, course {FB04_COURSE} on "
+            f"{FB04_HOST}{suffix}?"
+        )
+
+    def _argv(
+        *,
+        replace_draft: bool = False,
+        yes: bool = False,
+        dry_run: bool = False,
+        json_mode: bool = True,
+    ) -> list[str]:
+        argv = [
+            *_base(),
+            str(FB04_COURSE),
+            str(FB04_FOLDER),
+            str(FB04_USER),
+            "--file",
+            str(comment),
+        ]
+        if replace_draft:
+            argv.append("--replace-draft")
+        if yes:
+            argv.append("--yes")
+        if dry_run:
+            argv.append("--dry-run")
+        if json_mode:
+            argv.append("--json")
+        return argv
+
+    def _install(
+        *,
+        folder: Any = None,
+        folder_later: Any = None,
+        initial: Any = None,
+        later: Any = None,
+    ) -> None:
+        folder_value = _folder() if folder is None else folder
+        first_value = [_base_entity()] if initial is None else initial
+        state = {"folder": 0, "submissions": 0}
+
+        def folder_route(_request: Any) -> Any:
+            index = state["folder"]
+            state["folder"] = index + 1
+            payload = folder_value if index == 0 or folder_later is None else folder_later
+            return json_reply(payload)
+
+        def submissions_route(_request: Any) -> Any:
+            index = state["submissions"]
+            state["submissions"] = index + 1
+            payload = first_value if index == 0 or later is None else later
+            return json_reply(payload)
+
+        install_routes(
+            tc,
+            {
+                ("GET", CSRF_HOME): lambda _request: _csrf_homepage(),
+                ("GET", FB04_FOLDER_PATH): folder_route,
+                ("GET", FB04_SUBMISSIONS_PATH): submissions_route,
+            },
+        )
+
+    def _details() -> dict[str, Any]:
+        return {
+            "course_id": FB04_COURSE,
+            "folder_id": FB04_FOLDER,
+            "user_id": FB04_USER,
+            "data": None,
+        }
+
+    def _no_leak(result: Any, label: str, *, extra: tuple[str, ...] = ()) -> None:
+        assert_no_secrets_in_result(result, secrets, label)
+        output = result.stdout + result.stderr
+        for marker in (
+            "FB04_COMMENT_CANARY",
+            FB04_COMMENT,
+            FB04_HIDDEN,
+            str(comment),
+            CSRF_TOKEN,
+            *extra,
+        ):
+            if marker in output:
+                raise AssertionError(f"{label}: output leaked {marker!r}: {output[:400]!r}")
+
+    def _assert_paths(result: Any, label: str, paths: list[str]) -> None:
+        seen = [(request.method, request.path) for request in result.requests]
+        expected = [("GET", path) for path in paths]
+        if seen != expected:
+            raise AssertionError(f"{label}: unexpected fixture requests: {seen!r} != {expected!r}")
+        if any(method != "GET" for method, _path in seen):
+            raise AssertionError(f"{label}: confirmation path issued a write: {seen!r}")
+
+    def _run_regular(
+        label: str,
+        *,
+        replace_draft: bool = False,
+        yes: bool = False,
+        dry_run: bool = False,
+        json_mode: bool = True,
+        folder: Any = None,
+        folder_later: Any = None,
+        initial: Any = None,
+        later: Any = None,
+    ) -> Any:
+        nonlocal counter
+        counter += 1
+        _install(folder=folder, folder_later=folder_later, initial=initial, later=later)
+        result = tc.run(
+            _argv(
+                replace_draft=replace_draft,
+                yes=yes,
+                dry_run=dry_run,
+                json_mode=json_mode,
+            )
+        )
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{label}: config tree changed")
+        _no_leak(result, label)
+        return result
+
+    def _run_tty(
+        label: str,
+        *,
+        replace_draft: bool = False,
+        yes: bool = False,
+        dry_run: bool = False,
+        json_mode: bool = True,
+        folder: Any = None,
+        folder_later: Any = None,
+        initial: Any = None,
+        later: Any = None,
+        actions: tuple[Any, ...] | list[Any] = (),
+    ) -> Any:
+        nonlocal counter
+        counter += 1
+        _install(folder=folder, folder_later=folder_later, initial=initial, later=later)
+        result = run_scripted_tty(
+            tc,
+            _argv(
+                replace_draft=replace_draft,
+                yes=yes,
+                dry_run=dry_run,
+                json_mode=json_mode,
+            ),
+            actions=list(actions),
+            timeout=15.0,
+        )
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{label}: config tree changed")
+        _no_leak(result, label)
+        return result
+
+    def _assert_regular_cancel(result: Any, label: str) -> None:
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB04_CANCEL,
+            native_code="cancelled",
+            native_details={"cancelled": True},
+            reference_doc={"cancelled": True},
+        )
+
+    def _assert_regular_refusal(result: Any, label: str, message: str) -> None:
+        details = _details()
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            message,
+            native_code="refused",
+            native_details=details,
+            reference_doc={**details, "error": message},
+        )
+
+    def _assert_regular_human_refusal(result: Any, label: str, message: str) -> None:
+        expect_exit(result, 1, label)
+        if result.stdout != "":
+            raise AssertionError(f"{label}: expected empty human stdout, got {result.stdout[:300]!r}")
+        actual = canonical_message(stderr_error_line(result))
+        if actual != canonical_message(message):
+            raise AssertionError(
+                f"{label}: stderr message mismatch: {actual!r} != {message!r}"
+            )
+
+    def _assert_tty_failure(
+        result: Any,
+        label: str,
+        message: str,
+        prompt: str,
+        *,
+        native_code: str,
+        native_details: Any,
+        reference_doc: Any,
+    ) -> None:
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            expected: dict[str, Any] = {
+                "ok": False,
+                "error": {"code": native_code, "message": message},
+            }
+            if native_details is not None:
+                expected["details"] = native_details
+            if doc != expected:
+                raise AssertionError(
+                    f"{label}: native failure document mismatch: {doc!r} != {expected!r}"
+                )
+        else:
+            if doc != reference_doc:
+                raise AssertionError(
+                    f"{label}: reference document mismatch: {doc!r} != {reference_doc!r}"
+                )
+        if prompt not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing prompt in stderr: {result.stderr[:500]!r}"
+            )
+        if prompt in result.stdout:
+            raise AssertionError(f"{label}: prompt leaked to stdout")
+        if message not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing failure message in stderr: {result.stderr[:500]!r}"
+            )
+
+    def _assert_tty_human_cancel(result: Any, label: str, prompt: str) -> None:
+        expect_exit(result, 1, label)
+        if result.stdout != " ":
+            raise AssertionError(
+                f"{label}: expected only Click's prompt space on stdout, got {result.stdout[:300]!r}"
+            )
+        if prompt not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing prompt in stderr: {result.stderr[:500]!r}"
+            )
+        if FB04_PROMPT_CANCEL not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing cancellation message: {result.stderr[:500]!r}"
+            )
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _noninteractive_cancel(replace: bool) -> None:
+        label = "non-TTY-without-yes-replace" if replace else "non-TTY-without-yes"
+        result = _run_regular(label, replace_draft=replace)
+        _assert_regular_cancel(result, label)
+        if result.requests:
+            raise AssertionError(f"{label}: cancel contacted fixture: {len(result.requests)} requests")
+
+    def _dry_run_tty_no_prompt() -> None:
+        label = "tty-dry-run-no-confirmation"
+        result = _run_tty(label, dry_run=True, json_mode=True)
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(f"{label}: expected empty stderr, got {result.stderr[:300]!r}")
+        data = parse_success(tc, result, label)
+        expected = {
+            "course_id": FB04_COURSE,
+            "folder_id": FB04_FOLDER,
+            "user_id": FB04_USER,
+            "host": FB04_HOST,
+            "dry_run": True,
+            "operation": "save-draft-feedback",
+            "visibility": FB04_VISIBILITY,
+            "replaces_draft": False,
+            "feedback_characters": len(FB04_COMMENT),
+        }
+        if data != expected:
+            raise AssertionError(f"{label}: dry-run document mismatch: {data!r} != {expected!r}")
+        _assert_paths(result, label, [FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _decline_fresh(json_mode: bool) -> None:
+        label = f"tty-decline-fresh-{'json' if json_mode else 'human'}"
+        replacing = False
+        prompt = f"{_question(replacing)} [y/N]:"
+        result = _run_tty(
+            label,
+            json_mode=json_mode,
+            actions=[TtyAction("Save DRAFT feedback", "n\n", stream="stderr")],
+        )
+        if json_mode:
+            _assert_tty_failure(
+                result,
+                label,
+                FB04_PROMPT_CANCEL,
+                prompt,
+                native_code="cancelled",
+                native_details={"cancelled": True},
+                reference_doc={"cancelled": True},
+            )
+        else:
+            _assert_tty_human_cancel(result, label, prompt)
+        if "replacing the existing draft comment" in result.stderr:
+            raise AssertionError(f"{label}: fresh prompt unexpectedly mentioned replacement")
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _decline_empty_default() -> None:
+        label = "tty-decline-empty-default"
+        prompt = f"{_question(False)} [y/N]:"
+        result = _run_tty(
+            label,
+            actions=[TtyAction("Save DRAFT feedback", "\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_PROMPT_CANCEL,
+            prompt,
+            native_code="cancelled",
+            native_details={"cancelled": True},
+            reference_doc={"cancelled": True},
+        )
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _decline_existing_replace() -> None:
+        label = "tty-decline-existing-replace"
+        initial = [_entity_with(_draft_fb(), Status=2)]
+        prompt = f"{_question(True)} [y/N]:"
+        result = _run_tty(
+            label,
+            replace_draft=True,
+            initial=initial,
+            actions=[TtyAction("Save DRAFT feedback", "n\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_PROMPT_CANCEL,
+            prompt,
+            native_code="cancelled",
+            native_details={"cancelled": True},
+            reference_doc={"cancelled": True},
+        )
+        if ", replacing the existing draft comment?" not in result.stderr:
+            raise AssertionError(
+                f"{label}: prompt did not identify the replaced draft: {result.stderr[:500]!r}"
+            )
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _interrupt(proc: Any) -> None:
+        time.sleep(0.25)
+        os.kill(proc.pid, 2)
+
+    def _ctrl_c_at_prompt() -> None:
+        label = "tty-ctrl-c-at-prompt"
+        prompt = f"{_question(False)} [y/N]:"
+        result = _run_tty(
+            label,
+            actions=[TtyAction("Save DRAFT feedback", _interrupt, stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_PROMPT_CANCEL,
+            prompt,
+            native_code="cancelled",
+            native_details={"cancelled": True},
+            reference_doc={"cancelled": True},
+        )
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _accept_changed_existing_fingerprint() -> None:
+        label = "tty-accept-changed-existing-fingerprint"
+        first = [_entity_with(_draft_fb("Older synthetic draft"), Status=2)]
+        later = [_entity_with(_draft_fb("Another assessor's synthetic draft"), Status=2)]
+        prompt = f"{_question(True)} [y/N]:"
+        result = _run_tty(
+            label,
+            replace_draft=True,
+            initial=first,
+            later=later,
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_CHANGED,
+            prompt,
+            native_code="refused",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB04_CHANGED},
+        )
+        if "Another assessor" in result.stdout + result.stderr:
+            raise AssertionError(f"{label}: changed draft text leaked")
+        _assert_paths(
+            result,
+            label,
+            [
+                CSRF_HOME,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+            ],
+        )
+
+    def _accept_changed_fresh_to_draft() -> None:
+        label = "tty-accept-changed-fresh-to-draft"
+        later = [_entity_with(_draft_fb("Another assessor's synthetic draft"), Status=2)]
+        prompt = f"{_question(False)} [y/N]:"
+        result = _run_tty(
+            label,
+            replace_draft=True,
+            later=later,
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_CHANGED,
+            prompt,
+            native_code="refused",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB04_CHANGED},
+        )
+        if "Another assessor" in result.stdout + result.stderr:
+            raise AssertionError(f"{label}: changed draft text leaked")
+        _assert_paths(
+            result,
+            label,
+            [
+                CSRF_HOME,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+            ],
+        )
+
+    def _accept_second_preflight_graded() -> None:
+        label = "tty-accept-second-preflight-graded"
+        later = [_entity_with(_draft_fb(IsGraded=True), Status=1)]
+        prompt = f"{_question(False)} [y/N]:"
+        result = _run_tty(
+            label,
+            later=later,
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_PUBLISHED,
+            prompt,
+            native_code="refused",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB04_PUBLISHED},
+        )
+        _assert_paths(
+            result,
+            label,
+            [
+                CSRF_HOME,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+            ],
+        )
+
+    def _accept_second_preflight_draft_added() -> None:
+        label = "tty-accept-second-preflight-draft-added"
+        later = [_entity_with(_draft_fb(), Status=2)]
+        prompt = f"{_question(False)} [y/N]:"
+        result = _run_tty(
+            label,
+            later=later,
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_REPLACE,
+            prompt,
+            native_code="refused",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB04_REPLACE},
+        )
+        _assert_paths(
+            result,
+            label,
+            [
+                CSRF_HOME,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+                FB04_FOLDER_PATH,
+                FB04_SUBMISSIONS_PATH,
+            ],
+        )
+
+    def _accept_second_preflight_group_folder() -> None:
+        label = "tty-accept-second-preflight-group-folder"
+        prompt = f"{_question(False)} [y/N]:"
+        result = _run_tty(
+            label,
+            folder_later=_folder(GroupTypeId=77),
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_tty_failure(
+            result,
+            label,
+            FB04_GROUP,
+            prompt,
+            native_code="refused",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB04_GROUP},
+        )
+        _assert_paths(
+            result,
+            label,
+            [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH, FB04_FOLDER_PATH],
+        )
+
+    def _yes_preflight_published() -> None:
+        label = "yes-preflight-refusal-published"
+        result = _run_regular(
+            label,
+            yes=True,
+            initial=[_entity_with(_draft_fb(), Status=3)],
+        )
+        _assert_regular_refusal(result, label, FB04_PUBLISHED)
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _yes_preflight_existing_no_replace() -> None:
+        label = "yes-preflight-refusal-existing-draft"
+        result = _run_regular(
+            label,
+            yes=True,
+            initial=[_entity_with(_draft_fb(), Status=2)],
+        )
+        _assert_regular_refusal(result, label, FB04_REPLACE)
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    def _yes_preflight_group_folder() -> None:
+        label = "yes-preflight-refusal-group-folder"
+        result = _run_regular(
+            label,
+            yes=True,
+            folder=_folder(GroupTypeId=77),
+            initial=[_base_entity()],
+        )
+        _assert_regular_refusal(result, label, FB04_GROUP)
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH])
+
+    def _yes_preflight_human_published() -> None:
+        label = "yes-preflight-human-refusal-published"
+        result = _run_regular(
+            label,
+            yes=True,
+            json_mode=False,
+            initial=[_entity_with(_draft_fb(), Status=3)],
+        )
+        _assert_regular_human_refusal(result, label, FB04_PUBLISHED)
+        _assert_paths(result, label, [CSRF_HOME, FB04_FOLDER_PATH, FB04_SUBMISSIONS_PATH])
+
+    _check("non-TTY-without-yes", lambda: _noninteractive_cancel(False))
+    _check("non-TTY-without-yes-replace", lambda: _noninteractive_cancel(True))
+    _check("tty-dry-run-no-confirmation", _dry_run_tty_no_prompt)
+    _check("tty-decline-fresh-json", lambda: _decline_fresh(True))
+    _check("tty-decline-fresh-human", lambda: _decline_fresh(False))
+    _check("tty-decline-empty-default", _decline_empty_default)
+    _check("tty-decline-existing-replace", _decline_existing_replace)
+    _check("tty-ctrl-c-at-prompt", _ctrl_c_at_prompt)
+    _check("tty-accept-changed-existing-fingerprint", _accept_changed_existing_fingerprint)
+    _check("tty-accept-changed-fresh-to-draft", _accept_changed_fresh_to_draft)
+    _check("tty-accept-second-preflight-graded", _accept_second_preflight_graded)
+    _check("tty-accept-second-preflight-draft-added", _accept_second_preflight_draft_added)
+    _check("tty-accept-second-preflight-group-folder", _accept_second_preflight_group_folder)
+    _check("yes-preflight-refusal-published", _yes_preflight_published)
+    _check("yes-preflight-refusal-existing-draft", _yes_preflight_existing_no_replace)
+    _check("yes-preflight-refusal-group-folder", _yes_preflight_group_folder)
+    _check("yes-preflight-human-refusal-published", _yes_preflight_human_published)
+
+    assert_no_secrets_in_config(tc, secrets)
+    if tree_state(tc.config) != config_before:
+        failures.append("final: config tree changed")
+    if failures:
+        raise AssertionError("FB-04 failed: " + " | ".join(failures))
     return {"scenarios": counter}

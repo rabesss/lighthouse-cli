@@ -1515,3 +1515,18 @@ pub fn run_assignment_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 nee
     }
     0
 }
+
+pub enum CsrfBootstrap {
+    Ok(str)
+    Failed(str, str)
+}
+
+pub fn bootstrap_csrf(cfg: lh.transport.Config, cookie: str) -> CsrfBootstrap needs {
+    std.sys.Clock,
+    lh.native.Native,
+} {
+    match fetch_csrf_token(cfg, cookie) {
+        .Ok(token) => .Ok(token),
+        .Err(failure) => .Failed(failure.code, failure.message),
+    }
+}

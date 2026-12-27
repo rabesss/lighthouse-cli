@@ -9,6 +9,8 @@ const NUL_MESSAGE: str = "The feedback file contains a NUL character."
 const TOO_LONG_MESSAGE: str = "The feedback is longer than 65536 characters."
 const INVALID_UTF8_MESSAGE: str = "The feedback file is not valid UTF-8."
 const CANCEL_MESSAGE: str = "Feedback cancelled. Use --yes for non-interactive saving."
+const PROMPT_CANCELLED_MESSAGE: str = "Feedback cancelled."
+const FEEDBACK_CHANGED_MESSAGE: str = "The feedback changed while you were confirming. Nothing was sent; run the command again."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 const HOST: str = "lighthouse.manipal.edu"
 const VISIBILITY: str = "draft: not published, not visible to the learner, no score"
@@ -48,9 +50,19 @@ priv enum PreflightRead {
     Failed(str, str)
 }
 
+priv struct FeedbackTarget {
+    replaces_draft: bool
+    fingerprint: str
+}
+
 priv enum PreflightResult {
-    Done(bool)
+    Done(FeedbackTarget)
     Failed(str, str)
+}
+
+priv enum ConfirmFeedback {
+    Confirmed
+    Declined
 }
 
 pub fn draft_help() -> str {
@@ -87,6 +99,40 @@ priv fn emit_out(text: str) needs { std.sys.Stdio } {
 
 priv fn emit_err(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
+}
+
+priv fn emit_err_raw(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn confirm_feedback(question: str) -> ConfirmFeedback needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    while true {
+        emit_err_raw("${question} [y/N]: ")
+        emit_out(" ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input".clone())
+            },
+            _ => return .Declined,
+        }
+    }
+    .Declined
 }
 
 priv fn parse_positive_id(raw: str) -> Option<u64> {
@@ -665,7 +711,69 @@ priv fn check_submission_target(
             "This submission already has a draft comment. Pass --replace-draft to replace it. Nothing was sent.",
         )
     }
-    .Done(replaces)
+    let status_text = match field_value(block.clone(), "Status") {
+        .Some(value) => std.json.encode(value),
+        .None => "null".clone(),
+    }
+    let feedback_text = match field_value(block.clone(), "Feedback") {
+        .Some(value) => std.json.encode(value),
+        .None => "null".clone(),
+    }
+    let replaces_flag = if replaces { "1" } else { "0" }
+    let fingerprint = "${replaces_flag}|${status_text}|${feedback_text}"
+    .Done(FeedbackTarget { replaces_draft: replaces, fingerprint: fingerprint })
+}
+
+priv fn interrupt_guard() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(std.sys.Signal.Int)
+    try {
+        .Some(std.sys.Signals.open(sigs)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn prepare_target(
+    cfg: lh.transport.Config,
+    cookie: str,
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    replace_draft: bool,
+    dry_run: bool,
+) -> PreflightResult needs { lh.native.Native, std.sys.Signals, std.sys.Clock } {
+    // Open a SIGINT watcher before the first network call so GLib worker
+    // threads inherit a blocked SIGINT and the prompt watcher receives it.
+    let guard = interrupt_guard()
+    if !dry_run {
+        match lh.assess.bootstrap_csrf(
+            lh.transport.clone_config(cfg.clone()),
+            cookie.clone(),
+        ) {
+            .Ok(_) => (),
+            .Failed(code, message) => {
+                match guard {
+                    .Some(value) => { std.sys.Signals.close(move value) ?? () },
+                    .None => (),
+                }
+                return .Failed(code, message)
+            },
+        }
+    }
+    let outcome = preflight(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        course_id,
+        folder_id,
+        user_id,
+        replace_draft,
+    )
+    match guard {
+        .Some(value) => { std.sys.Signals.close(move value) ?? () },
+        .None => (),
+    }
+    outcome
 }
 
 priv fn preflight(
@@ -823,6 +931,8 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     let parsed = match parse_args(args.clone()) {
         .Help => {
@@ -855,19 +965,15 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         },
         .Ok(value) => value,
     }
-    if !parsed.dry_run {
-        // Confirmation, re-preflight, save and readback are delivered by later feedback rows.
-        let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
-        return feedback_failure("storage", "Command failed.".clone(), parsed.json_output, details)
-    }
     let cookie = lh.store.cookie_header(cookies)
-    let replaces_draft = match preflight(
+    let target = match prepare_target(
         lh.transport.clone_config(cfg.clone()),
-        cookie,
+        cookie.clone(),
         parsed.course_id,
         parsed.folder_id,
         parsed.user_id,
         parsed.replace_draft,
+        parsed.dry_run,
     ) {
         .Done(value) => value,
         .Failed(code, message) => {
@@ -875,19 +981,65 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             return feedback_failure(code, message, parsed.json_output, details)
         },
     }
+    let replaces_draft = target.replaces_draft
     let _payload = feedback_payload(text.clone())
-    let characters = std.text.char_count(text.clone())
-    let value = dry_run_value(
-        parsed.course_id,
-        parsed.folder_id,
-        parsed.user_id,
-        replaces_draft,
-        characters,
-    )
-    if parsed.json_output {
-        emit_out("${ok_envelope(value)}\n")
-    } else {
-        emit_out("${std.json.encode_pretty(value)}\n")
+    if parsed.dry_run {
+        let characters = std.text.char_count(text.clone())
+        let value = dry_run_value(
+            parsed.course_id,
+            parsed.folder_id,
+            parsed.user_id,
+            replaces_draft,
+            characters,
+        )
+        if parsed.json_output {
+            emit_out("${ok_envelope(value)}\n")
+        } else {
+            emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
     }
-    0
+    if !parsed.yes {
+        let replacing = if replaces_draft { ", replacing the existing draft comment" } else { "" }
+        let question = "Save DRAFT feedback (not published, not visible to the learner, no score) for user ${parsed.user_id} in assignment ${parsed.folder_id}, course ${parsed.course_id} on ${HOST}${replacing}?"
+        match confirm_feedback(question) {
+            .Confirmed => (),
+            .Declined => {
+                let details = cancelled_details()
+                return feedback_failure(
+                    "cancelled",
+                    PROMPT_CANCELLED_MESSAGE.clone(),
+                    parsed.json_output,
+                    details,
+                )
+            },
+        }
+        let first_fingerprint = target.fingerprint.clone()
+        let next = match preflight(
+            lh.transport.clone_config(cfg.clone()),
+            cookie.clone(),
+            parsed.course_id,
+            parsed.folder_id,
+            parsed.user_id,
+            parsed.replace_draft,
+        ) {
+            .Done(value) => value,
+            .Failed(code, message) => {
+                let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+                return feedback_failure(code, message, parsed.json_output, details)
+            },
+        }
+        if next.fingerprint != first_fingerprint {
+            let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+            return feedback_failure(
+                "refused",
+                FEEDBACK_CHANGED_MESSAGE.clone(),
+                parsed.json_output,
+                details,
+            )
+        }
+    }
+    // Save and readback are delivered by FB-05.
+    let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+    return feedback_failure("storage", "Command failed.".clone(), parsed.json_output, details)
 }
