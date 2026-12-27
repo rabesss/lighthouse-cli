@@ -3282,6 +3282,7 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
 
 priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
+    std.sys.Poll, std.sys.Signals,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
         emit_out(role_group_help("student".clone()))

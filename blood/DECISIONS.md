@@ -876,3 +876,42 @@ preservation requires the learner worker to add the TTY confirmation prompt
 can be expanded to native interactive confirmation. Positive start/continue
 POST, answer/next/previous/submit gate tests, read-only/forget not-gated
 checks and full ATT-19/ATT-01 eligibility remain not started.
+
+## Learner attempt start TTY confirmation checkpoint
+
+Integrated the worker start-confirmation patches from
+`rewrite/att-01-start-confirmation.zip` into `blood/lh/attempt.blood` (sha256
+`751b3d7f2724e254304d85dcbfb83c3996ab8e055ec573b9f8aec1d1686c4466`) and
+`blood/lh/cli.blood` (sha256
+`a3b8ce0eab98f038bff8ec91a5a39a49f09838fa12e58b419ff05a4161a06401`), plus
+the private PTY regression patch `95fb0e186e66f1b2520499a3a661cc4771b0ae98a02d75d17657cc53fdf2f2a3`
+in `blood/tests/write_parity/cases_attempt_guard.py` (sha256
+`2b3bb3d450ac02bd0e2282a87c8d292aadb457025d01f5c7a6f5b2da52b24eb0`). Native
+`student attempt start` keeps `--dry-run` offline, keeps the non-TTY
+`cancelled`/`NEEDS_YES` gate before the opt-in gate, and keeps missing
+`--allow-real-graded-attempt` as `refused`/`NEEDS_OPT_IN` before the prompt,
+credentials, network or cursor. Interactive TTY runs without `--yes` now emit
+the exact graded/timer warning and `[y/N]: ` prompt wholly on stderr, accept
+`y`/`yes` to the existing credential and preflight GET path, and cancel
+`n`/`no`/empty/EOF as `cancelled`/`NEEDS_YES` with exit 1, zero requests, no
+cursor and no config change; invalid input re-prompts, and `--yes` skips the
+prompt. Native frames interactive JSON directly with `{`; reference Click
+keeps its single leading prompt space, and reference EOF remains the sanitized
+`Command failed.` error while native EOF is the documented cancellation
+envelope.
+
+The rebuilt fixture sha256
+`316ed7ec3358876df1dd8a27f8ea56d59a375d090b02322d32a279b48c50b79f` passed
+`--filter ATT-19` two-sided 2/2 cases (existing opt-in gate plus new
+`ATT-19-attempt-start-tty-confirmation`: decline-empty, decline-`n`, EOF and
+accept-preflight); `--filter ATT-01` regression passed 2/2 both targets;
+`check_coverage.py` passes 100 done / 59 not started / 159. Before/after PTY
+proof confirms the old fixture always made three GETs and returned the
+impersonated-role refusal even on decline/EOF, while the new fixture makes
+zero requests on decline/EOF and exactly three GETs (zero POSTs) only on
+accept, with no cursor. `ATT-19` and `ATT-01` remain not started because
+positive Start/Continue POST, answer/next/previous/submit gates,
+read-only/forget not-gated checks and full eligibility remain open. Evidence:
+`rewrite/att-19-evidence/write-parity-tty-confirmation-integrated.json`,
+`rewrite/att-19-evidence/write-parity-tty-confirmation-before-proof.json` and
+`rewrite/att-19-evidence/write-parity-tty-confirmation-after-proof.json`.

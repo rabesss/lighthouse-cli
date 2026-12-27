@@ -73,6 +73,45 @@ priv fn emit_err(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
+priv fn emit_err_raw(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv enum ConfirmStart {
+    Confirmed
+    Declined
+}
+
+priv fn confirm_start(course_id: u64, quiz_id: u64) -> ConfirmStart needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Start or continue your attempt at quiz ${quiz_id} in course ${course_id}? A new attempt uses one of your allowed attempts and is graded. On a timed quiz its clock starts and keeps running."
+    while true {
+        emit_err_raw("${question} [y/N]: ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Declined,
+        }
+    }
+    .Declined
+}
+
 priv fn obj() -> std.json.ObjectBuilder {
     std.json.object()
 }
@@ -886,6 +925,8 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     if args.len() == 2 || (args.len() >= 3 && args[2] == "--help") {
         emit_out(attempt_help())
@@ -908,6 +949,8 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     let parsed = match parse_start_args(args.clone()) {
         .Help => {
@@ -949,6 +992,19 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if !parsed.allow_real {
         return attempt_failure("refused", NEEDS_OPT_IN_MESSAGE, parsed.json_output, .None)
+    }
+    if !parsed.yes {
+        match confirm_start(parsed.course_id, parsed.quiz_id) {
+            .Confirmed => (),
+            .Declined => {
+                return attempt_failure(
+                    "cancelled",
+                    NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(cancelled_details()),
+                )
+            },
+        }
     }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(value) => value,

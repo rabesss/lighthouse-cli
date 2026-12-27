@@ -54,6 +54,13 @@ NEEDS_OPT_IN = (
 NEEDS_YES = "Operation cancelled. Use --yes for non-interactive quiz attempt changes."
 REFUSE_START_ROLE = "Brightspace does not let an impersonated role take a quiz."
 PROMPT_START = "Start or continue your attempt at quiz 20 in course 10?"
+START_WARNING = (
+    "Start or continue your attempt at quiz 20 in course 10? "
+    "A new attempt uses one of your allowed attempts and is graded. "
+    "On a timed quiz its clock starts and keeps running."
+)
+START_PROMPT = f"{START_WARNING} [y/N]:"
+REFERENCE_EOF_MESSAGE = "Command failed."
 CURSOR_SENTINEL = json.dumps(
     {
         "mode": "learner",
@@ -508,4 +515,182 @@ def att_19_attempt_start_graded_opt_in_gate(tc: Any) -> dict[str, Any]:
         "checks": len(checks),
         "verified": checks,
         "safe_refusal": REFUSE_START_ROLE,
+    }
+
+
+@case(
+    "ATT-19-attempt-start-tty-confirmation",
+    "graded start TTY confirmation: explicit opt-in without --yes declines/EOFs without requests or cursor, exact stderr warning/prompt and clean JSON, interactive acceptance reaches the safe refusal",
+    "ATT-19",
+)
+def att_19_attempt_start_tty_confirmation(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    install_routes(tc, _refusal_routes())
+    config_before_no_locks = _state_without_locks(tc.config)
+    failures: list[str] = []
+    checks: list[str] = []
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            outcome = fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+        else:
+            if outcome is not False:
+                checks.append(label)
+
+    def _argv() -> list[str]:
+        argv = ["student", "attempt", "start", str(COURSE_ID), str(QUIZ_ID)]
+        if tc.is_native:
+            argv.append("--allow-real-graded-attempt")
+        argv.append("--json")
+        return argv
+
+    def _assert_json_clean(result: Any, label: str) -> Any:
+        if tc.is_native:
+            if not result.stdout.startswith("{") or not result.stdout.endswith("}\n"):
+                raise AssertionError(
+                    f"{label}: native interactive stdout must start directly with JSON and end "
+                    f"with one newline: {result.stdout[:300]!r}"
+                )
+        elif not result.stdout.startswith(" {\n") or not result.stdout.endswith("}\n"):
+            raise AssertionError(
+                f"{label}: reference interactive stdout must be one Click prompt space then "
+                f"pretty JSON ending with a newline: {result.stdout[:300]!r}"
+            )
+        if any(
+            marker in result.stdout
+            for marker in (START_WARNING, PROMPT_START, "[y/N]")
+        ):
+            raise AssertionError(
+                f"{label}: confirmation prompt leaked into stdout: {result.stdout[:300]!r}"
+            )
+        return parse_json_document(result.stdout)
+
+    def _assert_config_unchanged(label: str) -> None:
+        if _state_without_locks(tc.config) != config_before_no_locks:
+            raise AssertionError(f"{label}: config tree changed")
+        if (tc.config / "learner-10-20.json").exists():
+            raise AssertionError(f"{label}: interaction wrote a learner cursor")
+
+    def _assert_no_requests(result: Any, label: str) -> None:
+        if result.requests:
+            raise AssertionError(
+                f"{label}: interaction made fixture requests: {len(result.requests)}"
+            )
+        assert_no_secrets_in_result(result, secrets, label)
+
+    def _run_pty(label: str, payload: str | bytes) -> Any:
+        return run_scripted_tty(
+            tc,
+            _argv(),
+            actions=[TtyAction(PROMPT_START, payload, stream="stderr")],
+            timeout=20.0,
+        )
+
+    def _decline(payload: str, tag: str) -> None:
+        label = f"tty-decline-{tag}"
+        result = _run_pty(label, payload)
+        expect_exit(result, 1, label)
+        doc = _assert_json_clean(result, label)
+        if tc.is_native:
+            expected = {
+                "ok": False,
+                "error": {"code": "cancelled", "message": NEEDS_YES},
+                "details": {"cancelled": True},
+            }
+            expected_stderr = f"{START_PROMPT} {NEEDS_YES}\n"
+        else:
+            expected = {"cancelled": True}
+            expected_stderr = f"{START_PROMPT}{NEEDS_YES}\n"
+        if doc != expected:
+            raise AssertionError(f"{label}: cancel document mismatch: {doc!r} != {expected!r}")
+        if result.stderr != expected_stderr:
+            raise AssertionError(
+                f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
+            )
+        _assert_no_requests(result, label)
+        _assert_config_unchanged(label)
+
+    def _eof() -> None:
+        label = "tty-eof"
+        result = _run_pty(label, b"\x04")
+        expect_exit(result, 1, label)
+        doc = _assert_json_clean(result, label)
+        if tc.is_native:
+            expected = {
+                "ok": False,
+                "error": {"code": "cancelled", "message": NEEDS_YES},
+                "details": {"cancelled": True},
+            }
+            expected_stderr = f"{START_PROMPT} {NEEDS_YES}\n"
+        else:
+            expected = {
+                "mode": "learner",
+                "course_id": COURSE_ID,
+                "quiz_id": QUIZ_ID,
+                "error": REFERENCE_EOF_MESSAGE,
+            }
+            expected_stderr = f"{START_PROMPT}{REFERENCE_EOF_MESSAGE}\n"
+        if doc != expected:
+            raise AssertionError(f"{label}: EOF document mismatch: {doc!r} != {expected!r}")
+        if result.stderr != expected_stderr:
+            raise AssertionError(
+                f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
+            )
+        _assert_no_requests(result, label)
+        _assert_config_unchanged(label)
+
+    def _accept() -> None:
+        label = "tty-accept-preflight-refusal"
+        result = _run_pty(label, "y\n")
+        expect_exit(result, 1, label)
+        doc = _assert_json_clean(result, label)
+        if tc.is_native:
+            expected = {
+                "ok": False,
+                "error": {"code": "refused", "message": REFUSE_START_ROLE},
+            }
+            expected_stderr = f"{START_PROMPT} {REFUSE_START_ROLE}\n"
+        else:
+            expected = {
+                "mode": "learner",
+                "course_id": COURSE_ID,
+                "quiz_id": QUIZ_ID,
+                "error": REFUSE_START_ROLE,
+            }
+            expected_stderr = f"{START_PROMPT}{REFUSE_START_ROLE}\n"
+        if doc != expected:
+            raise AssertionError(f"{label}: refusal document mismatch: {doc!r} != {expected!r}")
+        if result.stderr != expected_stderr:
+            raise AssertionError(
+                f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
+            )
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+            label,
+            cookies=cookies,
+        )
+        assert_no_secrets_in_result(result, secrets, label)
+        _assert_config_unchanged(label)
+
+    _check("tty-decline-empty-default", lambda: _decline("\n", "empty-default"))
+    _check("tty-decline-n", lambda: _decline("n\n", "n"))
+    _check("tty-eof", _eof)
+    _check("tty-accept-preflight", _accept)
+
+    if _state_without_locks(tc.config) != config_before_no_locks:
+        failures.append("final: config tree changed")
+    assert_no_secrets_in_config(tc, secrets)
+    if failures:
+        raise AssertionError("ATT-19 TTY start confirmation failed: " + " | ".join(failures))
+    return {
+        "checks": len(checks),
+        "verified": checks,
+        "graded_warning": START_WARNING,
     }
