@@ -3866,6 +3866,9 @@ priv fn run_multi_scope(
         if run.fatal {
             count_errors += 1
             failed = true
+            if json_output {
+                emit_err("Error: ${user_error(run.fatal_message.clone())}")
+            }
         } else {
             count_downloaded += run.downloaded.len()
             count_errors += run.errors.len()
