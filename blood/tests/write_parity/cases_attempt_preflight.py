@@ -269,6 +269,34 @@ def att_01_attempt_start_invalid_settings(tc: Any) -> dict[str, Any]:
             },
         ),
         (
+            "timed-zero-limit",
+            {
+                **QUIZ_SETTINGS,
+                "SubmissionTimeLimit": {"IsEnforced": True, "TimeLimitValue": 0},
+            },
+        ),
+        (
+            "timed-float-limit",
+            {
+                **QUIZ_SETTINGS,
+                "SubmissionTimeLimit": {"IsEnforced": True, "TimeLimitValue": 4.5},
+            },
+        ),
+        (
+            "timed-string-limit",
+            {
+                **QUIZ_SETTINGS,
+                "SubmissionTimeLimit": {"IsEnforced": True, "TimeLimitValue": "4"},
+            },
+        ),
+        (
+            "timed-string-flag",
+            {
+                **QUIZ_SETTINGS,
+                "SubmissionTimeLimit": {"IsEnforced": "true", "TimeLimitValue": 4},
+            },
+        ),
+        (
             "missing-unlimited-flag",
             {
                 **QUIZ_SETTINGS,

@@ -14,6 +14,7 @@ const REFUSE_START_BROWSER: str = "This quiz needs a browser step (such as LockD
 const REFUSE_START_PROCESSING: str = "Brightspace is still submitting attempt {} after its time ran out, so nothing was started. Run attempt start again in a few minutes, or attempt verify if the CLI was taking that attempt."
 const REFUSE_START_PROTECTION: str = "Quiz form protection could not be verified. Nothing was started."
 const REFUSE_START_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
+const REFUSE_START_TIMED: str = "This quiz has an enforced time limit, which the CLI does not support yet. No attempt was started or resumed."
 const NOT_CONTINUABLE_MESSAGE: str = "The attempt the CLI was taking is no longer in progress, so no new attempt was started. Run attempt verify to check whether it was submitted, or attempt forget to drop the CLI's record of it."
 const START_NO_ID_MESSAGE: str = "The last quiz start could not be verified, and its attempt ID is unknown. If Brightspace offers Continue, run attempt start. Otherwise check the quiz in Brightspace before using attempt forget to allow a new graded attempt."
 const OTHER_UNSETTLED_MESSAGE: str = "A change by a different signed-in account to this quiz could not be verified. Sign in as that account and run attempt start to settle it."
@@ -4966,6 +4967,10 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let quiz_info = match parse_quiz_info(quiz) {
         .Some(value) => value,
         .None => return attempt_failure("validation", SETTINGS_MESSAGE, parsed.json_output, .None),
+    }
+    if quiz_info.time_limit_minutes is .Some(_) {
+        // Timed starts stay blocked before intent, POST or process GET until expiry tracking exists.
+        return attempt_failure("refused", REFUSE_START_TIMED, parsed.json_output, .None)
     }
     let fetched = match fetch_summary(
         lh.transport.clone_config(cfg.clone()),

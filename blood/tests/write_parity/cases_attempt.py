@@ -5,6 +5,8 @@ import fcntl
 import json
 import os
 import re
+import time
+from datetime import datetime, timezone
 from html import escape
 from typing import Any
 
@@ -51,6 +53,11 @@ QUIZ_SETTINGS = {
 REFUSE_START_UNAVAILABLE = (
     "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
 )
+REFUSE_START_TIMED = (
+    "This quiz has an enforced time limit, which the CLI does not support yet. "
+    "No attempt was started or resumed."
+)
+SETTINGS_MESSAGE = "The quiz settings could not be read, so nothing was started."
 NOT_CONTINUABLE_MESSAGE = (
     "The attempt the CLI was taking is no longer in progress, so no new attempt was started. "
     "Run attempt verify to check whether it was submitted, or attempt forget to drop the CLI's record of it."
@@ -161,10 +168,16 @@ def _state_without_locks(root: Any) -> dict[str, tuple[Any, ...]]:
     }
 
 
-def _start_routes(summary: bytes) -> dict[tuple[str, str], Any]:
+def _start_routes(
+    summary: bytes,
+    *,
+    settings: dict[str, Any] | None = None,
+) -> dict[tuple[str, str], Any]:
     return {
         ("GET", WHOAMI_PATH): json_reply({"Identifier": 4242}),
-        ("GET", QUIZ_DETAIL_PATH): json_reply(QUIZ_SETTINGS),
+        ("GET", QUIZ_DETAIL_PATH): json_reply(
+            QUIZ_SETTINGS if settings is None else settings
+        ),
         ("GET", SUMMARY_ROUTE): text_reply(
             summary.decode("utf-8"), content_type="text/html; charset=utf-8"
         ),
@@ -221,8 +234,15 @@ def _process_page(
     ).encode()
 
 
-def _timer_header(*, attempt_id: int = 30) -> bytes:
-    ticks = 621_355_968_000_000_000 + 1_791_000_000 * 10**7
+def _timer_header(
+    *,
+    attempt_id: int = 30,
+    enforced: bool = False,
+    started_seconds: int | None = None,
+) -> bytes:
+    start = 1_791_000_000 if started_seconds is None else started_seconds
+    ticks = 621_355_968_000_000_000 + start * 10**7
+    enforce = "true" if enforced else "false"
     return (
         "<script>function OnTimeUp() {\n"
         "      timeExceeded = true;\n"
@@ -235,7 +255,7 @@ def _timer_header(*, attempt_id: int = 30) -> bytes:
         "\t\tvar attemptTimeLoggingQuizId = 20;\n"
         f"\t\tvar attemptTimeLoggingAttemptId = {attempt_id};\n"
         "\t\tvar timeLimit = 240;\n"
-        "\t\tvar enforceTimeLimit = false;\n"
+        f"\t\tvar enforceTimeLimit = {enforce};\n"
         "\t\tvar timeExceeded = false;\n"
         "\t\tvar hasAutoSubmit = true;\n"
         "\t\tvar isPreviewFromQB = '0';\n"
@@ -365,6 +385,8 @@ def _install_attempt_flow(
     attempt_id: int = 30,
     resume: bool = False,
     process_tab_id: str | None = TAB_ID,
+    settings: dict[str, Any] | None = None,
+    timer_header: bytes | None = None,
 ) -> dict[str, str]:
     query = f"ou=10&qi=20&isprv=&fromQB=0&inProgress={1 if resume else 0}"
     outer = f"/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l?{query}"
@@ -373,7 +395,7 @@ def _install_attempt_flow(
     frame = _attempt_frame_route(page, attempt_id)
     timer = _timer_route(attempt_id)
     learner_page = _page_route(page, attempt_id)
-    routes = _start_routes(summary)
+    routes = _start_routes(summary, settings=settings)
     routes[("POST", SUMMARY_ROUTE)] = Reply(status=302, headers={"Location": outer})
     routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = text_reply(
         f'<iframe src="{escape(inner, quote=True)}"></iframe>',
@@ -393,7 +415,12 @@ def _install_attempt_flow(
         content_type="text/html; charset=utf-8",
     )
     routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = text_reply(
-        _timer_header(attempt_id=attempt_id).decode(), content_type="text/html; charset=utf-8"
+        (
+            _timer_header(attempt_id=attempt_id)
+            if timer_header is None
+            else timer_header
+        ).decode(),
+        content_type="text/html; charset=utf-8",
     )
     routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l")] = text_reply(
         _learner_page(
@@ -1034,6 +1061,332 @@ def att_01_attempt_start_continue_human(tc: Any) -> dict[str, Any]:
             f"continue-human: cursor state mismatch: {state!r} != {expected_cursor!r}"
         )
     return {"attempt_id": 30, "page": 2, "stdout_bytes": len(result.stdout)}
+
+
+@case(
+    "ATT-01-attempt-start-enforced-timer-guard",
+    "learner attempt start blocks enforced timer settings before dispatch in native (temporary non-parity guard; reference starts the timed attempt)",
+    "ATT-01",
+)
+def att_01_attempt_start_enforced_timer_guard(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    enforced_settings = {
+        **QUIZ_SETTINGS,
+        "SubmissionTimeLimit": {"IsEnforced": True, "TimeLimitValue": 4},
+    }
+    cursor_path = tc.config / "learner-10-20.json"
+
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    setup = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(setup, 0, "enforced-guard-setup")
+    setup_data = parse_success(tc, setup, "enforced-guard-setup")
+    if setup_data.get("attempt_id") != 30 or setup_data.get("page") != 1:
+        raise AssertionError(
+            f"enforced-guard-setup: unexpected start data: {setup_data!r}"
+        )
+    before_bytes = cursor_path.read_bytes()
+    before_state = _decrypt_cursor(tc, cursor_path)
+    config_before = _state_without_locks(tc.config)
+
+    def _expected_ends_at(started_seconds: int) -> str:
+        return (
+            datetime.fromtimestamp(started_seconds + 240, timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+
+    def _assert_timer(
+        label: str,
+        timer: Any,
+        started_seconds: int,
+    ) -> None:
+        expected_keys = {"limit_seconds", "seconds_left", "ends_at", "auto_submit"}
+        if not isinstance(timer, dict) or set(timer) != expected_keys:
+            raise AssertionError(f"{label}: timer shape mismatch: {timer!r}")
+        seconds_left = timer.get("seconds_left")
+        if (
+            timer.get("limit_seconds") != 240
+            or timer.get("auto_submit") is not True
+            or timer.get("ends_at") != _expected_ends_at(started_seconds)
+            or type(seconds_left) is not int
+            or not 0 <= seconds_left <= 240
+        ):
+            raise AssertionError(f"{label}: timer values mismatch: {timer!r}")
+
+    started_seconds = int(time.time()) - 5
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    paths = _install_attempt_flow(
+        tc,
+        continue_summary,
+        page=2,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=None,
+        settings=enforced_settings,
+        timer_header=_timer_header(
+            attempt_id=30,
+            enforced=True,
+            started_seconds=started_seconds,
+        ),
+    )
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    if tc.is_native:
+        tag = _assertion_label(tc, "enforced-timer-continue", ASSERT_INTENTIONAL_DIVERGENCE)
+        expect_exit(result, 1, tag)
+        doc = parse_json_document(result.stdout)
+        expected_error = {
+            "ok": False,
+            "error": {"code": "refused", "message": REFUSE_START_TIMED},
+        }
+        if doc != expected_error:
+            raise AssertionError(
+                f"{tag}: refusal document mismatch: {doc!r} != {expected_error!r}"
+            )
+        if stderr_error_line(result) != REFUSE_START_TIMED:
+            raise AssertionError(f"{tag}: stderr mismatch: {result.stderr!r}")
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", QUIZ_DETAIL_PATH)],
+            tag,
+            cookies=cookies,
+        )
+        if cursor_path.read_bytes() != before_bytes:
+            raise AssertionError(f"{tag}: native changed the existing cursor")
+        if _decrypt_cursor(tc, cursor_path) != before_state:
+            raise AssertionError(f"{tag}: native altered the existing cursor state")
+        if _state_without_locks(tc.config) != config_before:
+            raise AssertionError(f"{tag}: native changed config storage")
+        native_continue_requests = [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ]
+    else:
+        tag = _assertion_label(tc, "enforced-timer-continue", ASSERT_REFERENCE_BASELINE)
+        expect_exit(result, 0, tag)
+        if result.stderr != "":
+            raise AssertionError(f"{tag}: unexpected stderr: {result.stderr[:500]!r}")
+        data = parse_success(tc, result, tag)
+        _assert_timer(tag, data.get("timer"), started_seconds)
+        if (
+            data.get("attempt_id") != 30
+            or data.get("page") != 2
+            or data.get("resumed") is not True
+            or data.get("quiz", {}).get("time_limit_minutes") != 4
+        ):
+            raise AssertionError(f"{tag}: unexpected timed continue data: {data!r}")
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+                ("POST", paths["post"]),
+                ("GET", paths["outer"]),
+                ("GET", paths["inner"]),
+                ("GET", paths["process"]),
+                ("GET", paths["frame"]),
+                ("GET", paths["timer"]),
+                ("GET", paths["learner_page"]),
+            ],
+            tag,
+            cookies=cookies,
+        )
+        state = _decrypt_cursor(tc, cursor_path)
+        stored_timer = state.get("timer")
+        if (
+            state.get("status") != "active"
+            or state.get("attempt_id") != 30
+            or state.get("page") != 2
+            or not isinstance(stored_timer, dict)
+            or stored_timer.get("limit_seconds") != 240
+            or stored_timer.get("ends_at") != float(started_seconds + 240)
+            or stored_timer.get("auto_submit") is not True
+            or type(stored_timer.get("clock_offset")) not in (int, float)
+            or not 0 <= stored_timer.get("clock_offset") <= 5
+        ):
+            raise AssertionError(f"{tag}: unexpected timed cursor: {state!r}")
+        reference_continue_timer = data["timer"]
+
+    invalid_settings = {
+        **enforced_settings,
+        "SubmissionTimeLimit": {"IsEnforced": True, "TimeLimitValue": 0},
+    }
+    install_routes(tc, _start_routes(_summary_page(), settings=invalid_settings))
+    invalid_before = cursor_path.read_bytes()
+    invalid_config_before = _state_without_locks(tc.config)
+    invalid = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    invalid_tag = _assertion_label(tc, "enforced-guard-invalid-settings", ASSERT_PARITY)
+    expect_exit(invalid, 1, invalid_tag)
+    invalid_doc = parse_json_document(invalid.stdout)
+    expected_invalid = (
+        {"ok": False, "error": {"code": "validation", "message": SETTINGS_MESSAGE}}
+        if tc.is_native
+        else {
+            "mode": "learner",
+            "course_id": 10,
+            "quiz_id": 20,
+            "error": SETTINGS_MESSAGE,
+        }
+    )
+    if invalid_doc != expected_invalid:
+        raise AssertionError(
+            f"{invalid_tag}: invalid time settings document mismatch: "
+            f"{invalid_doc!r} != {expected_invalid!r}"
+        )
+    if invalid.stderr != SETTINGS_MESSAGE + "\n":
+        raise AssertionError(f"{invalid_tag}: stderr mismatch: {invalid.stderr!r}")
+    assert_requests(
+        invalid,
+        [("GET", WHOAMI_PATH), ("GET", QUIZ_DETAIL_PATH)],
+        invalid_tag,
+        cookies=cookies,
+    )
+    if cursor_path.read_bytes() != invalid_before:
+        raise AssertionError(f"{invalid_tag}: changed the existing cursor")
+    if _state_without_locks(tc.config) != invalid_config_before:
+        raise AssertionError(f"{invalid_tag}: changed config storage")
+
+    cursor_path.unlink(missing_ok=True)
+    fresh_config_before = _state_without_locks(tc.config)
+    fresh_started = int(time.time()) - 5
+    fresh_paths = _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=31,
+        resume=False,
+        process_tab_id=TAB_ID,
+        settings=enforced_settings,
+        timer_header=_timer_header(
+            attempt_id=31,
+            enforced=True,
+            started_seconds=fresh_started,
+        ),
+    )
+    fresh = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    if tc.is_native:
+        tag = _assertion_label(tc, "enforced-timer-fresh", ASSERT_INTENTIONAL_DIVERGENCE)
+        expect_exit(fresh, 1, tag)
+        doc = parse_json_document(fresh.stdout)
+        expected_error = {
+            "ok": False,
+            "error": {"code": "refused", "message": REFUSE_START_TIMED},
+        }
+        if doc != expected_error:
+            raise AssertionError(
+                f"{tag}: refusal document mismatch: {doc!r} != {expected_error!r}"
+            )
+        if stderr_error_line(fresh) != REFUSE_START_TIMED:
+            raise AssertionError(f"{tag}: stderr mismatch: {fresh.stderr!r}")
+        assert_requests(
+            fresh,
+            [("GET", WHOAMI_PATH), ("GET", QUIZ_DETAIL_PATH)],
+            tag,
+            cookies=cookies,
+        )
+        if cursor_path.exists():
+            raise AssertionError(f"{tag}: native created a learner cursor")
+        if _state_without_locks(tc.config) != fresh_config_before:
+            raise AssertionError(f"{tag}: native changed config storage")
+        return {
+            "assertion_classification": ASSERT_INTENTIONAL_DIVERGENCE,
+            "parity": False,
+            "temporary_guard": True,
+            "att16_parity": False,
+            "target_role": "native-pre-dispatch-safety-guard",
+            "divergence": (
+                "native refuses enforced time limit settings before summary GET, cursor "
+                "mutation, start POST or process GET; reference starts or continues the "
+                "timed attempt and records the timer"
+            ),
+            "native_outcome": "refused-before-dispatch",
+            "continue_requests": native_continue_requests,
+            "continue_cursor_preserved": True,
+            "invalid_settings_cursor_preserved": True,
+            "fresh_requests": [
+                f"{request.method} {request.path}"
+                + (f"?{request.query}" if request.query else "")
+                for request in fresh.requests
+            ],
+            "fresh_cursor_created": False,
+        }
+
+    tag = _assertion_label(tc, "enforced-timer-fresh", ASSERT_REFERENCE_BASELINE)
+    expect_exit(fresh, 0, tag)
+    if fresh.stderr != "":
+        raise AssertionError(f"{tag}: unexpected stderr: {fresh.stderr[:500]!r}")
+    fresh_data = parse_success(tc, fresh, tag)
+    _assert_timer(tag, fresh_data.get("timer"), fresh_started)
+    if (
+        fresh_data.get("attempt_id") != 31
+        or fresh_data.get("page") != 1
+        or fresh_data.get("resumed") is not False
+        or fresh_data.get("quiz", {}).get("time_limit_minutes") != 4
+    ):
+        raise AssertionError(f"{tag}: unexpected timed fresh data: {fresh_data!r}")
+    assert_requests(
+        fresh,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", fresh_paths["post"]),
+            ("GET", fresh_paths["outer"]),
+            ("GET", fresh_paths["inner"]),
+            ("GET", fresh_paths["process"]),
+            ("GET", fresh_paths["frame"]),
+            ("GET", fresh_paths["timer"]),
+            ("GET", fresh_paths["learner_page"]),
+        ],
+        tag,
+        cookies=cookies,
+    )
+    fresh_state = _decrypt_cursor(tc, cursor_path)
+    if (
+        fresh_state.get("status") != "active"
+        or fresh_state.get("attempt_id") != 31
+        or fresh_state.get("page") != 1
+        or not isinstance(fresh_state.get("timer"), dict)
+    ):
+        raise AssertionError(f"{tag}: unexpected timed fresh cursor: {fresh_state!r}")
+    return {
+        "assertion_classification": ASSERT_REFERENCE_BASELINE,
+        "parity": False,
+        "temporary_guard": True,
+        "att16_parity": False,
+        "target_role": "reference-timed-start-baseline",
+        "divergence": (
+            "reference continues an existing timed attempt and starts a fresh timed attempt "
+            "with timer data; native temporarily refuses both before dispatch"
+        ),
+        "reference_outcome": "timed-start-success",
+        "continue_timer": reference_continue_timer,
+        "continue_requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "invalid_settings_cursor_preserved": True,
+        "fresh_timer": fresh_data["timer"],
+        "fresh_requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in fresh.requests
+        ],
+    }
 
 
 @case(
