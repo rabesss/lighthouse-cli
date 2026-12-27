@@ -166,7 +166,65 @@ priv fn version_line() -> str {
 }
 
 pub fn root_help() -> str {
-    "Usage: lh [OPTIONS] COMMAND [ARGS]...\n\n  Lighthouse CLI for D2L Brightspace LMS at lighthouse.manipal.edu.\n\n  Read course data and manage local downloads through the D2L REST API.\n  Run 'lh auth login' first to set up your session. Commands with --json\n  emit one command-specific JSON document on stdout; diagnostics go to\n  stderr. submit and instructor creation commands write remotely.\n  download and sync write local files and manifests across a course or\n  semester scope.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  announcements  Show announcements.\n  assignments    Show dropbox folders (assignments) for a course.\n  auth           Manage authentication (session cookies).\n  calendar       Show calendar events.\n  config         Manage configuration (course tracking, semester mapping).\n  content        Show content tree for a course (modules > submodules > topics).\n  courses        List all courses.\n  download       LOCAL WRITE: download files from a course or semester scope.\n  grades         Show grades.\n  instructor     Instructor assessment workflows and submission records.\n  quiz           Show detailed info for a specific quiz.\n  quizzes        Show quizzes.\n  semesters      List all semesters.\n  student        Student assessment workflows and submission records.\n  submit         REMOTE WRITE: submit a file to a D2L dropbox folder.\n  sync           LOCAL WRITE: incrementally sync new or changed files.\n"
+    "Usage: lh [OPTIONS] COMMAND [ARGS]...\n\n  Lighthouse CLI for D2L Brightspace LMS at lighthouse.manipal.edu.\n\n  Read course data, manage local downloads and run explicit remote writes\n  through the D2L REST API. Run 'lh auth login' first to set up your\n  session. Commands with --json emit one command-specific JSON document on\n  stdout; prompts, warnings and diagnostics go to stderr. submit and\n  instructor creation commands write remotely, off by default until their\n  documented opt-in flag is passed. download and sync write local files\n  and manifests across a course or semester scope.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  announcement  Read announcements (list).\n  assignment    Read assignments (list) or submit a file remotely (submit).\n  assessment    Read shared assessment records.\n  auth          Manage authentication (session cookies).\n  calendar      Read calendar events (list).\n  checklist     Read checklists and items.\n  classlist     Read class members and roles.\n  config        Manage local course tracking configuration.\n  content       Read content, download files, or incrementally sync.\n  course        List courses and read course sections and groups.\n  discussion    Read discussion forums, topics and posts.\n  download      LOCAL WRITE: download files (alias for content download).\n  grade         Read course grades (list).\n  instructor    Instructor remote writes and submission records.\n  quiz          Read quizzes (list, show).\n  semester      List semesters (list).\n  student       Student submission history and quiz attempts.\n  submit        REMOTE WRITE: submit a file (alias for assignment submit).\n  survey        Read course surveys.\n  sync          LOCAL WRITE: sync files (alias for content sync).\n"
+}
+
+fn config_help() -> str {
+    "Usage: lh config [OPTIONS] COMMAND [ARGS]...\n\n  Manage local configuration for tracked courses and semesters.\n\n  This command changes only local files; it never uploads or changes LMS\n  records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  course  Manage tracked courses and semester labels.\n"
+}
+
+priv fn config_course_help() -> str {
+    "Usage: lh config course [OPTIONS] COMMAND [ARGS]...\n\n  Manage tracked courses and semester labels in the local config.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list    List tracked courses.\n  add     Add or update tracked courses.\n  remove  Remove a tracked course.\n  reset   Clear tracked courses.\n  setup   Configure tracked courses interactively.\n"
+}
+
+priv fn config_course_leaf_help(action: str) -> str {
+    let usage = "lh config course [OPTIONS] COMMAND [ARGS]..."
+    if action == "list" { usage = "lh config course list [--json]" }
+    if action == "add" { usage = "lh config course add COURSE [--json]" }
+    if action == "remove" { usage = "lh config course remove COURSE [--json]" }
+    if action == "reset" { usage = "lh config course reset [--json]" }
+    if action == "setup" { usage = "lh config course setup [--json]" }
+    "Usage: $usage\n\n  Manage local tracked courses and semester labels.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+priv fn collection_help(group: str) -> str {
+    "Usage: lh $group [OPTIONS] COMMAND [ARGS]...\n\n  Read and print a projected course record list.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list  List records.\n"
+}
+
+priv fn collection_leaf_help(group: str) -> str {
+    "Usage: lh $group list [COURSE] [--json]\n\n  List records for a course, or across all courses when omitted.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+priv fn attempt_leaf_help(action: str) -> str {
+    if action == "start" { return lh.attempt.start_help() }
+    if action == "status" { return lh.attempt.status_help() }
+    let usage = "lh student attempt [OPTIONS] COMMAND [ARGS]..."
+    if action == "page" { usage = "lh student attempt page COURSE_ID QUIZ_ID [--json]" }
+    if action == "answer" { usage = "lh student attempt answer COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "next" { usage = "lh student attempt next COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "previous" { usage = "lh student attempt previous COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "submit" { usage = "lh student attempt submit COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "verify" { usage = "lh student attempt verify COURSE_ID QUIZ_ID [--json]" }
+    if action == "forget" { usage = "lh student attempt forget COURSE_ID QUIZ_ID [--yes] [--json]" }
+    if action == "images" { usage = "lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]" }
+    "Usage: $usage\n\n  Take or inspect your own graded quiz attempt. Graded attempt writes\n  require --allow-real-graded-attempt.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+priv fn preview_group_help() -> str {
+    "Usage: lh instructor preview [OPTIONS] COMMAND [ARGS]...\n\n  Inspect quiz preview attempts. Preview writes stay off by default and\n  require --allow-real-graded-attempt; previews are never submitted for\n  learners.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  abandon   Drop the local preview cursor.\n  answer    Save one preview answer.\n  next      Advance one preview page.\n  page      Read the current preview page.\n  reconcile Reconcile preview state with Brightspace.\n  start     Start or resume an instructor preview.\n  status    Read preview status locally.\n  submit    Submit a preview attempt with --retain.\n"
+}
+
+priv fn preview_leaf_help(action: str) -> str {
+    let usage = "lh instructor preview [OPTIONS] COMMAND [ARGS]..."
+    if action == "abandon" { usage = "lh instructor preview abandon COURSE_ID QUIZ_ID [--yes] [--json]" }
+    if action == "answer" { usage = "lh instructor preview answer COURSE_ID QUIZ_ID QUESTION_ID CHOICE_ID [OPTIONS]" }
+    if action == "next" { usage = "lh instructor preview next COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "page" { usage = "lh instructor preview page COURSE_ID QUIZ_ID [--json]" }
+    if action == "reconcile" { usage = "lh instructor preview reconcile COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "start" { usage = "lh instructor preview start COURSE_ID QUIZ_ID [OPTIONS]" }
+    if action == "status" { usage = "lh instructor preview status COURSE_ID QUIZ_ID [--json]" }
+    if action == "submit" { usage = "lh instructor preview submit COURSE_ID QUIZ_ID [OPTIONS]" }
+    "Usage: $usage\n\n  Inspect or change an instructor preview attempt. Remote preview writes\n  require --allow-real-graded-attempt.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
 }
 
 pub fn auth_help() -> str {
@@ -269,6 +327,30 @@ fn has_help_flag(args: Vec<str>, from: u64) -> bool {
         i += 1
     }
     false
+}
+
+priv fn option_like_token(arg: str) -> bool {
+    if !arg.starts_with("-") || arg == "-" {
+        return false
+    }
+    if arg.starts_with("--") {
+        return true
+    }
+    let rest = arg[1..].clone()
+    if rest.len() == 0 {
+        return true
+    }
+    let i: u64 = 0
+    let all_digits = true
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if c < 48 || c > 57 {
+            all_digits = false
+            break
+        }
+        i += 1
+    }
+    !all_digits
 }
 
 priv enum LeafOptions {
@@ -1835,8 +1917,8 @@ priv fn human_table(columns: Vec<str>, rows: Vec<Vec<str>>) -> str {
 priv fn run_semester(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
-    if args.len() == 1 || has_help_flag(args, 1) {
-        emit_out("Usage: lh semester [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  list  List all semesters.\n")
+    if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
+        emit_out("Usage: lh semester [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  list  List all semesters.\n\nOptions:\n  --help  Show this message and exit.\n")
         return 0
     }
     if args[1] != "list" {
@@ -1961,25 +2043,25 @@ priv fn setup_matches(course: lh.api.CourseHit, token: str) -> bool {
 priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
-    if args.len() < 3 {
-        usage_error(args.clone(), 2, "lh config course [OPTIONS] COMMAND [ARGS]...", "lh config course", 2)
-    } else {
-        ()
-    }
-    if has_help_flag(args, 2) {
-        emit_out("Usage: lh config course [OPTIONS] COMMAND [ARGS]...\n\nCommands: list, add, remove, reset, setup\n")
+    if args.len() <= 3 && has_help_flag(args, 2) {
+        emit_out(config_course_help())
         return 0
     }
+    if args.len() < 3 {
+        return usage_error(args.clone(), 2, "lh config course [OPTIONS] COMMAND [ARGS]...", "lh config course", 2)
+    }
     let action = args[2]
+    if has_help_flag(args, 3) {
+        emit_out(config_course_leaf_help(action.clone()))
+        return 0
+    }
     let courses_details = "{\"courses\":[]}"
     if action == "list" {
-        if has_help_flag(args, 3) { emit_out("Usage: lh config course list [--json]\n"); return 0 }
         let json_output = match parse_json_only(args.clone(), 3) { .Ok(v)=>v, .Invalid=>return usage_error(args,3,"lh config course list [--json]","lh config course list",2) }
         if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         return emit_config_entries(json_output, lh.courseconf.load_entries())
     }
     if action == "reset" {
-        if has_help_flag(args, 3) { emit_out("Usage: lh config course reset [--json]\n"); return 0 }
         let json_output = match parse_json_only(args.clone(), 3) { .Ok(v)=>v, .Invalid=>return usage_error(args,3,"lh config course reset [--json]","lh config course reset",2) }
         if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         if !lh.courseconf.save_entries(Vec.new()) {
@@ -1991,11 +2073,13 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
     if action == "remove" {
         let json_output = has_json_flag(args, 3)
         let course = ""
+        let positional_only = false
         let i: u64 = 3
         while i < args.len() {
             let a = args[i]
-            if a == "--json" { () }
-            else if a == "--" { return usage_error(args,3,"lh config course remove COURSE [--json]","lh config course remove",2) }
+            if !positional_only && a == "--json" { () }
+            else if !positional_only && a == "--" { positional_only = true }
+            else if !positional_only && option_like_token(a.clone()) { return usage_error(args,3,"lh config course remove COURSE [--json]","lh config course remove",2) }
             else if course.is_empty() { course = a.clone() }
             else { return usage_error(args,3,"lh config course remove COURSE [--json]","lh config course remove",2) }
             i += 1
@@ -2085,8 +2169,12 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
         return 0
     }
     if action == "setup" {
-        let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) { .Ok(v)=>v, .Err(msg)=>return read_failure(false,msg,courses_details) }
-        let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(false,msg,courses_details) }
+        let json_output = match parse_json_only(args.clone(), 3) {
+            .Ok(v) => v,
+            .Invalid => return usage_error(args,3,"lh config course setup [--json]","lh config course setup",2),
+        }
+        let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
+        let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let existing = lh.courseconf.load_entries()
         let reader = std.io.StdinLineReader.new(std.io.Options.default())
         emit_out("Available courses (from API):\n")
@@ -2146,7 +2234,6 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             return 1
         }
         let updated = existing.clone()
-        let count: u64 = 0
         for c in courses.clone() {
             let chosen = false
             for id in selected.clone() { if id == c.id { chosen = true; break } }
@@ -2156,8 +2243,14 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             let prompt = if old_sem.is_empty() { "Semester for ${safe_name} (${c.id}): " } else { "Semester for ${safe_name} (${c.id}) [${old_sem}]: " }
             emit_out(prompt)
             let answer_opt = next_input(mut reader)
-            if answer_opt is .None { emit_out("\nCancelled.\n"); return 0 }
-            let answer = (answer_opt ?? "").trim().clone()
+            let answered = match answer_opt {
+                .Some(v) => v,
+                .None => {
+                    emit_out("\nSaving partial changes...\n")
+                    break
+                },
+            }
+            let answer = answered.trim().clone()
             let sem = if answer.is_empty() { old_sem } else { lh.courseconf.safe_label(answer, 120) }
             let found = false
             let j: u64 = 0
@@ -2173,10 +2266,18 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             if !found {
                 updated.push(lh.courseconf.Entry { id: "${c.id}", name: safe_name.clone(), semester: sem.clone() })
             }
-            count += 1
         }
-        if lh.courseconf.config_path_unsafe() { return read_failure(false, "Command failed.", courses_details) }
-        if !lh.courseconf.save_entries(updated) { return read_failure(false, "Command failed.", courses_details) }
+        let count: u64 = 0
+        for c in courses.clone() {
+            let chosen = false
+            for id in selected.clone() { if id == c.id { chosen = true; break } }
+            if !chosen { continue }
+            let present = false
+            for e in updated.clone() { if e.id == "${c.id}" { present = true; break } }
+            if present { count += 1 }
+        }
+        if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
+        if !lh.courseconf.save_entries(updated) { return read_failure(json_output, "Command failed.", courses_details) }
         emit_out("Updated tracking config: ${count} course(s) updated.\n")
         emit_out("View tracked courses: lh config course list\n")
         return 0
@@ -2187,6 +2288,10 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
 priv fn run_config(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
+    if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
+        emit_out(config_help())
+        return 0
+    }
     if args.len() < 2 || args[1] != "course" {
         return usage_error(args, 1, "lh config [OPTIONS] COMMAND [ARGS]...", "lh config", 2)
     }
@@ -2341,9 +2446,9 @@ priv fn run_content(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if args.len() >= 2 && (args[1] == "download" || args[1] == "sync") {
         return lh.download.run(args, cfg)
     }
-    if args.len() == 1 || has_help_flag(args,1) { emit_out("Usage: lh content [OPTIONS] COMMAND [ARGS]...\n\nCommands: show, download, sync\n"); return 0 }
+    if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") { emit_out("Usage: lh content [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  show      Show the content tree for a course.\n  download  Download course content files.\n  sync      Incrementally sync new or changed files.\n\nOptions:\n  --help  Show this message and exit.\n"); return 0 }
     if args[1] != "show" { return usage_error(args,1,"lh content [OPTIONS] COMMAND [ARGS]...","lh content",2) }
-    if has_help_flag(args,2) { emit_out("Usage: lh content show COURSE [--json]\n"); return 0 }
+    if has_help_flag(args,2) { emit_out("Usage: lh content show COURSE [--json]\n\n  Show the content tree for a course.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"); return 0 }
     let parsed = parse_one_course_json(args.clone(), 2) ?? return usage_error(args,2,"lh content show COURSE [--json]","lh content show",2)
     let (course, json_output) = parsed
     let result = lh.reads.content(lh.transport.clone_config(cfg), course)
@@ -2653,9 +2758,9 @@ priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, titl
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     let group = args[0].clone()
-    if args.len() == 1 || has_help_flag(args,1) { emit_out("Usage: lh $group list [COURSE] [--json]\n"); return 0 }
+    if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") { emit_out(collection_help(group.clone())); return 0 }
     if args[1] != "list" { return usage_error(args,1,"lh $group [OPTIONS] COMMAND [ARGS]...","lh $group",2) }
-    if has_help_flag(args,2) { emit_out("Usage: lh $group list [COURSE] [--json]\n"); return 0 }
+    if has_help_flag(args,2) { emit_out(collection_leaf_help(group.clone())); return 0 }
     let course = ""
     let json_output = false
     let i: u64 = 2
@@ -3235,6 +3340,17 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     let sub = args[1]
+    if sub == "preview" {
+        if args.len() == 2 || (args.len() >= 3 && args[2] == "--help") {
+            emit_out(preview_group_help())
+            return 0
+        }
+        if args.len() >= 4 && has_help_flag(args, 3) {
+            emit_out(preview_leaf_help(args[2].clone()))
+            return 0
+        }
+        return usage_error(args, 2, "lh instructor preview [OPTIONS] COMMAND [ARGS]...", "lh instructor preview", 2)
+    }
     if sub == "quiz" {
         if args.len() >= 3 {
             let leaf = args[2]
@@ -3290,6 +3406,17 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let sub = args[1]
     if sub == "attempt" {
+        if args.len() == 2 || (args.len() >= 3 && args[2] == "--help") {
+            emit_out(lh.attempt.attempt_help())
+            return 0
+        }
+        if args.len() >= 4 && has_help_flag(args, 3) {
+            let action = args[2]
+            if action != "start" && action != "status" && action != "forget" {
+                emit_out(attempt_leaf_help(action))
+                return 0
+            }
+        }
         return lh.attempt.run(args, lh.transport.clone_config(cfg))
     }
     if sub == "assignment" {
@@ -3308,8 +3435,8 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
 priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
-    if args.len() < 2 || has_help_flag(args,1) {
-        emit_out("Usage: lh quiz [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  list  List quizzes.\n  show  Show quiz details and point to `lh student attempt start`.\n");
+    if args.len() < 2 || (args.len() >= 2 && args[1] == "--help") {
+        emit_out("Usage: lh quiz [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  list  List quizzes.\n  show  Show quiz details and point to `lh student attempt start`.\n\nOptions:\n  --help  Show this message and exit.\n")
         return 0
     }
     if args[1] == "list" {
@@ -3406,6 +3533,28 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if first == "content" {
         return run_content(args, cfg)
+    }
+    if first == "download" || first == "sync" {
+        let mapped = Vec.new<str>()
+        mapped.push("content".clone())
+        mapped.push(first.clone())
+        let i: u64 = 1
+        while i < args.len() {
+            mapped.push(args[i].clone())
+            i += 1
+        }
+        return run_content(mapped, cfg)
+    }
+    if first == "submit" {
+        let mapped = Vec.new<str>()
+        mapped.push("assignment".clone())
+        mapped.push("submit".clone())
+        let i: u64 = 1
+        while i < args.len() {
+            mapped.push(args[i].clone())
+            i += 1
+        }
+        return lh.submit.run(mapped, cfg)
     }
     if first == "grade" {
         return run_collection(args, cfg, "grades".clone(), "Grades".clone(), "grades".clone(), "Item".clone())
@@ -3549,8 +3698,11 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None
         },
         .Unsafe => {
-            emit_err_line("Warning: ignoring unreadable stored cookies.")
-            .None
+            let details = std.json.encode(StatusNoCookiesDetails {
+                valid: false,
+                unattended_login: state.clone(),
+            })
+            return status_failure(json_output, "storage", "Command failed.", details)
         },
         .LegacyIgnored => {
             emit_err_line("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")

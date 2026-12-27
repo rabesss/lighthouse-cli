@@ -986,3 +986,84 @@ for the preserved guarded fixture (`sha256
 from `clean-9eac242`). Live timed starts are covered separately by the
 `ATT-16` cases, not by lifting that guard assertion or deleting the historical
 case.
+
+## NET/AUTH/CLI completion: help, confirmations, atomic durability, packaging
+
+Final fixture `5ea489013ab78d44cf1fc413b11339aaa570d8190063de5c8b7b4133e6f42434`
+(private toolchain fixture) and production binary
+`85fce0eaed9d20c6d442aa38ac92112b77bcbc093bcafb5c309d66d39155e2ff`.
+Coverage moved from 104 to **129 done / 30 not started / 159**; credited
+`CLI-01..CLI-09`, `AUTH-04/06/11/14/21/23/24/25`, and `NET-01..NET-08`.
+
+**CLI help and dispatch (CLI-01).** `blood/lh/cli.blood` now documents the
+actual new command groups in root help with read/local-write/remote-write
+labels, serves every catalog leaf's `--help` (including config course leaves,
+collection/quiz/content/semester leaves, preview actions, and attempt
+actions), keeps existing start/status/forget help text, handles `config
+--help`, and provides `download`/`sync`/`submit` aliases to `content
+download`/`content sync`/`assignment submit`. The `config course remove`
+parser accepts negative numeric tokens (reference Click positional behavior
+needed by CFG-04) while still rejecting unknown option tokens such as the
+CLI-04 canary. `CLI-01-lazy-preview-attempt-gap` remains a red reference-only
+baseline contrast: the reference preview/attempt help imports
+`lighthouse_cli.api`/`ms_auth`/`credential_store`/`requests`; native help has
+no imports and starts with `PATH=/nonexistent-bin`. Credited with that red
+baseline case kept visible, not weakened.
+
+**CLI confirmations (CLI-07).** Native default-off opt-in gates remain before
+prompts and the existing SUB-04/CREATE-02/CREATE-06/ATT-19 cases still assert
+zero-network refusal without opt-in. The CLI-07 prompt-stream scenarios now
+supply the required native opt-in (`--allow-real-submission` /
+`--allow-real-assessment-create`) so the real TTY confirmation path is
+reached on both targets; decline/EOF cancellation, stderr banner/prompt and
+single JSON document assertions are unchanged. `CLI-07-config-mid-semester-eof-partial-save`
+was already fixed by the inherited cli.blood change preserved in this commit.
+
+**Atomic durability (NET-05).** Executed `strace` comparison showed the
+reference writes fsync the temp file before rename while the inherited native
+`AtomicFile.commit()` did not. Replaced all native atomic writes
+(`courseconf.blood` config save, `download.blood` downloaded files and
+manifests, `store.blood` sealed artifacts and learner cursors,
+`renewal.blood` breaker state) with `AtomicFile.commit_durable(.Stable)`
+through `store.write_private_durable`. Final syscall trace shows both targets
+open the temp path with `O_WRONLY|O_CREAT|O_EXCL` mode 0600, fsync, replace to
+0600. Fault-injected `EEXIST` on the first temp open (`strace -e
+inject=openat:error=EEXIST:when=...`) makes both targets pick a new temp and
+succeed with no temp left. Existing umask, missing-parent, failure cleanup,
+concurrent writer, symlink, long-filename and non-finite JSON tests were
+rerun on the final source; all pass both.
+
+**AUTH-04/AUTH-11 reference fallback contrast.** Reference
+`_safe_auth_error_message` maps its own `Password cannot be empty.` message to
+`Authentication failed. Check your credentials and try again.` because the
+secret-field regex treats `Password` + `cannot` as a credential shape. Native
+returns the fixed validation document `Password cannot be empty.`. Both reject
+empty credentials and usernames before network/files; the passing
+`AUTH04-login-tty-empty-password-semantic-exact-output` case asserts each
+actual per-target output, while `AUTH04-login-tty-empty-password-exact-diagnostic`
+and `-rejected` remain red on the reference filter and are kept visible as
+`reference-baseline-contrast-not-parity`. Rows AUTH-04/AUTH-11 credited on
+the semantic rejection contract with that recorded reference baseline gap.
+
+**NET/AUTH evidence residuals.** NET-02's reference-only legacy
+`_replay_safe=False` preview GET branch is not reachable through the native
+CLI until preview commands are implemented; state-creating learner attempt
+GETs are covered by ATT-02 session-expiry/malformed cases (no replay or
+refresh), and POST no-replay/no-retry by SUB-05/CREATE-02/CREATE-05/FB-05.
+NET-08 HTML parsing is implemented in Blood (`html.blood`) without script
+execution while libxml2 remains linked as the native parsing dependency;
+cookies sent are only the four validated D2L names. AUTH-23's no-fcntl
+thread-only fallback is a reference library branch unreachable on the Linux
+CLI target (flock is available); process locks and reuse are tested.
+`CLI-01-lazy-preview-attempt-gap` and the AUTH-04/11 exact-diagnostic red
+cases remain visible in their suites.
+
+**Packaging (CLI-08).** Added `blood/GUIDE.md` with the command map, JSON
+envelope, safety gates, state paths, dependencies and build/test commands.
+`blood/build.sh <toolchain> production` produced a binary verified with
+`PATH=/nonexistent-bin`: `--version`, `--help` and `config course reset
+--json` run without Python/Node/old CLI, writing private 0700/0600 state;
+`strace -e trace=execve` shows only the binary itself, and `ldd`/source review
+confirm only native library bindings. The deliverable package
+`lh-linux-x86_64.zip` includes the production `lh`, guide, source, tests and
+`SHA256SUMS`; restore checksum verification passed.

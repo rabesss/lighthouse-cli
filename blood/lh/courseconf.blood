@@ -439,7 +439,7 @@ pub fn save_entries(entries: Vec<Entry>) -> bool needs {
         return false
     }
     try {
-        file.commit()?
+        file.commit_durable(.Stable)?
     } catch {
         std.sys.IoError { .. } => return false,
     }

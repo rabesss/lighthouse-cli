@@ -595,6 +595,30 @@ pub fn preflight_key(create: bool) -> KeyPreflight needs { lh.native.Native, std
     .NoKey
 }
 
+pub fn write_private_durable(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let file = try {
+        std.sys.AtomicFile.create(path.clone(), 384)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote = try {
+        file.write_all(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        file.abort()
+        return false
+    }
+    try {
+        file.commit_durable(.Stable)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
 pub fn seal_blob(
     name: str,
     purpose: str,
@@ -677,7 +701,9 @@ pub fn seal_blob(
     }
     let encoded = std.json.encode(envelope)
     let encoded_bytes = std.bytes.of_str(encoded)
-    std.sys.Fs.write_atomic(path, encoded_bytes) ?? return .IoError
+    if !write_private_durable(path.clone(), encoded_bytes) {
+        return .IoError
+    }
     let path_bytes = std.bytes.of_str(path)
     let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
     .Ok

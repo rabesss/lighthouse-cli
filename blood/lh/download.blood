@@ -1273,7 +1273,7 @@ priv fn atomic_write_file(path: str, data: Vec<u8>) -> bool needs { lh.native.Na
     }
     let temp = std.path.OsPath.to_str_lossy(file.temp_path())
     let committed = try {
-        file.commit()?
+        file.commit_durable(.Stable)?
         true
     } catch {
         std.sys.IoError { .. } => false,

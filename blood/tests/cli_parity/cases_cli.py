@@ -1156,9 +1156,10 @@ def cli_07_submit_confirm(tc: TargetCase) -> dict[str, Any]:
     failures: list[str] = []
     for label, payload in (("decline", "n\n"), ("eof", b"\x04")):
         install_routes(tc, _submit_routes())
+        native_opt_in = ["--allow-real-submission"] if tc.is_native else []
         result = run_scripted_tty(
             tc,
-            _submit_argv(tc, answer, "--json"),
+            _submit_argv(tc, answer, "--json", *native_opt_in),
             actions=[TtyAction("Confirm [y/N]: ", payload, stream="stderr")],
         )
         try:
@@ -1285,7 +1286,16 @@ def cli_07_submit_guards(tc: TargetCase) -> dict[str, Any]:
 )
 def cli_07_role_confirm(tc: TargetCase) -> dict[str, Any]:
     argv = (
-        ["instructor", "quiz", "create", "8001", "--name", "Quiz One", "--json"]
+        [
+            "instructor",
+            "quiz",
+            "create",
+            "8001",
+            "--name",
+            "Quiz One",
+            "--json",
+            "--allow-real-assessment-create",
+        ]
         if tc.is_native
         else ["instructor", "quiz-create", "8001", "--name", "Quiz One", "--json"]
     )

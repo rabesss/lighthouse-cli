@@ -258,7 +258,9 @@ priv fn write_breaker(doc: BreakerDoc) -> bool needs { lh.native.Native, std.sys
     }
     let encoded = std.json.encode(doc)
     let bytes = std.bytes.of_str(encoded)
-    std.sys.Fs.write_atomic(path, bytes) ?? return false
+    if !lh.store.write_private_durable(path.clone(), bytes) {
+        return false
+    }
     let path_bytes = std.bytes.of_str(path)
     let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
     true

@@ -3,19 +3,31 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import time
 from typing import Any
 
+from auth_parity.harness import Reply
+
 from .support import (
+    ORIGIN,
+    Result,
     TargetCase,
     assert_error_line,
     assert_failure_payload,
+    assert_json_doc_equals,
     assert_modes,
     assert_no_path_temps,
     assert_no_tmp_files,
     assert_one_strict_json,
+    assert_requests,
     case_registry,
     config_argv,
     config_file_at,
+    expect_no_stderr,
+    install_routes,
+    json_reply,
+    objects_page,
     parse_failure,
     parse_success,
     read_course_config,
@@ -23,6 +35,7 @@ from .support import (
     run_process_pair,
     run_raw,
     run_with_umask,
+    seed_cookies,
     write_raw_config,
 )
 
@@ -389,3 +402,83 @@ def net_06_auth_symlink(tc: TargetCase) -> dict[str, Any]:
     if result.requests:
         raise AssertionError("NET-06 symlink cookie status contacted fixture")
     return {"cookie_file": cookie_name}
+
+
+@case(
+    "NET01-responses-closed-low-fd",
+    "pagination and 429 retry responses stay closed under a low fd limit",
+    "NET-01",
+    "NET-02",
+)
+def net_01_responses_closed_low_fd(tc: TargetCase) -> dict[str, Any]:
+    cookies, _secrets = seed_cookies(tc)
+    course = 2191
+    values_path = f"/d2l/api/le/1.93/{course}/grades/values/myGradeValues/"
+    schema_path = f"/d2l/api/le/1.93/{course}/grades/"
+    total_pages = 30
+    attempts: dict[int, int] = {}
+
+    def values_route(request: Any) -> Reply:
+        page = 1
+        for part in request.query.split("&") if request.query else []:
+            if part.startswith("page="):
+                page = int(part.split("=", 1)[1])
+        attempts[page] = attempts.get(page, 0) + 1
+        if attempts[page] <= 3:
+            return Reply(
+                status=429,
+                headers={
+                    "Retry-After": "0",
+                    "Content-Type": "application/json; charset=utf-8",
+                },
+                body=b"{}",
+            )
+        if page < total_pages:
+            next_url = f"{ORIGIN}{values_path}?page={page + 1}"
+            return json_reply(objects_page([], next_url=next_url))
+        return json_reply(objects_page([]))
+
+    install_routes(
+        tc,
+        {
+            ("GET", schema_path): json_reply([]),
+            ("GET", values_path): values_route,
+        },
+    )
+    argv = (
+        ["grade", "list", str(course), "--json"]
+        if tc.is_native
+        else ["grades", str(course), "--json"]
+    )
+    env = tc.build_env()
+    mark = tc.fixture.state.snapshot()
+    started = time.monotonic()
+    raw_argv = tc.command(argv)
+    completed = subprocess.run(
+        ["/bin/sh", "-c", 'ulimit -n 64; exec "$@"', "sh", *raw_argv],
+        input=b"",
+        capture_output=True,
+        cwd=str(tc.cwd),
+        env=env,
+        timeout=60.0,
+    )
+    result = Result(
+        target=tc.kind,
+        exit_code=completed.returncode,
+        stdout=completed.stdout.decode("utf-8", errors="replace"),
+        stderr=completed.stderr.decode("utf-8", errors="replace"),
+        duration=time.monotonic() - started,
+        requests=tc.fixture.state.since(mark),
+        argv=argv,
+    )
+    label = "NET-01 closed responses under low fd limit"
+    expect_no_stderr(result, label)
+    assert_json_doc_equals(tc, result, {"course_id": course, "grades": []}, label)
+    expected = [("GET", schema_path)]
+    for page in range(1, total_pages + 1):
+        target = values_path if page == 1 else f"{values_path}?page={page}"
+        expected.extend([("GET", target)] * 4)
+    assert_requests(result, expected, label, cookies=cookies)
+    if any(attempts.get(page) != 4 for page in range(1, total_pages + 1)):
+        raise AssertionError(f"{label}: unexpected request attempts: {attempts!r}")
+    return {"requests": len(result.requests), "fd_limit": 64, "pages": total_pages}
