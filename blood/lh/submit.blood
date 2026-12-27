@@ -1454,21 +1454,6 @@ priv fn guessed_mime(filename: str) -> str {
     mime
 }
 
-priv fn read_file_body(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let cap = if limit == 0 { 1 } else { limit }
-    let raw_opt: Option<std.bytes.Bytes> = try {
-        .Some(std.sys.Fs.read_regular_bounded(path.clone(), cap)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let raw = raw_opt ?? return .None
-    let bytes = std.bytes.Bytes.into_vec(move raw)
-    if bytes.len() > limit {
-        return .None
-    }
-    .Some(bytes)
-}
-
 priv fn safe_submission_id(value: std.json.Value) -> Option<u64> {
     if value.as_bool() is .Some(_) {
         return .None
@@ -1576,21 +1561,32 @@ priv fn post_submission(
     cookie: str,
     path: str,
     boundary: str,
-    payload: Vec<u8>,
+    prefix: str,
+    file_path: str,
+    file_size: u64,
+    footer: str,
     json_output: bool,
 ) -> FetchValue needs {
     lh.native.Native,
 } {
     let origin = lh.transport.lighthouse_origin()
-    let extra_headers = "Content-Type: multipart/mixed; boundary=${boundary}\r\nContent-Length: ${payload.len()}\r\n"
-    let response = lh.transport.http_send(
+    let base_len = prefix.len() + footer.len()
+    if file_size > 9223372036854775807 - base_len {
+        return .Err(request_failure("validation", "Could not read file."))
+    }
+    let total_len = base_len + file_size
+    let extra_headers = "Content-Type: multipart/mixed; boundary=${boundary}\r\nContent-Length: ${total_len}\r\n"
+    let response = lh.transport.http_send_file(
         lh.transport.clone_config(cfg),
         "POST",
         origin,
         path.clone(),
         cookie.clone(),
         extra_headers,
-        payload,
+        prefix,
+        file_path,
+        file_size,
+        footer,
         60000,
         16777216,
     )
@@ -1600,6 +1596,7 @@ priv fn post_submission(
                 .BodyTooLarge | .HeadersTooLarge => {
                     return .Err(request_failure("unknown_outcome", outcome_unknown_message()))
                 },
+                .FileRead => return .Err(request_failure("validation", "Could not read file.")),
                 _ => {
                     return .Err(request_failure("network", network_message()))
                 },
@@ -1818,31 +1815,26 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
     let boundary = "----lighthouseFormBoundary${std.enc.hex_str(random)}"
     let prefix = "--${boundary}\r\nContent-Type: application/json\r\n\r\n${rich_json}\r\n--${boundary}\r\nContent-Type: ${mime}\r\nContent-Disposition: form-data; name=\"\"; filename=\"${header_filename}\"\r\n\r\n"
     let footer = "\r\n--${boundary}--\r\n"
-    let base_len = prefix.len() + footer.len()
-    if base_len >= 16777216 {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path_info.resolved.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let st = st_opt ?? return submit_fail("validation", "Could not read file.", json_output)
+    if !(st.kind is .File) {
         return submit_fail("validation", "Could not read file.", json_output)
     }
-    let max_file_bytes = 16777216 - base_len
-    let file_bytes = read_file_body(path_info.resolved.clone(), max_file_bytes) ?? return submit_fail("validation", "Could not read file.", json_output)
-    let payload = std.bytes.of_str(prefix)
-    let fi: u64 = 0
-    while fi < file_bytes.len() {
-        payload.push(file_bytes[fi])
-        fi += 1
-    }
-    let foot_bytes = std.bytes.of_str(footer)
-    let fj: u64 = 0
-    while fj < foot_bytes.len() {
-        payload.push(foot_bytes[fj])
-        fj += 1
-    }
+    let file_size = st.len
     let post_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}/submissions/mysubmissions/"
     let result_value = match post_submission(
         lh.transport.clone_config(cfg),
         cookie,
         post_path,
         boundary,
-        payload,
+        prefix,
+        path_info.resolved.clone(),
+        file_size,
+        footer,
         json_output,
     ) {
         .Ok(value) => value,
@@ -1864,7 +1856,7 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
         folder_name: folder_name.clone(),
         course_id: course_id,
         course_name: course_name.clone(),
-        file: SubmitFileObj { name: display_filename.clone(), size_bytes: file_bytes.len() },
+        file: SubmitFileObj { name: display_filename.clone(), size_bytes: file_size },
         submitted_at: submitted_at.clone(),
     }
     if json_output {

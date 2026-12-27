@@ -27,6 +27,7 @@ pub enum HttpError {
     Network
     BodyTooLarge
     HeadersTooLarge
+    FileRead
     RequestFailed
 }
 
@@ -167,6 +168,98 @@ pub fn http_send(
     }
 }
 
+pub fn http_send_file(
+    cfg: Config,
+    method: str,
+    origin: str,
+    path: str,
+    cookie: str,
+    extra_headers: str,
+    prefix: str,
+    file_path: str,
+    file_size: u64,
+    tail: str,
+    timeout_ms: u64,
+    max_body: u64,
+) -> HttpResult needs { lh.native.Native } {
+    if method != "GET" && method != "POST" {
+        return .Err(.BadRequest)
+    }
+    if !is_canonical_origin(origin) {
+        return .Err(.InvalidOrigin)
+    }
+    if !valid_path(path) {
+        return .Err(.BadRequest)
+    }
+    if cfg.routes_invalid {
+        return .Err(.FixtureConfig)
+    }
+    let url = if cfg.fixture_mode {
+        if !cfg.ca_ready {
+            return .Err(.FixtureConfig)
+        }
+        let loopback = route_loopback(cfg, origin) ?? return .Err(.MissingRoute)
+        "$loopback$path"
+    } else {
+        "$origin$path"
+    }
+    if max_body == 0 || max_body > 16777216 {
+        return .Err(.BadRequest)
+    }
+    if cookie.contains("\r") || cookie.contains("\n") {
+        return .Err(.BadRequest)
+    }
+    let headers = "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36\r\nAccept-Language: en-US,en;q=0.9\r\n"
+    headers.push(extra_headers)
+    if !cookie.is_empty() {
+        headers.push("Cookie: $cookie\r\n")
+    }
+    let method_bytes = std.bytes.of_str(method)
+    let url_bytes = std.bytes.of_str(url)
+    let header_bytes = std.bytes.of_str(headers)
+    let prefix_bytes = std.bytes.of_str(prefix)
+    let path_bytes = std.bytes.of_str(file_path)
+    let tail_bytes = std.bytes.of_str(tail)
+    let resp_headers = Vec.filled<u8>(65536, 0)
+    let resp_body = Vec.filled<u8>(max_body, 0)
+    let meta = Vec.filled<u64>(4, 0)
+    let rc = lh.native.Native.http_request_file(
+        method_bytes,
+        url_bytes,
+        header_bytes,
+        prefix_bytes,
+        path_bytes,
+        file_size,
+        tail_bytes,
+        timeout_ms,
+        max_body,
+        mut resp_headers,
+        mut resp_body,
+        mut meta,
+    )
+    match rc {
+        0 => {
+            let header_len = meta[1]
+            let body_len = meta[2]
+            if header_len > resp_headers.len() || body_len > resp_body.len() {
+                return .Err(.RequestFailed)
+            }
+            let header_text = std.text.from_utf8_slice(resp_headers[..header_len]) ?? ""
+            .Ok(Response {
+                status: meta[0],
+                headers: header_text,
+                body: resp_body.slice(0, body_len),
+            })
+        },
+        -1 => .Err(.Tls),
+        -2 => .Err(.Network),
+        -3 => .Err(.BodyTooLarge),
+        -4 => .Err(.HeadersTooLarge),
+        -6 => .Err(.FileRead),
+        _ => .Err(.RequestFailed),
+    }
+}
+
 pub fn http_get(
     cfg: Config,
     origin: str,
@@ -221,6 +314,7 @@ pub fn failure_message(err: HttpError) -> str {
         .BadRequest => "Invalid request.",
         .MissingRoute => "Test transport route is not configured.",
         .FixtureConfig => "Test transport is not configured.",
+        .FileRead => "Could not read file.",
         .RequestFailed => "Network error. Check your connection and try again.",
     }
 }

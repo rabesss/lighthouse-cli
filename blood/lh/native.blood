@@ -42,6 +42,20 @@ pub extern service Native {
         mut resp_body: [u8],
         mut meta: [u64],
     ) -> i32 = "lh_http_request"
+    pub fn http_request_file(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        prefix: [u8],
+        file_path: [u8],
+        file_size: u64,
+        tail: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32 = "lh_http_request_file"
     pub fn ws_exchange(
         url: [u8],
         request: [u8],

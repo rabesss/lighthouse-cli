@@ -1260,6 +1260,53 @@ def sub_05_upload_multipart_and_metadata(tc: Any) -> dict[str, Any]:
 
 
 @case(
+    "SUB-05-large-file-upload",
+    "file above 16 MiB uploads on both targets as one POST with exact multipart bytes",
+    "SUB-05",
+)
+def sub_05_large_file_upload(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    size = 16 * 1024 * 1024 + 4097
+    pattern = bytes(range(256))
+    expected_bytes = (pattern * ((size // len(pattern)) + 1))[:size]
+    large = make_file(tc, "large-upload.bin", expected_bytes)
+    if tc.is_native:
+        install_routes(tc, standard_routes())
+        refused = run_submit(
+            tc, "8001", "801", large, json_output=True, yes=True, native_opt_in=False
+        )
+        assert_failure_json(
+            tc, refused, "large upload opt-in", NEEDS_OPT_IN_MESSAGE, expected_code="refused"
+        )
+        if refused.requests:
+            raise AssertionError("large upload opt-in refusal reached the network")
+    install_routes(tc, standard_routes())
+    result = run_submit(
+        tc, "8001", "801", large, json_output=True, yes=True, native_opt_in=True, timeout=60
+    )
+    expect_no_stderr(result, "large upload")
+    data = parse_success(tc, result, "large upload")
+    expected_data = _expected_success(file_name="large-upload.bin", size=size)
+    if data != expected_data:
+        raise AssertionError(
+            f"large upload: success data mismatch: {data!r} != {expected_data!r}"
+        )
+    _assert_upload_requests(result, cookies, "large upload")
+    _assert_multipart_file(
+        _post_request(result, "large upload"),
+        filename="large-upload.bin",
+        file_bytes=expected_bytes,
+        label="large upload",
+        mime="application/octet-stream",
+    )
+    if large.stat().st_size != size:
+        raise AssertionError("large upload changed the local file")
+    assert_no_secrets_in_result(result, secrets, "large upload")
+    assert_no_secrets_in_config(tc, secrets)
+    return {"checks": 6, "file_size": size}
+
+
+@case(
     "SUB-05-unsafe-filename-rejected-before-post",
     "whitespace and control-character filenames fail after confirmation and before any POST",
     "SUB-05",

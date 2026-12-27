@@ -287,18 +287,20 @@ static int method_is_post(const uint8_t *method, size_t n) {
 // 0 ok, -1 TLS/certificate failure, -2 network/transport failure,
 // -3 response body over limit, -4 response headers over limit,
 // -5 invalid request or TLS setup failure.
-int lh_http_request(const uint8_t *method, size_t method_len,
-                    const uint8_t *url, size_t url_len,
-                    const uint8_t *headers, size_t headers_len,
-                    const uint8_t *body, size_t body_len,
-                    uint64_t timeout_ms, uint64_t max_body,
-                    uint8_t *resp_headers, size_t resp_headers_cap,
-                    uint8_t *resp_body, size_t resp_body_cap,
-                    uint64_t *meta, size_t meta_count) {
+static int lh_http_execute(const uint8_t *method, size_t method_len,
+                           const uint8_t *url, size_t url_len,
+                           const uint8_t *headers, size_t headers_len,
+                           const uint8_t *body, size_t body_len,
+                           GInputStream *upload, gssize upload_len,
+                           uint64_t timeout_ms, uint64_t max_body,
+                           uint8_t *resp_headers, size_t resp_headers_cap,
+                           uint8_t *resp_body, size_t resp_body_cap,
+                           uint64_t *meta, size_t meta_count) {
     if (!method || method_len == 0 || method_len > 16 ||
         !url || url_len == 0 || url_len > 4096 ||
         !resp_body || meta_count != 4 ||
-        (body_len > 0 && !body) || body_len > (size_t)INT32_MAX ||
+        (upload ? (body_len != 0 || upload_len <= 0)
+                : ((body_len > 0 && !body) || body_len > (size_t)INT32_MAX)) ||
         headers_len > (size_t)INT32_MAX || max_body > (size_t)INT32_MAX) {
         return -5;
     }
@@ -390,7 +392,9 @@ int lh_http_request(const uint8_t *method, size_t method_len,
             at = end + 1;
         }
     }
-    if (body_len > 0 || method_is_post(method, method_len)) {
+    if (upload) {
+        soup_message_set_request_body(msg, content_type, upload, upload_len);
+    } else if (body_len > 0 || method_is_post(method, method_len)) {
         GBytes *bytes = g_bytes_new(body ? body : (const uint8_t *)"", body_len);
         soup_message_set_request_body_from_bytes(msg, content_type, bytes);
         g_bytes_unref(bytes);
@@ -470,6 +474,192 @@ int lh_http_request(const uint8_t *method, size_t method_len,
     meta[2] = (uint64_t)b_at;
     meta[3] = 0;
     return b_overflow ? -3 : 0;
+}
+
+int lh_http_request(const uint8_t *method, size_t method_len,
+                    const uint8_t *url, size_t url_len,
+                    const uint8_t *headers, size_t headers_len,
+                    const uint8_t *body, size_t body_len,
+                    uint64_t timeout_ms, uint64_t max_body,
+                    uint8_t *resp_headers, size_t resp_headers_cap,
+                    uint8_t *resp_body, size_t resp_body_cap,
+                    uint64_t *meta, size_t meta_count) {
+    return lh_http_execute(method, method_len, url, url_len, headers, headers_len,
+                           body, body_len, NULL, 0, timeout_ms, max_body,
+                           resp_headers, resp_headers_cap, resp_body, resp_body_cap,
+                           meta, meta_count);
+}
+
+typedef struct {
+    GInputStream parent_instance;
+    guchar *head;
+    gsize head_len;
+    gsize head_at;
+    int fd;
+    guint64 file_len;
+    guint64 file_at;
+    guchar *tail;
+    gsize tail_len;
+    gsize tail_at;
+} LhUploadStream;
+
+typedef struct {
+    GInputStreamClass parent_class;
+} LhUploadStreamClass;
+
+G_DEFINE_TYPE(LhUploadStream, lh_upload_stream, G_TYPE_INPUT_STREAM)
+
+static void lh_upload_stream_init(LhUploadStream *self) {
+    self->fd = -1;
+}
+
+static gssize lh_upload_stream_read(GInputStream *stream, void *buffer, gsize count,
+                                    GCancellable *cancellable, GError **error) {
+    LhUploadStream *self = (LhUploadStream *)stream;
+    if (g_cancellable_set_error_if_cancelled(cancellable, error)) return -1;
+    if (count > (gsize)G_MAXSSIZE) count = (gsize)G_MAXSSIZE;
+    guchar *out = buffer;
+    gsize at = 0;
+    while (at < count) {
+        if (self->head_at < self->head_len) {
+            gsize take = MIN(count - at, self->head_len - self->head_at);
+            memcpy(out + at, self->head + self->head_at, take);
+            self->head_at += take;
+            at += take;
+            continue;
+        }
+        if (self->file_at < self->file_len) {
+            guint64 remain = self->file_len - self->file_at;
+            gsize want = (guint64)(count - at) < remain ? count - at : (gsize)remain;
+            ssize_t got;
+            do {
+                got = read(self->fd, out + at, want);
+            } while (got < 0 && errno == EINTR);
+            if (got < 0) {
+                g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+                            "Could not read upload file: %s", g_strerror(errno));
+                return -1;
+            }
+            if (got == 0) {
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT,
+                                    "Upload file changed while sending.");
+                return -1;
+            }
+            self->file_at += (guint64)got;
+            at += (gsize)got;
+            continue;
+        }
+        if (self->tail_at < self->tail_len) {
+            gsize take = MIN(count - at, self->tail_len - self->tail_at);
+            memcpy(out + at, self->tail + self->tail_at, take);
+            self->tail_at += take;
+            at += take;
+            continue;
+        }
+        break;
+    }
+    return (gssize)at;
+}
+
+static gboolean lh_upload_stream_close(GInputStream *stream, GCancellable *cancellable,
+                                       GError **error) {
+    (void)cancellable;
+    LhUploadStream *self = (LhUploadStream *)stream;
+    if (self->fd >= 0) {
+        int fd = self->fd;
+        self->fd = -1;
+        if (close(fd) != 0) {
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+                        "Could not close upload file: %s", g_strerror(errno));
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void lh_upload_stream_finalize(GObject *object) {
+    LhUploadStream *self = (LhUploadStream *)object;
+    if (self->fd >= 0) close(self->fd);
+    g_free(self->head);
+    g_free(self->tail);
+    G_OBJECT_CLASS(lh_upload_stream_parent_class)->finalize(object);
+}
+
+static void lh_upload_stream_class_init(LhUploadStreamClass *klass) {
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    GInputStreamClass *stream_class = G_INPUT_STREAM_CLASS(klass);
+    stream_class->read_fn = lh_upload_stream_read;
+    stream_class->close_fn = lh_upload_stream_close;
+    object_class->finalize = lh_upload_stream_finalize;
+}
+
+static LhUploadStream *lh_upload_stream_new(const uint8_t *head, size_t head_len,
+                                            int fd, uint64_t file_len,
+                                            const uint8_t *tail, size_t tail_len) {
+    LhUploadStream *self = g_object_new(lh_upload_stream_get_type(), NULL);
+    if (head_len > 0) {
+        self->head = g_malloc(head_len);
+        memcpy(self->head, head, head_len);
+        self->head_len = head_len;
+    }
+    if (tail_len > 0) {
+        self->tail = g_malloc(tail_len);
+        memcpy(self->tail, tail, tail_len);
+        self->tail_len = tail_len;
+    }
+    self->fd = fd;
+    self->file_len = file_len;
+    return self;
+}
+
+// Streamed upload body: prefix + regular file + tail. Returns -6 when the
+// file cannot be opened or no longer matches the stat size before sending.
+int lh_http_request_file(const uint8_t *method, size_t method_len,
+                         const uint8_t *url, size_t url_len,
+                         const uint8_t *headers, size_t headers_len,
+                         const uint8_t *prefix, size_t prefix_len,
+                         const uint8_t *file_path, size_t file_path_len,
+                         uint64_t file_size,
+                         const uint8_t *tail, size_t tail_len,
+                         uint64_t timeout_ms, uint64_t max_body,
+                         uint8_t *resp_headers, size_t resp_headers_cap,
+                         uint8_t *resp_body, size_t resp_body_cap,
+                         uint64_t *meta, size_t meta_count) {
+    if (!file_path || file_path_len == 0 || file_path_len > 4096 ||
+        memchr(file_path, 0, file_path_len) != NULL ||
+        (prefix_len > 0 && !prefix) || prefix_len > 65536 ||
+        (tail_len > 0 && !tail) || tail_len > 65536 ||
+        !resp_body || meta_count != 4) {
+        return -5;
+    }
+    uint64_t total = (uint64_t)prefix_len;
+    if (file_size > (uint64_t)G_MAXSSIZE - total) return -5;
+    total += file_size;
+    if ((uint64_t)tail_len > (uint64_t)G_MAXSSIZE - total) return -5;
+    total += (uint64_t)tail_len;
+    if (total == 0) return -5;
+    char *path_s = g_strndup((const char *)file_path, file_path_len);
+    int fd = open(path_s, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    g_free(path_s);
+    if (fd < 0) return -6;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size != file_size) {
+        close(fd);
+        return -6;
+    }
+    LhUploadStream *upload = lh_upload_stream_new(prefix, prefix_len, fd, file_size,
+                                                  tail, tail_len);
+    if (!upload) {
+        close(fd);
+        return -5;
+    }
+    int rc = lh_http_execute(method, method_len, url, url_len, headers, headers_len,
+                             NULL, 0, G_INPUT_STREAM(upload), (gssize)total,
+                             timeout_ms, max_body, resp_headers, resp_headers_cap,
+                             resp_body, resp_body_cap, meta, meta_count);
+    g_object_unref(upload);
+    return rc;
 }
 
 typedef struct {

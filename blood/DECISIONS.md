@@ -508,9 +508,9 @@ or network; `--dry-run` works without it. Decline/EOF cancellation exits 0
 with JSON `{"cancelled":true}` or a friendly human message and never POSTs.
 Documented residuals: CLI-07-submit-confirm-json-stderr stays failing by
 design in the shared CLI suite because that case omits the opt-in flag; root
-`lh submit` remains unwired while `lh assignment submit` works; the reference
-has no upload-size cap while native refuses above 16,777,216 minus multipart
-overhead before POST; lookup 429 reference retries 1..4 GETs while native is
+`lh submit` remains unwired while `lh assignment submit` works; the native
+upload-size cap at that checkpoint (later resolved in the assignment upload
+streaming checkpoint); lookup 429 reference retries 1..4 GETs while native is
 one-shot; POST is never retried on either side.
 
 ## CREATE-01 quiz-create dry-run checkpoint
@@ -575,3 +575,33 @@ destination and manifest symlink/containment failures return the command-shaped
 JSON object with empty downloads and exit 1. DL-01..DL-05 pass the differential
 on fixture sha256
 `a60f7c7e812e714326341ce2d5f372b7706c9eb84e2a7333fb531bab7dbdbf85`.
+
+## Assignment upload streaming checkpoint
+
+Resolved the native-only upload-size cap. `lh assignment submit` no longer
+reads the whole file into memory or refuses files above 16,777,215 bytes;
+`blood/lh/submit.blood` stats the selected regular file after confirmation and
+passes the multipart prefix, resolved path and size, and footer to
+`lh.transport.http_send_file`. The thin C binding `lh_http_request_file`
+validates the opened descriptor (`O_NOFOLLOW`, regular file, exact stat size)
+before creating the request and exposes a small `GInputStream` that emits
+prefix bytes, file bytes in bounded reads, then footer bytes with the exact
+`Content-Length`; libsoup sends it without buffering the file in Blood or C.
+Response body capture stays capped at 16 MiB by `http_send_file`. On file
+open/stat/size mismatch the binding returns `-6` before any POST and submit
+emits the existing validation `Could not read file.`; existing `--yes` and
+`--allow-real-submission` gates, filename validation, and single-POST
+no-replay behavior are unchanged. Added `SUB-05-large-file-upload`
+(16,782,313-byte synthetic deterministic file) asserting both targets succeed
+with exact multipart bytes, exact Content-Length, one POST, no stderr,
+projected JSON file size, and native opt-in refusal before network. Full write
+differential 29/29 reference and 29/29 native (submission subset 17/17,
+150/158 assertions); download/sync differential 21/21 both targets rechecked
+after the shared C HTTP helper extraction. Fixture sha256
+`5ccc30796e1c86b8f2d0f6a68fe714774fb48c3433629a5b61eddfac3f8dffa0`; coverage
+remains 100 done / 59 not started / 159. Residual limits: response buffers for
+reads and submit responses remain capped at 16 MiB (not upload size); a local
+file changed during streaming after the pre-send fstat surfaces a transport
+network error and is not replayed; root `lh submit` remains unwired; other
+submit residuals (lookup 429 retry counts, CLI-07 opt-in test, status phrase
+edges, symlink session mismatch) are unchanged.
