@@ -186,7 +186,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  images  Download the current page's question images.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -6502,6 +6502,33 @@ pub fn snap_question_current(snap: SnapPage, qid: u64) -> Option<Vec<str>> {
     .Some(snap.questions[index].current.clone())
 }
 
+pub fn verify_patch_cursor(
+    course_id: u64,
+    quiz_id: u64,
+    patch: std.json.Value,
+) -> bool needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    match patch_learner_cursor(course_id, quiz_id, patch) {
+        .Ok => true,
+        .Failed => false,
+    }
+}
+
+pub fn verify_timer_clock_offset(headers: str, sent_ns: i64) -> f64 {
+    timer_clock_offset(headers, sent_ns)
+}
+
+pub fn verify_round_timer(value: LearnerTimer) -> LearnerTimer {
+    round_timer(value)
+}
+
+pub fn verify_login_redirect(location: str) -> bool {
+    page_login_redirect(location)
+}
+
 
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
@@ -6524,6 +6551,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if args.len() >= 3 && args[2] == "forget" {
         return lh.attempt_forget.run_forget(args)
+    }
+    if args.len() >= 3 && args[2] == "verify" {
+        return lh.attempt_verify.run(args, cfg)
     }
     if args.len() >= 3 && args[2] == "status" {
         return run_status(args, cfg)

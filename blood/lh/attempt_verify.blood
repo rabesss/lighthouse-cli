@@ -1,0 +1,1592 @@
+namespace lh.attempt_verify
+
+const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
+const NOT_OPEN_MESSAGE: str = "No attempt of this quiz is open in the CLI. Run attempt start."
+const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
+const START_NO_ID_MESSAGE: str = "The last quiz start could not be verified, and its attempt ID is unknown. If Brightspace offers Continue, run attempt start. Otherwise check the quiz in Brightspace before using attempt forget to allow a new graded attempt."
+const CHECKPOINT_UNREADABLE_MESSAGE: str = "The saved quiz attempt could not be read. No Brightspace request was sent. Keep the saved record and restore access to the original key before trying again."
+const CHECKPOINT_INVALID_MESSAGE: str = "The saved quiz attempt record is invalid. No Brightspace request was sent. Keep the saved record and check the attempt in Brightspace before taking further action."
+const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+const NOT_SUBMITTED_MESSAGE: str = "This attempt is still in progress, so it has not been submitted. Run attempt start to continue it."
+const AWAITING_SUBMIT_MESSAGE: str = "Time is up, and Brightspace has not submitted this attempt yet. Run attempt verify again in a minute."
+const UNKNOWN_MESSAGE: str = "Quiz submission could not be verified. Check the quiz's submissions before retrying."
+const RECEIPT_HEADING: str = "Your work has been saved and submitted"
+const PAGE_TIMEOUT_MS: u64 = 30000
+
+priv struct VerifyArgs {
+    course_id: u64
+    quiz_id: u64
+    json_output: bool
+}
+
+priv enum VerifyParse {
+    Help
+    Usage
+    Ok(VerifyArgs)
+}
+
+pub fn verify_help() -> str {
+    "Usage: lh student attempt verify COURSE_ID QUIZ_ID [OPTIONS]\n\n  Check that the attempt was submitted, from its receipt and the submissions list.\n\n  Settles a submission that could not be verified, or reports that the attempt\n  is still in progress, or, once its time ran out, still waiting for\n  Brightspace to submit it. Changes nothing on Brightspace.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+priv fn parse_verify_args(args: Vec<str>) -> VerifyParse {
+    let positionals = Vec.new<str>()
+    let json_output = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = match lh.attempt.parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let quiz_id = match lh.attempt.parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(VerifyArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        json_output: json_output,
+    })
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let parsed = match parse_verify_args(args.clone()) {
+        .Help => {
+            lh.attempt.emit_out(verify_help())
+            return 0
+        },
+        .Usage => return lh.attempt.usage_failure(
+            args,
+            3,
+            "lh student attempt verify COURSE_ID QUIZ_ID [OPTIONS]",
+            "lh student attempt verify",
+        ),
+        .Ok(value) => value,
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return lh.attempt.attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.BUSY_LOCK_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer lh.attempt.release_attempt_lock(lock_fd)
+    let cursor = match lh.attempt.load_learner_cursor(parsed.course_id, parsed.quiz_id) {
+        .Absent => return lh.attempt.attempt_failure(
+            "refused",
+            NOT_OPEN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Unreadable => return lh.attempt.attempt_failure(
+            "storage",
+            CHECKPOINT_UNREADABLE_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Malformed => return lh.attempt.attempt_failure(
+            "validation",
+            CHECKPOINT_INVALID_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Unsafe => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Ok(value) => value,
+    }
+    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+        .Ok(value) => value,
+        .Err(_) => return lh.attempt.attempt_failure(
+            "session_expired",
+            SESSION_EXPIRED_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let actor = match lh.attempt.page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+        .Ok(value) => value,
+        .Failure(code, message) => return lh.attempt.attempt_failure(
+            code,
+            message,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if actor != cursor.actor_id {
+        return lh.attempt.attempt_failure(
+            "refused",
+            OTHER_ACCOUNT_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if !cursor.has_attempt {
+        return lh.attempt.attempt_failure(
+            "refused",
+            START_NO_ID_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let frame_page: Option<u64> = if cursor.frame_page > 0 {
+        .Some(cursor.frame_page)
+    } else {
+        .None
+    }
+    match verify_submission(
+        lh.transport.clone_config(cfg.clone()),
+        api,
+        parsed.course_id,
+        parsed.quiz_id,
+        cursor.attempt_id,
+        frame_page,
+    ) {
+        .Submitted(receipt) => {
+            if cursor.status != "submitted" {
+                let patch = lh.attempt.obj()
+                patch.push("status", lh.attempt.strv("submitted".clone()))
+                patch.push("operation", .Null)
+                if !lh.attempt.verify_patch_cursor(parsed.course_id, parsed.quiz_id, patch.finish()) {
+                    return lh.attempt.attempt_failure(
+                        "storage",
+                        lh.attempt.STORE_ERROR_MESSAGE.clone(),
+                        parsed.json_output,
+                        .None,
+                    )
+                }
+            }
+            if parsed.json_output {
+                lh.attempt.emit_out("${lh.attempt.ok_envelope(receipt)}\n")
+            } else {
+                lh.attempt.emit_out("${std.json.encode_pretty(receipt)}\n")
+            }
+            0
+        },
+        .NotSubmitted => {
+            if !lh.attempt.timer_is_up(cursor.timer.clone()) {
+                return lh.attempt.attempt_failure(
+                    "refused",
+                    NOT_SUBMITTED_MESSAGE.clone(),
+                    parsed.json_output,
+                    .None,
+                )
+            }
+            match read_learner_timer(
+                lh.transport.clone_config(cfg.clone()),
+                api,
+                parsed.course_id,
+                parsed.quiz_id,
+                cursor.attempt_id,
+                frame_page,
+            ) {
+                .Expired => return lh.attempt.attempt_failure(
+                    "session_expired",
+                    SESSION_EXPIRED_MESSAGE.clone(),
+                    parsed.json_output,
+                    .None,
+                ),
+                .Failed => return lh.attempt.attempt_failure(
+                    "refused",
+                    AWAITING_SUBMIT_MESSAGE.clone(),
+                    parsed.json_output,
+                    .None,
+                ),
+                .Unenforced => {
+                    let patch = lh.attempt.obj()
+                    patch.push("timer", lh.attempt.stored_timer_value(.None))
+                    if !lh.attempt.verify_patch_cursor(parsed.course_id, parsed.quiz_id, patch.finish()) {
+                        return lh.attempt.attempt_failure(
+                            "storage",
+                            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+                            parsed.json_output,
+                            .None,
+                        )
+                    }
+                    return lh.attempt.attempt_failure(
+                        "refused",
+                        NOT_SUBMITTED_MESSAGE.clone(),
+                        parsed.json_output,
+                        .None,
+                    )
+                },
+                .Enforced(timer) => {
+                    let patch = lh.attempt.obj()
+                    patch.push("timer", lh.attempt.stored_timer_value(.Some(timer.clone())))
+                    if !lh.attempt.verify_patch_cursor(parsed.course_id, parsed.quiz_id, patch.finish()) {
+                        return lh.attempt.attempt_failure(
+                            "storage",
+                            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+                            parsed.json_output,
+                            .None,
+                        )
+                    }
+                    if lh.attempt.timer_is_up(.Some(timer)) {
+                        return lh.attempt.attempt_failure(
+                            "refused",
+                            AWAITING_SUBMIT_MESSAGE.clone(),
+                            parsed.json_output,
+                            .None,
+                        )
+                    }
+                    return lh.attempt.attempt_failure(
+                        "refused",
+                        NOT_SUBMITTED_MESSAGE.clone(),
+                        parsed.json_output,
+                        .None,
+                    )
+                },
+            }
+        },
+        .Expired => lh.attempt.attempt_failure(
+            "session_expired",
+            SESSION_EXPIRED_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Unknown => lh.attempt.attempt_failure(
+            "unknown_outcome",
+            UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+}
+
+priv enum SubmissionCheck {
+    Submitted(std.json.Value)
+    NotSubmitted
+    Unknown
+    Expired
+}
+
+priv fn verify_submission(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+    frame_page: Option<u64>,
+) -> SubmissionCheck needs { lh.native.Native } {
+    let listing_path = "/d2l/lms/quizzing/user/quiz_submissions.d2l?ou=${course_id}&qi=${quiz_id}"
+    let listing_headers = lh.attempt.document_headers("".clone(), true)
+    let listing_body = match lh.attempt.fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        listing_path,
+        listing_headers,
+    ) {
+        .Ok(value) => value,
+        .Expired => return .Expired,
+        .Failure(_, _) => return .Unknown,
+    }
+    let listing_html = std.text.from_utf8_lossy(listing_body)
+    let listing_lower = std.text.ascii_lower_str(listing_html.clone())
+    let row = match find_attempt_row(
+        listing_html.clone(),
+        listing_lower,
+        course_id,
+        quiz_id,
+        attempt_id,
+    ) {
+        .Found(value) => value,
+        .Unknown => return .Unknown,
+    }
+    let row_collapsed = collapse_text(row.row_text.clone())
+    let row_folded = std.text.lower(row_collapsed)
+    if row_folded.contains("in progress") {
+        return .NotSubmitted
+    }
+    let number_opt = parse_attempt_number(row.link_text.clone())
+    let receipt_referer = match frame_page {
+        .Some(page) => attempt_frame_route(course_id, quiz_id, attempt_id, page),
+        .None => "".clone(),
+    }
+    let receipt_headers = lh.attempt.document_headers(receipt_referer, true)
+    let receipt_path = "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?qi=${quiz_id}&ai=${attempt_id}&isInPopup=0&isTimeUp=0&isprv=0&dnb=0&cfql=0&cft=&fromQB=0&d2l_body_type=1&ou=${course_id}"
+    let receipt_body = match lh.attempt.fetch_page_detail(
+        lh.transport.clone_config(cfg),
+        api,
+        receipt_path,
+        receipt_headers,
+    ) {
+        .Ok(value) => value,
+        .Expired => return .Expired,
+        .Failure(_, _) => return .Unknown,
+    }
+    let number = match number_opt {
+        .Some(value) => value,
+        .None => return .Unknown,
+    }
+    let receipt_html = std.text.from_utf8_lossy(receipt_body)
+    let receipt_lower = std.text.ascii_lower_str(receipt_html.clone())
+    if !receipt_has_heading(receipt_html.clone(), receipt_lower.clone()) {
+        return .Unknown
+    }
+    let visible = std.text.lower(element_text(
+        receipt_html.clone(),
+        receipt_lower.clone(),
+        0,
+        receipt_html.len(),
+    ))
+    if visible.contains("still in progress") {
+        return .Unknown
+    }
+    let raw_cell = match row_grade_cell(
+        listing_html.clone(),
+        std.text.ascii_lower_str(listing_html.clone()),
+        row.row_start,
+        row.row_end,
+        row.row_in_template,
+    ) {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let cell = collapse_text(raw_cell)
+    let score_pair = parse_score_cell(cell.clone())
+    let percent_raw = percent_value(cell.clone())
+    let doc = lh.attempt.obj()
+    doc.push("mode", lh.attempt.strv("learner".clone()))
+    doc.push("course_id", lh.attempt.uintv(course_id))
+    doc.push("quiz_id", lh.attempt.uintv(quiz_id))
+    doc.push("attempt_id", lh.attempt.uintv(attempt_id))
+    doc.push("submitted", lh.attempt.boolv(true))
+    doc.push("attempt_number", lh.attempt.uintv(number))
+    match score_pair {
+        .Some(pair) => {
+            let score = try {
+                std.num.parse_f64(pair.score.clone())?
+            } catch {
+                _ => 0.0,
+            }
+            let out_of = try {
+                std.num.parse_f64(pair.out_of.clone())?
+            } catch {
+                _ => 0.0,
+            }
+            doc.push("score", std.json.Value.from_f64(score))
+            doc.push("out_of", std.json.Value.from_f64(out_of))
+        },
+        .None => {
+            doc.push("score", .Null)
+            doc.push("out_of", .Null)
+        },
+    }
+    match percent_raw {
+        .Some(text) => {
+            let normalized = std.text.replace(text, ",".clone(), ".".clone())
+            let value = try {
+                std.num.parse_f64(normalized)?
+            } catch {
+                _ => 0.0,
+            }
+            doc.push("percent", std.json.Value.from_f64(value))
+        },
+        .None => doc.push("percent", .Null),
+    }
+    .Submitted(doc.finish())
+}
+
+priv enum TimerRead {
+    Enforced(lh.attempt.LearnerTimer)
+    Unenforced
+    Expired
+    Failed
+}
+
+priv struct TimerFetchOk {
+    body: Vec<u8>
+    headers: str
+    sent_ns: i64
+}
+
+priv enum TimerHttp {
+    Ok(TimerFetchOk)
+    Expired
+    Failed
+}
+
+priv fn attempt_frame_route(course_id: u64, quiz_id: u64, attempt_id: u64, page: u64) -> str {
+    "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?qi=${quiz_id}&ai=${attempt_id}&isprv=&dnb=0&drc=&pg=${page}&cfql=0&rldbsv=1&fromQB=0&cft=&d2l_body_type=1&ou=${course_id}"
+}
+
+priv fn timer_route(course_id: u64, quiz_id: u64, attempt_id: u64) -> str {
+    "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l?ou=${course_id}&isprv=&impcf=&qi=${quiz_id}&ai=${attempt_id}&dnb=0&cfql=0&fromQB=0&cft=&d2l_body_type=3"
+}
+
+priv fn fetch_timer_page(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    path: str,
+    headers: str,
+) -> TimerHttp needs { lh.native.Native, std.sys.Clock } {
+    let sent_ns = std.sys.Clock.wall().ns
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let empty = Vec.new<u8>()
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "GET",
+        lh.transport.lighthouse_origin(),
+        path,
+        cookie,
+        headers,
+        empty,
+        PAGE_TIMEOUT_MS,
+        lh.attempt.SUMMARY_MAX_BYTES,
+    )
+    match response {
+        .Err(_) => .Failed,
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 200 {
+                return .Ok(TimerFetchOk {
+                    body: resp.body,
+                    headers: resp.headers,
+                    sent_ns: sent_ns,
+                })
+            }
+            if status == 401 {
+                return .Expired
+            }
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                let location = lh.api.header_value(resp.headers.clone(), "location".clone())
+                if lh.attempt.verify_login_redirect(location) {
+                    return .Expired
+                }
+                return .Failed
+            }
+            .Failed
+        },
+    }
+}
+
+priv fn read_learner_timer(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+    frame_page: Option<u64>,
+) -> TimerRead needs { lh.native.Native, std.sys.Clock } {
+    let referer = match frame_page {
+        .Some(page) => attempt_frame_route(course_id, quiz_id, attempt_id, page),
+        .None => "".clone(),
+    }
+    let headers = lh.attempt.document_headers(referer, true)
+    let path = timer_route(course_id, quiz_id, attempt_id)
+    let fetched = match fetch_timer_page(
+        lh.transport.clone_config(cfg),
+        api,
+        path,
+        headers,
+    ) {
+        .Ok(value) => value,
+        .Expired => return .Expired,
+        .Failed => return .Failed,
+    }
+    let offset = lh.attempt.verify_timer_clock_offset(fetched.headers.clone(), fetched.sent_ns)
+    let now_ns = std.sys.Clock.wall().ns
+    let now = now_ns.to_f64() / 1000000000.0 + offset
+    match lh.attempt.parse_timer(
+        fetched.body,
+        quiz_id,
+        attempt_id,
+        offset,
+        now,
+    ) {
+        .Enforced(value) => .Enforced(lh.attempt.verify_round_timer(value)),
+        .Unenforced => .Unenforced,
+        .Invalid => .Failed,
+    }
+}
+
+priv struct ParsedTag {
+    name: str
+    is_close: bool
+    self_closing: bool
+    tag_start: u64
+    next_pos: u64
+    attr_start: u64
+    attr_end: u64
+}
+
+priv enum MarkupStep {
+    Tag(ParsedTag)
+    Skip(u64)
+    Invalid
+}
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+priv struct RowRec {
+    inner_start: u64
+    inner_end: u64
+    in_template: bool
+}
+
+priv struct AnchorRec {
+    href: str
+    has_href: bool
+    inner_start: u64
+    inner_end: u64
+    has_row: bool
+    row_idx: u64
+    in_template: bool
+}
+
+priv struct RowData {
+    link_text: str
+    row_text: str
+    row_in_template: bool
+    row_start: u64
+    row_end: u64
+}
+
+priv enum RowResult {
+    Found(RowData)
+    Unknown
+}
+
+priv struct ScorePair {
+    score: str
+    out_of: str
+}
+
+priv fn find_opt(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() {
+        return .None
+    }
+    try {
+        .Some(std.text.find_from(text, needle, from)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn is_tag_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 || c == 11
+}
+
+priv fn slice_equals(text: str, start: u64, expected: str) -> bool {
+    let width = expected.len()
+    if start > text.len() || text.len() - start < width {
+        return false
+    }
+    let part = text[start..start + width].clone()
+    part == expected
+}
+
+priv fn tag_end(html: str, start: u64) -> Option<u64> {
+    let q: u8 = 0
+    let i = start
+    while i < html.len() {
+        let c = html.byte(i)
+        if q != 0 {
+            if c == q {
+                q = 0
+            }
+        } else if c == '\'' || c == '"' {
+            q = c
+        } else if c == '>' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn step_tag(html: str, lower: str, pos: u64) -> MarkupStep {
+    if pos + 1 >= html.len() {
+        return .Invalid
+    }
+    if slice_equals(html.clone(), pos, "<!--".clone()) {
+        match find_opt(html.clone(), "-->".clone(), pos + 4) {
+            .Some(end) => return .Skip(end + 3),
+            .None => return .Skip(html.len()),
+        }
+    }
+    let second = html.byte(pos + 1)
+    if second == '!' || second == '?' {
+        match find_opt(html.clone(), ">".clone(), pos + 2) {
+            .Some(end) => return .Skip(end + 1),
+            .None => return .Skip(html.len()),
+        }
+    }
+    let j = pos + 1
+    let is_close = false
+    if j < html.len() && html.byte(j) == '/' {
+        is_close = true
+        j += 1
+    }
+    if j >= html.len() {
+        return .Invalid
+    }
+    let first = html.byte(j)
+    let is_letter = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+    if !is_letter {
+        return .Invalid
+    }
+    let name_start = j
+    while j < html.len() {
+        let c = html.byte(j)
+        if is_tag_space(c) || c == '/' || c == '>' {
+            break
+        }
+        j += 1
+    }
+    let raw_name = html[name_start..j]
+    let name = std.text.ascii_lower_str(raw_name.clone())
+    let gt = match tag_end(html.clone(), j) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let self_closing = false
+    let k = gt
+    while k > j {
+        let c = html.byte(k - 1)
+        if is_tag_space(c) {
+            k -= 1
+            continue
+        }
+        if c == '/' {
+            self_closing = true
+        }
+        break
+    }
+    .Tag(ParsedTag {
+        name: name,
+        is_close: is_close,
+        self_closing: self_closing,
+        tag_start: pos,
+        next_pos: gt + 1,
+        attr_start: j,
+        attr_end: gt,
+    })
+}
+
+priv fn skip_raw_close_end(html: str, lower: str, name: str, from: u64) -> u64 {
+    let needle = "</$name"
+    let at = from
+    while at < lower.len() {
+        let hit = match find_opt(lower.clone(), needle.clone(), at) {
+            .Some(value) => value,
+            .None => return html.len(),
+        }
+        let after = hit + needle.len()
+        if after >= lower.len() {
+            return html.len()
+        }
+        let c = lower.byte(after)
+        if c == '>' || c == '/' || is_tag_space(c) {
+            match find_opt(html.clone(), ">".clone(), after) {
+                .Some(gt) => return gt + 1,
+                .None => return html.len(),
+            }
+        }
+        at = hit + 1
+    }
+    html.len()
+}
+
+priv fn advance_after_open(html: str, lower: str, tag: ParsedTag) -> u64 {
+    if tag.is_close || tag.self_closing {
+        return tag.next_pos
+    }
+    if tag.name == "script" || tag.name == "style" {
+        return skip_raw_close_end(html, lower, tag.name.clone(), tag.next_pos)
+    }
+    tag.next_pos
+}
+
+priv fn matching_close_start(
+    html: str,
+    lower: str,
+    name: str,
+    from: u64,
+    end: u64,
+) -> Option<u64> {
+    let depth: u64 = 1
+    let i = from
+    while i < end && i < html.len() {
+        let hit = match find_opt(html.clone(), "<".clone(), i) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if hit >= end || hit >= html.len() {
+            return .None
+        }
+        match step_tag(html.clone(), lower.clone(), hit) {
+            .Invalid => {
+                i = hit + 1
+                continue
+            },
+            .Skip(next) => {
+                i = next
+                continue
+            },
+            .Tag(tag) => {
+                if tag.is_close && tag.name == name {
+                    if depth == 1 {
+                        return .Some(tag.tag_start)
+                    }
+                    depth -= 1
+                    i = tag.next_pos
+                } else if !tag.is_close && tag.name == name && !tag.self_closing {
+                    depth += 1
+                    i = tag.next_pos
+                } else {
+                    i = advance_after_open(html.clone(), lower.clone(), tag.clone())
+                }
+                if i > end {
+                    i = end
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn skip_element(html: str, lower: str, tag: ParsedTag) -> u64 {
+    if tag.name == "script" || tag.name == "style" {
+        return skip_raw_close_end(html, lower, tag.name.clone(), tag.next_pos)
+    }
+    if tag.name == "template" {
+        match matching_close_start(
+            html.clone(),
+            lower.clone(),
+            "template".clone(),
+            tag.next_pos,
+            html.len(),
+        ) {
+            .Some(close_start) => match step_tag(html.clone(), lower.clone(), close_start) {
+                .Tag(close_tag) => return close_tag.next_pos,
+                _ => return html.len(),
+            },
+            .None => return html.len(),
+        }
+    }
+    tag.next_pos
+}
+
+priv fn trim_ws(text: str) -> str {
+    let out = ""
+    let started = false
+    let end: u64 = 0
+    for c in text.chars() {
+        if !started {
+            if std.text.is_whitespace(c) {
+                continue
+            }
+            started = true
+        }
+        std.text.push_char(mut out, c)
+        if !std.text.is_whitespace(c) {
+            end = out.len()
+        }
+    }
+    out[..end].clone()
+}
+
+priv fn append_text(mut out: str, raw: str) {
+    let piece = trim_ws(lh.display.html_unescape(raw))
+    if !piece.is_empty() {
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(piece)
+    }
+}
+
+priv fn collapse_text(text: str) -> str {
+    let out = ""
+    let pending = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if !out.is_empty() {
+                pending = true
+            }
+        } else {
+            if pending {
+                out.push(" ")
+                pending = false
+            }
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn element_text(html: str, lower: str, start: u64, end: u64) -> str {
+    let out = ""
+    let pending = ""
+    let i = start
+    let limit = if end <= html.len() { end } else { html.len() }
+    while i < limit {
+        let hit = match find_opt(html.clone(), "<".clone(), i) {
+            .Some(value) => value,
+            .None => limit,
+        }
+        if hit >= limit {
+            pending.push(html[i..limit].clone())
+            i = limit
+            break
+        }
+        if hit > i {
+            pending.push(html[i..hit].clone())
+        }
+        match step_tag(html.clone(), lower.clone(), hit) {
+            .Invalid => {
+                pending.push("<")
+                i = hit + 1
+                continue
+            },
+            .Skip(next) => {
+                append_text(mut out, pending.clone())
+                pending = ""
+                i = next
+                if i > limit {
+                    i = limit
+                }
+                continue
+            },
+            .Tag(tag) => {
+                append_text(mut out, pending.clone())
+                pending = ""
+                let is_excluded = !tag.is_close && !tag.self_closing &&
+                    (tag.name == "script" || tag.name == "style" || tag.name == "template")
+                if is_excluded {
+                    i = skip_element(html.clone(), lower.clone(), tag)
+                } else {
+                    i = tag.next_pos
+                }
+                if i > limit {
+                    i = limit
+                }
+            },
+        }
+    }
+    append_text(mut out, pending)
+    out
+}
+
+priv fn parse_tag_attrs(html: str, start: u64, end: u64) -> Vec<HtmlAttr> {
+    let attrs = Vec.new<HtmlAttr>()
+    let i = start
+    while i < end {
+        while i < end && is_tag_space(html.byte(i)) {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let c = html.byte(i)
+        if c == '/' || c == '>' {
+            i += 1
+            continue
+        }
+        let name_start = i
+        while i < end {
+            let ch = html.byte(i)
+            if is_tag_space(ch) || ch == '=' || ch == '/' || ch == '>' {
+                break
+            }
+            i += 1
+        }
+        if name_start == i {
+            i += 1
+            continue
+        }
+        let raw_name = "${html[name_start..i]}"
+        let name = std.text.ascii_lower_str(raw_name).clone()
+        while i < end && is_tag_space(html.byte(i)) {
+            i += 1
+        }
+        let value = ""
+        if i < end && html.byte(i) == '=' {
+            i += 1
+            while i < end && is_tag_space(html.byte(i)) {
+                i += 1
+            }
+            if i < end && (html.byte(i) == '\'' || html.byte(i) == '"') {
+                let q = html.byte(i)
+                i += 1
+                let val_start = i
+                while i < end && html.byte(i) != q {
+                    i += 1
+                }
+                value = lh.display.html_unescape(html[val_start..i].clone())
+                if i < end {
+                    i += 1
+                }
+            } else {
+                let val_start = i
+                while i < end {
+                    let ch = html.byte(i)
+                    if is_tag_space(ch) || ch == '>' {
+                        break
+                    }
+                    i += 1
+                }
+                value = lh.display.html_unescape(html[val_start..i].clone())
+            }
+        }
+        attrs.push(HtmlAttr { name: name, value: value })
+    }
+    attrs
+}
+
+priv fn attr_value(attrs: Vec<HtmlAttr>, want: str) -> Option<str> {
+    for field in attrs {
+        if field.name == want {
+            return .Some(field.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn class_value_has(value: str, wanted: str) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= value.len() {
+        let at_end = i == value.len()
+        let sep = at_end || is_tag_space(value.byte(i))
+        if sep {
+            if i > start {
+                if value[start..i] == wanted {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn attrs_class_has(attrs: Vec<HtmlAttr>, wanted: str) -> bool {
+    for field in attrs {
+        if field.name == "class" && class_value_has(field.value.clone(), wanted.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_attempt_row(
+    html: str,
+    lower: str,
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+) -> RowResult {
+    let rows = Vec.new<RowRec>()
+    let row_stack = Vec.new<u64>()
+    let anchors = Vec.new<AnchorRec>()
+    let anchor_stack = Vec.new<u64>()
+    let template_depth: u64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        let hit = match find_opt(html.clone(), "<".clone(), i) {
+            .Some(value) => value,
+            .None => break,
+        }
+        match step_tag(html.clone(), lower.clone(), hit) {
+            .Invalid => {
+                i = hit + 1
+                continue
+            },
+            .Skip(next) => {
+                i = next
+                continue
+            },
+            .Tag(tag) => {
+                if tag.is_close && tag.name == "template" {
+                    if template_depth > 0 {
+                        template_depth -= 1
+                    }
+                    i = tag.next_pos
+                    continue
+                }
+                if !tag.is_close && tag.name == "template" && !tag.self_closing {
+                    template_depth += 1
+                    i = tag.next_pos
+                    continue
+                }
+                if !tag.is_close {
+                    if tag.name == "tr" && !tag.self_closing {
+                        let idx = rows.len()
+                        rows.push(RowRec {
+                            inner_start: tag.next_pos,
+                            inner_end: html.len(),
+                            in_template: template_depth > 0,
+                        })
+                        row_stack.push(idx)
+                    } else if tag.name == "a" {
+                        let attrs = parse_tag_attrs(html.clone(), tag.attr_start, tag.attr_end)
+                        let href_opt = attr_value(attrs, "href".clone())
+                        let has_href = match href_opt.clone() {
+                            .Some(_) => true,
+                            .None => false,
+                        }
+                        let href = match href_opt {
+                            .Some(value) => value,
+                            .None => "".clone(),
+                        }
+                        let has_row = row_stack.len() > 0
+                        let row_idx: u64 = if has_row {
+                            row_stack.get(row_stack.len() - 1) ?? 0
+                        } else {
+                            0
+                        }
+                        let idx = anchors.len()
+                        if tag.self_closing {
+                            anchors.push(AnchorRec {
+                                href: href,
+                                has_href: has_href,
+                                inner_start: tag.next_pos,
+                                inner_end: tag.next_pos,
+                                has_row: has_row,
+                                row_idx: row_idx,
+                                in_template: template_depth > 0,
+                            })
+                        } else {
+                            anchors.push(AnchorRec {
+                                href: href,
+                                has_href: has_href,
+                                inner_start: tag.next_pos,
+                                inner_end: html.len(),
+                                has_row: has_row,
+                                row_idx: row_idx,
+                                in_template: template_depth > 0,
+                            })
+                            anchor_stack.push(idx)
+                        }
+                    }
+                    i = advance_after_open(html.clone(), lower.clone(), tag)
+                    continue
+                }
+                if tag.name == "tr" {
+                    if row_stack.len() > 0 {
+                        let idx = row_stack.pop() ?? 0
+                        rows[idx].inner_end = tag.tag_start
+                    }
+                } else if tag.name == "a" {
+                    if anchor_stack.len() > 0 {
+                        let idx = anchor_stack.pop() ?? 0
+                        anchors[idx].inner_end = tag.tag_start
+                    }
+                }
+                i = tag.next_pos
+            },
+        }
+    }
+    let found_count: u64 = 0
+    let chosen_idx: u64 = 0
+    let ai: u64 = 0
+    while ai < anchors.len() {
+        let anchor = anchors.get(ai) ?? return .Unknown
+        if anchor.has_href && href_matches(anchor.href.clone(), course_id, quiz_id, attempt_id) {
+            found_count += 1
+            chosen_idx = ai
+        }
+        ai += 1
+    }
+    if found_count != 1 {
+        return .Unknown
+    }
+    let chosen = anchors.get(chosen_idx) ?? return .Unknown
+    if !chosen.has_row {
+        return .Unknown
+    }
+    let row = rows.get(chosen.row_idx) ?? return .Unknown
+    let link_text = if chosen.in_template {
+        "".clone()
+    } else {
+        element_text(html.clone(), lower.clone(), chosen.inner_start, chosen.inner_end)
+    }
+    let row_text = if row.in_template {
+        "".clone()
+    } else {
+        element_text(html.clone(), lower.clone(), row.inner_start, row.inner_end)
+    }
+    .Found(RowData {
+        link_text: link_text,
+        row_text: row_text,
+        row_in_template: row.in_template,
+        row_start: row.inner_start,
+        row_end: row.inner_end,
+    })
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+priv fn percent_decode_query(text: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '+' {
+            out.push(32)
+            i += 1
+            continue
+        }
+        if b == '%' && i + 2 < text.len() {
+            let hi = hex_digit(text.byte(i + 1))
+            let lo = hex_digit(text.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push((h << 4) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn href_matches(href: str, course_id: u64, quiz_id: u64, attempt_id: u64) -> bool {
+    let hash_at = href.find("#") ?? href.len()
+    let no_frag = if hash_at < href.len() {
+        href[..hash_at].clone()
+    } else {
+        href.clone()
+    }
+    let qpos = no_frag.find("?") ?? no_frag.len()
+    let path = no_frag[..qpos].clone()
+    if !path.ends_with("/quiz_submissions_attempt.d2l") {
+        return false
+    }
+    let query = if qpos < no_frag.len() {
+        no_frag[qpos + 1..].clone()
+    } else {
+        "".clone()
+    }
+    let ai_count: u64 = 0
+    let ai_value = ""
+    let qi_count: u64 = 0
+    let qi_value = ""
+    let ou_count: u64 = 0
+    let ou_value = ""
+    if !query.is_empty() {
+        for pair in query.split("&") {
+            if pair.is_empty() {
+                continue
+            }
+            let eq = pair.find("=") ?? pair.len()
+            let raw_key = pair[..eq].clone()
+            let raw_value = if eq < pair.len() {
+                pair[eq + 1..].clone()
+            } else {
+                "".clone()
+            }
+            let key = percent_decode_query(raw_key)
+            let value = percent_decode_query(raw_value)
+            if key == "ai" {
+                ai_count += 1
+                ai_value = value.clone()
+            } else if key == "qi" {
+                qi_count += 1
+                qi_value = value.clone()
+            } else if key == "ou" {
+                ou_count += 1
+                ou_value = value.clone()
+            }
+        }
+    }
+    ai_count == 1 && ai_value == "${attempt_id}" &&
+        qi_count == 1 && qi_value == "${quiz_id}" &&
+        ou_count == 1 && ou_value == "${course_id}"
+}
+
+priv fn parse_attempt_number(text: str) -> Option<u64> {
+    if !text.starts_with("Attempt ") {
+        return .None
+    }
+    let digits = text[8..].clone()
+    if digits.len() < 1 || digits.len() > 6 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(digits) ?? return .None
+    .Some(value)
+}
+
+priv fn receipt_has_heading(html: str, lower: str) -> bool {
+    let template_depth: u64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        let hit = match find_opt(html.clone(), "<".clone(), i) {
+            .Some(value) => value,
+            .None => break,
+        }
+        match step_tag(html.clone(), lower.clone(), hit) {
+            .Invalid => {
+                i = hit + 1
+                continue
+            },
+            .Skip(next) => {
+                i = next
+                continue
+            },
+            .Tag(tag) => {
+                if tag.is_close && tag.name == "template" {
+                    if template_depth > 0 {
+                        template_depth -= 1
+                    }
+                    i = tag.next_pos
+                    continue
+                }
+                if !tag.is_close && tag.name == "template" && !tag.self_closing {
+                    template_depth += 1
+                    i = tag.next_pos
+                    continue
+                }
+                if !tag.is_close && tag.name == "h2" && !tag.self_closing {
+                    let close_start = match matching_close_start(
+                        html.clone(),
+                        lower.clone(),
+                        "h2".clone(),
+                        tag.next_pos,
+                        html.len(),
+                    ) {
+                        .Some(value) => value,
+                        .None => html.len(),
+                    }
+                    let text = if template_depth > 0 {
+                        "".clone()
+                    } else {
+                        element_text(html.clone(), lower.clone(), tag.next_pos, close_start)
+                    }
+                    if text == RECEIPT_HEADING {
+                        return true
+                    }
+                    i = advance_after_open(html.clone(), lower.clone(), tag)
+                    continue
+                }
+                i = advance_after_open(html.clone(), lower.clone(), tag)
+            },
+        }
+    }
+    false
+}
+
+priv fn row_grade_cell(
+    html: str,
+    lower: str,
+    row_start: u64,
+    row_end: u64,
+    row_in_template: bool,
+) -> Option<str> {
+    let template_depth: u64 = 0
+    let i = row_start
+    let limit = if row_end <= html.len() { row_end } else { html.len() }
+    while i < limit {
+        let hit = match find_opt(html.clone(), "<".clone(), i) {
+            .Some(value) => value,
+            .None => break,
+        }
+        if hit >= limit {
+            break
+        }
+        match step_tag(html.clone(), lower.clone(), hit) {
+            .Invalid => {
+                i = hit + 1
+                continue
+            },
+            .Skip(next) => {
+                i = next
+                continue
+            },
+            .Tag(tag) => {
+                if tag.is_close && tag.name == "template" {
+                    if template_depth > 0 {
+                        template_depth -= 1
+                    }
+                    i = tag.next_pos
+                    continue
+                }
+                if !tag.is_close && tag.name == "template" && !tag.self_closing {
+                    template_depth += 1
+                    i = tag.next_pos
+                    continue
+                }
+                if !tag.is_close && tag.name == "td" {
+                    let attrs = parse_tag_attrs(html.clone(), tag.attr_start, tag.attr_end)
+                    if attrs_class_has(attrs, "d_gn".clone()) {
+                        if row_in_template || template_depth > 0 {
+                            return .Some("".clone())
+                        }
+                        let close_start = match matching_close_start(
+                            html.clone(),
+                            lower.clone(),
+                            "td".clone(),
+                            tag.next_pos,
+                            limit,
+                        ) {
+                            .Some(value) => value,
+                            .None => limit,
+                        }
+                        return .Some(element_text(
+                            html.clone(),
+                            lower.clone(),
+                            tag.next_pos,
+                            close_start,
+                        ))
+                    }
+                }
+                i = advance_after_open(html.clone(), lower.clone(), tag)
+            },
+        }
+    }
+    .None
+}
+
+priv fn parse_score_cell(cell: str) -> Option<ScorePair> {
+    let i: u64 = 0
+    let first_start = i
+    let digits: u64 = 0
+    while i < cell.len() {
+        let c = cell.byte(i)
+        if c < '0' || c > '9' {
+            break
+        }
+        digits += 1
+        i += 1
+    }
+    if digits < 1 || digits > 9 {
+        return .None
+    }
+    if i < cell.len() && cell.byte(i) == '.' {
+        i += 1
+        let frac: u64 = 0
+        while i < cell.len() {
+            let c = cell.byte(i)
+            if c < '0' || c > '9' {
+                break
+            }
+            frac += 1
+            i += 1
+        }
+        if frac < 1 || frac > 4 {
+            return .None
+        }
+    }
+    let first_end = i
+    if !slice_equals(cell.clone(), i, " / ".clone()) {
+        return .None
+    }
+    i += 3
+    let second_start = i
+    digits = 0
+    while i < cell.len() {
+        let c = cell.byte(i)
+        if c < '0' || c > '9' {
+            break
+        }
+        digits += 1
+        i += 1
+    }
+    if digits < 1 || digits > 9 {
+        return .None
+    }
+    if i < cell.len() && cell.byte(i) == '.' {
+        i += 1
+        let frac: u64 = 0
+        while i < cell.len() {
+            let c = cell.byte(i)
+            if c < '0' || c > '9' {
+                break
+            }
+            frac += 1
+            i += 1
+        }
+        if frac < 1 || frac > 4 {
+            return .None
+        }
+    }
+    if i < cell.len() && cell.byte(i) != ' ' {
+        return .None
+    }
+    let second_end = i
+    .Some(ScorePair {
+        score: cell[first_start..first_end].clone(),
+        out_of: cell[second_start..second_end].clone(),
+    })
+}
+
+priv fn is_percent_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || c == '.' || c == ','
+}
+
+priv fn valid_percent_number(cell: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i = start
+    let digits: u64 = 0
+    while i < end && cell.byte(i) >= '0' && cell.byte(i) <= '9' {
+        digits += 1
+        i += 1
+    }
+    if digits < 1 || digits > 4 {
+        return false
+    }
+    if i < end && (cell.byte(i) == '.' || cell.byte(i) == ',') {
+        i += 1
+        let frac: u64 = 0
+        while i < end && cell.byte(i) >= '0' && cell.byte(i) <= '9' {
+            frac += 1
+            i += 1
+        }
+        if frac < 1 || frac > 4 {
+            return false
+        }
+    }
+    i == end
+}
+
+priv fn valid_percent_prefix(cell: str, end: u64) -> bool {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < end && is_percent_char(cell.byte(i)) {
+        count += 1
+        i += 1
+    }
+    if count > 15 {
+        return false
+    }
+    if i < end && cell.byte(i) == ' ' {
+        i += 1
+    }
+    if i >= end || cell.byte(i) != '/' {
+        return false
+    }
+    i += 1
+    if i < end && cell.byte(i) == ' ' {
+        i += 1
+    }
+    count = 0
+    while i < end && is_percent_char(cell.byte(i)) {
+        count += 1
+        i += 1
+    }
+    if count > 15 {
+        return false
+    }
+    i == end
+}
+
+priv fn percent_value(cell: str) -> Option<str> {
+    if !cell.ends_with(" %") {
+        return .None
+    }
+    let end = cell.len() - 2
+    if valid_percent_number(cell.clone(), 0, end) {
+        return .Some(cell[0..end].clone())
+    }
+    let at: u64 = 0
+    while at < end {
+        let hit = match find_opt(cell.clone(), " - ".clone(), at) {
+            .Some(value) => value,
+            .None => break,
+        }
+        let start = hit + 3
+        if start <= end &&
+           valid_percent_number(cell.clone(), start, end) &&
+           valid_percent_prefix(cell.clone(), hit) {
+            return .Some(cell[start..end].clone())
+        }
+        at = hit + 1
+    }
+    .None
+}

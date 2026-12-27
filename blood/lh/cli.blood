@@ -198,6 +198,7 @@ priv fn collection_leaf_help(group: str) -> str {
 priv fn attempt_leaf_help(action: str) -> str {
     if action == "start" { return lh.attempt.start_help() }
     if action == "status" { return lh.attempt.status_help() }
+    if action == "verify" { return lh.attempt_verify.verify_help() }
     let usage = "lh student attempt [OPTIONS] COMMAND [ARGS]..."
     if action == "page" { usage = "lh student attempt page COURSE_ID QUIZ_ID [--json]" }
     if action == "answer" { usage = "lh student attempt answer COURSE_ID QUIZ_ID [OPTIONS]" }
