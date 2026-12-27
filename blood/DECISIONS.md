@@ -510,8 +510,9 @@ Documented residuals: CLI-07-submit-confirm-json-stderr stays failing by
 design in the shared CLI suite because that case omits the opt-in flag; root
 `lh submit` remains unwired while `lh assignment submit` works; the native
 upload-size cap at that checkpoint (later resolved in the assignment upload
-streaming checkpoint); lookup 429 reference retries 1..4 GETs while native is
-one-shot; POST is never retried on either side.
+streaming checkpoint); the lookup 429 retry-count gap at that checkpoint
+(later resolved in the submission lookup 429 retry checkpoint); POST is never
+retried on either side.
 
 ## CREATE-01 quiz-create dry-run checkpoint
 
@@ -592,7 +593,7 @@ open/stat/size mismatch the binding returns `-6` before any POST and submit
 emits the existing validation `Could not read file.`; existing `--yes` and
 `--allow-real-submission` gates, filename validation, and single-POST
 no-replay behavior are unchanged. Added `SUB-05-large-file-upload`
-(16,782,313-byte synthetic deterministic file) asserting both targets succeed
+(16,781,313-byte synthetic deterministic file) asserting both targets succeed
 with exact multipart bytes, exact Content-Length, one POST, no stderr,
 projected JSON file size, and native opt-in refusal before network. Full write
 differential 29/29 reference and 29/29 native (submission subset 17/17,
@@ -605,3 +606,22 @@ file changed during streaming after the pre-send fstat surfaces a transport
 network error and is not replayed; root `lh submit` remains unwired; other
 submit residuals (lookup 429 retry counts, CLI-07 opt-in test, status phrase
 edges, symlink session mismatch) are unchanged.
+
+## Submission lookup 429 retry checkpoint
+
+Resolved the submission lookup 429 retry-count gap. `fetch_json_once` in
+`blood/lh/submit.blood` retries eligible lookup GETs up to three extra times
+(four total) on HTTP 429, sleeping the shared `lh.api.retry_delay_ms` delay:
+`Retry-After` finite non-negative seconds capped at 60, otherwise 2/4/8 second
+backoff, with zero delays skipped. The finalized response returns the existing
+`Rate limited (HTTP 429).` / `rate_limited` failure. The shared helper
+`retry_delay_ms` is now public from `lh.api`; the submission POST path and its
+one-shot `Rate limited. No retry was attempted.` mapping are unchanged. The
+existing `SUB-01-lookup-status-and-payload-errors` case now requires exactly
+four lookup GETs on both reference and native instead of allowing one native
+GET, and the `SUB-01` row differential passes 5/5 both targets on fixture
+sha256 `4a9f4287eb57919b3a4ce58b3adbf7c242cf3bdb399eb99253367d29c6f96bc9`.
+Coverage remains 100 done / 59 not started / 159. Residual submit limits:
+lookup network-exception retries are not added, response buffers stay 16 MiB,
+root `lh submit` remains unwired, CLI-07 opt-in omission, status phrase edges,
+and symlink session mismatch remain unchanged.

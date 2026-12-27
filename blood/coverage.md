@@ -51,22 +51,32 @@ the 16-case write differential. Reference and native fixture both pass
 exact case IDs; map is 67 done / 92 not started / 159. Residuals:
 CLI-07-submit-confirm-json-stderr stays failing by design without
 `--allow-real-submission`; root `lh submit` is unwired while
-`lh assignment submit` works; lookup
-429 reference retries 1..4 GETs while native is one-shot; POST is never
-retried on either side. The native upload-size cap from that checkpoint is
-resolved in the streaming upload checkpoint below.
+`lh assignment submit` works; the lookup 429 retry-count gap at that
+checkpoint is resolved in the submission lookup 429 retry checkpoint below;
+POST is never retried on either side. The native upload-size cap from that
+checkpoint is resolved in the streaming upload checkpoint below.
 
 Submission upload streaming checkpoint removes the native-only upload cap:
 submit stats the selected regular file after confirmation and streams the
 multipart prefix, file bytes through a bounded C `GInputStream` binding, and
 footer without buffering the whole file in Blood or C. Both reference and
-native upload a 16,782,313-byte synthetic file above the old boundary with
+native upload a 16,781,313-byte synthetic file above the old boundary with
 exact multipart bytes, exact Content-Length and exactly one POST; native still
 refuses without `--allow-real-submission` before network. Response capture
 remains capped at 16 MiB. Full write differential passes 29/29 reference and
 29/29 native (submission subset 17/17, 150/158 assertions) and download/sync
 differential 21/21 both targets on fixture sha256
 `5ccc30796e1c86b8f2d0f6a68fe714774fb48c3433629a5b61eddfac3f8dffa0`;
+coverage remains 100 done / 59 not started / 159.
+
+Submission lookup 429 retry checkpoint adds bounded four-attempt retry for
+lookup GETs in `lh/submit.blood` `fetch_json_once` using the shared
+`Retry-After` parser (finite non-negative seconds capped at 60, fallback
+2/4/8 second backoff) and final `Rate limited (HTTP 429).`; the submission
+POST path stays one-shot. `SUB-01-lookup-status-and-payload-errors` now
+requires exactly four lookup GETs on both targets, and the `SUB-01` row
+differential passes 5/5 reference and native on fixture sha256
+`4a9f4287eb57919b3a4ce58b3adbf7c242cf3bdb399eb99253367d29c6f96bc9`;
 coverage remains 100 done / 59 not started / 159.
 
 CREATE-01 integration checkpoint adds `blood/lh/assess.blood`, the

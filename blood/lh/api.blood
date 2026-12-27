@@ -258,7 +258,7 @@ priv fn parse_retry_after_seconds(text: str) -> Option<f64> {
     .Some(parsed)
 }
 
-priv fn retry_delay_ms(attempt: u64, headers: str) -> u64 {
+pub fn retry_delay_ms(attempt: u64, headers: str) -> u64 {
     let raw = response_header(headers, "retry-after")
     let server = parse_retry_after_seconds(raw)
     if server is .Some(seconds) {

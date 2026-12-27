@@ -1775,19 +1775,12 @@ def sub_01_lookup_errors(tc: Any) -> dict[str, Any]:
             "Rate limited (HTTP 429).",
             expected_code="rate_limited",
         )
-        if tc.is_native:
-            assert_requests(
-                result, [("GET", ENROLLMENTS_PATH)], label, cookies=cookies
-            )
-        else:
-            # Reference GETs retry 429 with backoff; native lookup is one-shot.
-            if not result.requests:
-                raise AssertionError(f"{label}: reference did not request the lookup")
-            if len(result.requests) > 4:
-                raise AssertionError(f"{label}: reference made too many attempts")
-            for request in result.requests:
-                if request.method != "GET" or request.path != ENROLLMENTS_PATH:
-                    raise AssertionError(f"{label}: unexpected lookup retry request")
+        assert_requests(
+            result,
+            [("GET", ENROLLMENTS_PATH)] * 4,
+            label,
+            cookies=cookies,
+        )
 
     _check(failures, "lookup-429", _lookup_429)
 

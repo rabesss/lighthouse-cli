@@ -764,56 +764,69 @@ priv fn canonical_pagination_url(url: str, base: Option<str>) -> Option<str> {
 
 priv fn fetch_json_once(cfg: lh.transport.Config, cookie: str, path: str) -> FetchValue needs {
     lh.native.Native,
+    std.sys.Clock,
 } {
     let origin = lh.transport.lighthouse_origin()
-    let response = lh.transport.http_get(
-        lh.transport.clone_config(cfg),
-        origin,
-        path.clone(),
-        cookie.clone(),
-        30000,
-        4194304,
-    )
-    match response {
-        .Err(err) => {
-            return .Err(network_failure())
-        },
-        .Ok(resp) => {
-            let status = resp.status
-            let redirect = status == 301 || status == 302 || status == 303 ||
-                status == 307 || status == 308
-            if redirect {
-                let location = response_header(resp.headers.clone(), "location")
-                if login_redirect(location) {
+    let attempts: u64 = 0
+    while attempts < 4 {
+        let response = lh.transport.http_get(
+            lh.transport.clone_config(cfg.clone()),
+            origin,
+            path.clone(),
+            cookie.clone(),
+            30000,
+            4194304,
+        )
+        match response {
+            .Err(err) => {
+                return .Err(network_failure())
+            },
+            .Ok(resp) => {
+                let status = resp.status
+                if status == 429 {
+                    if attempts >= 3 {
+                        return .Err(request_failure("rate_limited", "Rate limited (HTTP 429)."))
+                    }
+                    let delay = lh.api.retry_delay_ms(attempts, resp.headers)
+                    attempts += 1
+                    if delay > 0 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    continue
+                }
+                let redirect = status == 301 || status == 302 || status == 303 ||
+                    status == 307 || status == 308
+                if redirect {
+                    let location = response_header(resp.headers.clone(), "location")
+                    if login_redirect(location) {
+                        return .Err(session_failure())
+                    }
+                    return .Err(request_failure("network", "The server returned an unexpected redirect."))
+                }
+                if status == 401 {
                     return .Err(session_failure())
                 }
-                return .Err(request_failure("network", "The server returned an unexpected redirect."))
-            }
-            if status == 401 {
-                return .Err(session_failure())
-            }
-            if status == 403 {
-                return .Err(request_failure("permission", "Permission denied (HTTP 403)."))
-            }
-            if status == 429 {
-                return .Err(request_failure("rate_limited", "Rate limited (HTTP 429)."))
-            }
-            if status >= 500 {
-                return .Err(request_failure("network", "Remote server error (HTTP ${status})."))
-            }
-            if status < 200 || status >= 300 {
-                let failure = lookup_http_failure(status)
-                return .Err(failure)
-            }
-            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(network_failure())
-            let parsed = try {
-                std.json.Value.parse(text)?
-            } catch {
-                std.json.Bad { .. } => return .Err(network_failure()),
-            }
-            .Ok(parsed)
-        },
+                if status == 403 {
+                    return .Err(request_failure("permission", "Permission denied (HTTP 403)."))
+                }
+                if status >= 500 {
+                    return .Err(request_failure("network", "Remote server error (HTTP ${status})."))
+                }
+                if status < 200 || status >= 300 {
+                    let failure = lookup_http_failure(status)
+                    return .Err(failure)
+                }
+                let text = std.text.from_utf8_slice(resp.body) ?? return .Err(network_failure())
+                let parsed = try {
+                    std.json.Value.parse(text)?
+                } catch {
+                    std.json.Bad { .. } => return .Err(network_failure()),
+                }
+                return FetchValue.Ok(parsed)
+            },
+        }
     }
+    FetchValue.Err(request_failure("rate_limited", "Rate limited (HTTP 429)."))
 }
 
 priv fn fetch_page_items(
@@ -821,7 +834,7 @@ priv fn fetch_page_items(
     cookie: str,
     initial_path: str,
     items_key: str,
-) -> ItemsFetch needs { lh.native.Native } {
+) -> ItemsFetch needs { lh.native.Native, std.sys.Clock } {
     let origin = lh.transport.lighthouse_origin()
     let items = Vec.new<std.json.Value>()
     let seen = Vec.new<str>()
@@ -1171,7 +1184,7 @@ priv fn fetch_folder_detail(
     cookie: str,
     course_id: u64,
     folder_id: u64,
-) -> FolderDetail needs { lh.native.Native } {
+) -> FolderDetail needs { lh.native.Native, std.sys.Clock } {
     let path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
     let value = match fetch_json_once(lh.transport.clone_config(cfg), cookie.clone(), path) {
         .Ok(v) => v,
