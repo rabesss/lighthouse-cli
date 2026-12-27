@@ -937,3 +937,52 @@ both targets and `check_coverage.py` passes 100 done / 59 not started / 159.
 `ATT-01` and `ATT-19` remain not started: not-open (`opens_at` UTC plus
 relative/local representation), button/browser/protection refusals, and
 positive Start/Continue remain open.
+
+## Learner attempt timed start, status and cursor safety follow-ups
+
+This slice adds timed learner starts, local `attempt status`, stricter
+unreadable/malformed checkpoint refusal, and the supporting differential tests.
+The following hardening is deliberately left for follow-up work rather than
+claimed as complete:
+
+- **Sealed `timer_unknown` intent:** `LearnerCursor` parses optional
+  `timer_unknown` and `status` reports it only while unresolved (plus
+  `timer_last_known` when a prior timer exists), but `run_start` never writes
+  the marker. Before dispatch, persist uncertainty in the sealed intent so an
+  untimed REST setting cannot be treated as proof that special access will not
+  enforce a timer. Preserve prior sealed bytes on local refusal. Never report an
+  unresolved timed attempt as untimed.
+- **No-ID unknown-limit refusal:** `TIMER_UNKNOWN_NO_ID_MESSAGE` is defined but
+  unused. Refuse an unresolved timer/attempt-ID combination that cannot be
+  safely identified without a Brightspace read or a new graded start.
+- **Read-only recovery:** the specified recovery is a timer GET only for the
+  same validated account, origin, quiz and attempt, with an expiry veto and no
+  process GET, automatic replay or fresh start. It is not implemented; `start`
+  currently uses the ordinary in-progress path.
+- **Mismatch veto persistence:** when REST-enforced settings are paired with an
+  unenforced timer frame, start refuses with `TIMER_MESSAGE` before reading the
+  learner page and preserves the prior timer rather than clearing it to null.
+  Only this immediate failure path exists. The reverse mismatch and a durable
+  veto/recovery marker are not implemented.
+- **Interrupted-start target updates:** updating a sealed target for recovery
+  after a process/frame/page interruption beyond the current identity cursor
+  path remains to be designed and tested.
+- **Independent review probe wording:** the preserved probe expects
+  `storage`/`STORE_ERROR_MESSAGE` for both raw corrupt ciphertext and six
+  malformed timers. The agreed split is `storage`/`CHECKPOINT_UNREADABLE_MESSAGE`
+  for unreadable ciphertext and `validation`/`CHECKPOINT_INVALID_MESSAGE` for
+  decryptable invalid JSON/schema/timer records, with zero requests, preserved
+  bytes and modes in both cases. Do not edit the probe to force agreement.
+- **Reference baseline contrasts:** native refuses corrupt/malformed cursors
+  instead of replacing them (reference starts/continues and replaces),
+  locked/wrong-key and unsafe cursor paths remain stricter-native divergences,
+  and zero-request expiry refusals differ from reference `whoami` behavior.
+  These are intentional, labeled divergences, not parity gaps to weaken.
+
+The historical `ATT-01-attempt-start-enforced-timer-guard` case and
+`REFUSE_START_TIMED` remain unchanged in the shared test suite as a regression
+for the preserved guarded fixture (`sha256
+67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd`, rebuilt
+from `clean-9eac242`). Live timed starts are covered separately by the
+`ATT-16` cases, not by lifting that guard assertion or deleting the historical
+case.

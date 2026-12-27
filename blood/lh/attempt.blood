@@ -6,6 +6,8 @@ const NEEDS_OPT_IN_MESSAGE: str = "Refusing to change a graded attempt without -
 const MAX_ID: u64 = 999999999999999999
 const WHOAMI_PATH: str = "/d2l/api/lp/1.47/users/whoami"
 const SETTINGS_MESSAGE: str = "The quiz settings could not be read, so nothing was started."
+const TIMER_MESSAGE: str = "The attempt is open, but its time limit could not be read. Run attempt start to continue it and read the limit again."
+const TIME_UP_MESSAGE: str = "Time is up for this attempt, and the CLI sends nothing more to it: Brightspace submits it by itself. Run attempt verify to check the submission."
 const NOT_CURRENT_MESSAGE: str = "Brightspace did not return a supported current page of this attempt. If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
 const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
 const REFUSE_START_PASSWORD: str = "This quiz needs a password, which the CLI does not support."
@@ -14,7 +16,6 @@ const REFUSE_START_BROWSER: str = "This quiz needs a browser step (such as LockD
 const REFUSE_START_PROCESSING: str = "Brightspace is still submitting attempt {} after its time ran out, so nothing was started. Run attempt start again in a few minutes, or attempt verify if the CLI was taking that attempt."
 const REFUSE_START_PROTECTION: str = "Quiz form protection could not be verified. Nothing was started."
 const REFUSE_START_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
-const REFUSE_START_TIMED: str = "This quiz has an enforced time limit, which the CLI does not support yet. No attempt was started or resumed."
 const NOT_CONTINUABLE_MESSAGE: str = "The attempt the CLI was taking is no longer in progress, so no new attempt was started. Run attempt verify to check whether it was submitted, or attempt forget to drop the CLI's record of it."
 const START_NO_ID_MESSAGE: str = "The last quiz start could not be verified, and its attempt ID is unknown. If Brightspace offers Continue, run attempt start. Otherwise check the quiz in Brightspace before using attempt forget to allow a new graded attempt."
 const OTHER_UNSETTLED_MESSAGE: str = "A change by a different signed-in account to this quiz could not be verified. Sign in as that account and run attempt start to settle it."
@@ -22,12 +23,18 @@ const OTHER_ATTEMPT_MESSAGE: str = "Brightspace has a different attempt in progr
 const START_UNKNOWN_MESSAGE: str = "Quiz start could not be verified. Read the quiz state before starting again."
 pub const BUSY_LOCK_MESSAGE: str = "Another operation is using this quiz attempt."
 pub const STORE_ERROR_MESSAGE: str = "Local sign-in data could not be read or written."
+const CHECKPOINT_UNREADABLE_MESSAGE: str = "The saved quiz attempt could not be read. No Brightspace request was sent. Keep the saved record and restore access to the original key before trying again."
+const CHECKPOINT_INVALID_MESSAGE: str = "The saved quiz attempt record is invalid. No Brightspace request was sent. Keep the saved record and check the attempt in Brightspace before taking further action."
+const TIMER_UNKNOWN_NO_ID_MESSAGE: str = "The CLI could not confirm the attempt ID or time limit. Check the quiz in Brightspace. Do not start another attempt or discard the saved record while the result is uncertain."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 pub const SUMMARY_MAX_BYTES: u64 = 2097152
 const PAGE_TIMEOUT_MS: u64 = 30000
 const UNIX_EPOCH_TICKS: u64 = 621355968000000000
 const EARLIEST_OPEN_TICKS: u64 = 630822816000000000
 const LATEST_OPEN_TICKS: u64 = 946392767990000000
+const TIMER_EARLIEST_START: u64 = 946684800
+const TIMER_START_SKEW_SECONDS: u64 = 300
+const TIMER_LAST_TIME: u64 = 34359738368
 
 priv struct StartArgs {
     course_id: u64
@@ -42,6 +49,25 @@ priv enum StartParse {
     Help
     Usage
     Ok(StartArgs)
+}
+
+priv struct StatusArgs {
+    course_id: u64
+    quiz_id: u64
+    json_output: bool
+}
+
+priv enum StatusParse {
+    Help
+    Usage
+    Ok(StatusArgs)
+}
+
+priv struct LearnerTimer {
+    limit_seconds: u64
+    ends_at: f64
+    auto_submit: bool
+    clock_offset: f64
 }
 
 priv struct SummaryData {
@@ -139,11 +165,15 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
     "Usage: lh student attempt start COURSE_ID QUIZ_ID [OPTIONS]\n\n  Continue the attempt in progress, or start a new one, and read its page.\n\n  Once an attempt is open, until it is submitted only that attempt is\n  continued, where Brightspace has it; no new attempt is started. A timed\n  attempt's limit is read here, once; later commands count down from it.\n\n  A new attempt uses one of your allowed attempts and is graded.\n  On a timed quiz its clock starts and keeps running.\n\n  This remote write requires --allow-real-graded-attempt. --dry-run prints\n  the plan without opening credentials or making network requests.\n\nOptions:\n  --yes                        Skip the interactive confirmation prompt.\n  --dry-run                    Print the plan without opening credentials or network.\n  --allow-real-graded-attempt  Required opt-in for a real graded attempt change.\n  --json                       Output this command's JSON result.\n  --help                       Show this message and exit.\n"
+}
+
+pub fn status_help() -> str {
+    "Usage: lh student attempt status COURSE_ID QUIZ_ID [OPTIONS]\n\n  Read the local attempt cursor without contacting Brightspace.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
 }
 
 pub fn emit_out(text: str) needs { std.sys.Stdio } {
@@ -354,6 +384,50 @@ priv fn parse_start_args(args: Vec<str>) -> StartParse {
         dry_run: dry_run,
         json_output: json_output,
         allow_real: allow_real,
+    })
+}
+
+priv fn parse_status_args(args: Vec<str>) -> StatusParse {
+    let positionals = Vec.new<str>()
+    let json_output = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let quiz_id = match parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(StatusArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        json_output: json_output,
     })
 }
 
@@ -3784,8 +3858,14 @@ priv fn header_value(headers: str, wanted: str) -> Option<str> {
     .None
 }
 
+priv struct PageFetchOk {
+    body: Vec<u8>
+    headers: str
+    sent_ns: i64
+}
+
 priv enum PageFetch {
-    Ok(Vec<u8>)
+    Ok(PageFetchOk)
     Expired
     Failure(str)
 }
@@ -3795,7 +3875,8 @@ priv fn fetch_page(
     api: lh.api.Api,
     path: str,
     headers: str,
-) -> PageFetch needs { lh.native.Native } {
+) -> PageFetch needs { lh.native.Native, std.sys.Clock } {
+    let sent_ns = std.sys.Clock.wall().ns
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let empty = Vec.new<u8>()
     let response = lh.transport.http_send(
@@ -3812,7 +3893,11 @@ priv fn fetch_page(
     match response {
         .Ok(resp) => {
             if resp.status == 200 {
-                return .Ok(resp.body)
+                return .Ok(PageFetchOk {
+                    body: resp.body,
+                    headers: resp.headers,
+                    sent_ns: sent_ns,
+                })
             }
             if resp.status == 401 || resp.status == 403 {
                 return .Expired
@@ -3879,13 +3964,14 @@ priv fn cursor_identity(
     attempt_id: u64,
     page: u64,
     tab_id: str,
+    timer: Option<LearnerTimer>,
 ) -> std.json.Value {
     let doc = cursor_prefix(actor_id, course_id, quiz_id)
     doc.push("status", strv("uncertain"))
     doc.push("operation", strv("start"))
     doc.push("attempt_id", uintv(attempt_id))
     doc.push("page", uintv(page))
-    doc.push("timer", .Null)
+    doc.push("timer", stored_timer_value(timer))
     doc.push("forward_only", boolv(forward_only))
     doc.push("tab_id", strv(tab_id))
     doc.push("frame_page", uintv(page))
@@ -3901,13 +3987,14 @@ priv fn cursor_active(
     page: u64,
     tab_id: str,
     show_incorrect_only: str,
+    timer: Option<LearnerTimer>,
 ) -> std.json.Value {
     let doc = cursor_prefix(actor_id, course_id, quiz_id)
     doc.push("status", strv("active"))
     doc.push("operation", .Null)
     doc.push("attempt_id", uintv(attempt_id))
     doc.push("page", uintv(page))
-    doc.push("timer", .Null)
+    doc.push("timer", stored_timer_value(timer))
     doc.push("forward_only", boolv(forward_only))
     doc.push("tab_id", strv(tab_id))
     doc.push("frame_page", uintv(page))
@@ -3928,12 +4015,14 @@ priv struct LearnerCursor {
     tab_id: str
     frame_page: u64
     show_incorrect_only: str
+    timer: Option<LearnerTimer>
+    timer_unknown: bool
 }
 
 priv enum CursorLoad {
     Absent
-    Invalid
-    Locked
+    Unreadable
+    Malformed
     Unsafe
     Ok(LearnerCursor)
 }
@@ -3962,6 +4051,88 @@ priv fn json_has_key(doc: std.json.Value, key: str) -> bool {
 priv fn json_uint_field(doc: std.json.Value, key: str) -> Option<u64> {
     let value = doc.get_view(key) ?? return .None
     value.as_u64()
+}
+
+priv fn json_f64_value(value: std.json.Value) -> Option<f64> {
+    if value.as_f64() is .Some(number) {
+        return .Some(number)
+    }
+    if value.as_i64() is .Some(number) {
+        return .Some(number.to_f64())
+    }
+    if value.as_u64() is .Some(number) {
+        return .Some(number.to_f64())
+    }
+    .None
+}
+
+priv fn json_f64_field(doc: std.json.Value, key: str) -> Option<f64> {
+    let value = doc.get_view(key) ?? return .None
+    json_f64_value(value)
+}
+
+priv fn round_timer_float(value: f64) -> f64 {
+    std.f64.round_ties_even(value * 1000.0) / 1000.0
+}
+
+priv fn round_timer(value: LearnerTimer) -> LearnerTimer {
+    LearnerTimer {
+        limit_seconds: value.limit_seconds,
+        ends_at: round_timer_float(value.ends_at),
+        auto_submit: value.auto_submit,
+        clock_offset: round_timer_float(value.clock_offset),
+    }
+}
+
+priv fn stored_timer_value(timer: Option<LearnerTimer>) -> std.json.Value {
+    match timer {
+        .None => .Null,
+        .Some(value) => {
+            let doc = obj()
+            doc.push("limit_seconds", uintv(value.limit_seconds))
+            doc.push("ends_at", std.json.Value.from_f64(value.ends_at))
+            doc.push("clock_offset", std.json.Value.from_f64(value.clock_offset))
+            doc.push("auto_submit", boolv(value.auto_submit))
+            doc.finish()
+        },
+    }
+}
+
+priv fn parse_cursor_timer(value: std.json.Value) -> Option<LearnerTimer> {
+    let keys = match value.clone() {
+        .Object { keys, .. } => keys,
+        _ => return .None,
+    }
+    if keys.len() != 4 {
+        return .None
+    }
+    if !json_has_key(value.clone(), "limit_seconds".clone()) ||
+       !json_has_key(value.clone(), "ends_at".clone()) ||
+       !json_has_key(value.clone(), "clock_offset".clone()) ||
+       !json_has_key(value.clone(), "auto_submit".clone()) {
+        return .None
+    }
+    let limit_seconds = json_uint_field(value.clone(), "limit_seconds".clone()) ?? return .None
+    if limit_seconds < 1 {
+        return .None
+    }
+    let ends_at = json_f64_field(value.clone(), "ends_at".clone()) ?? return .None
+    let clock_offset = json_f64_field(value.clone(), "clock_offset".clone()) ?? return .None
+    let auto_value = value.get_view("auto_submit".clone()) ?? return .None
+    let auto_submit = auto_value.as_bool() ?? return .None
+    let last_time = TIMER_LAST_TIME.to_f64()
+    if !std.f64.is_finite(ends_at) || ends_at <= 0.0 || ends_at >= last_time {
+        return .None
+    }
+    if !std.f64.is_finite(clock_offset) || clock_offset <= -last_time || clock_offset >= last_time {
+        return .None
+    }
+    .Some(LearnerTimer {
+        limit_seconds: limit_seconds,
+        ends_at: ends_at,
+        auto_submit: auto_submit,
+        clock_offset: clock_offset,
+    })
 }
 
 priv fn parse_optional_id_field(doc: std.json.Value, key: str) -> IdField {
@@ -4009,49 +4180,49 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     let text = match outcome {
         .Ok(value) => value,
         .Missing => return .Absent,
-        .Corrupt => return .Invalid,
-        .Locked => return .Locked,
+        .Corrupt => return .Unreadable,
+        .Locked => return .Unreadable,
         .Unsafe => return .Unsafe,
     }
     let doc = try {
         std.json.Value.parse(text)?
     } catch {
-        std.json.Bad { .. } => return .Invalid,
+        std.json.Bad { .. } => return .Malformed,
     }
     if !doc.is_object() {
-        return .Invalid
+        return .Malformed
     }
-    let version = json_uint_field(doc, "version".clone()) ?? return .Invalid
+    let version = json_uint_field(doc, "version".clone()) ?? return .Malformed
     if version != 1 {
-        return .Invalid
+        return .Malformed
     }
-    let origin_value = doc.get_view("origin") ?? return .Invalid
-    let origin_text = origin_value.as_str() ?? return .Invalid
+    let origin_value = doc.get_view("origin") ?? return .Malformed
+    let origin_text = origin_value.as_str() ?? return .Malformed
     if origin_text != lh.transport.lighthouse_origin() {
-        return .Invalid
+        return .Malformed
     }
-    let mode_value = doc.get_view("mode") ?? return .Invalid
-    let mode_text = mode_value.as_str() ?? return .Invalid
+    let mode_value = doc.get_view("mode") ?? return .Malformed
+    let mode_text = mode_value.as_str() ?? return .Malformed
     if mode_text != "learner" {
-        return .Invalid
+        return .Malformed
     }
-    let stored_course = json_uint_field(doc, "course_id".clone()) ?? return .Invalid
+    let stored_course = json_uint_field(doc, "course_id".clone()) ?? return .Malformed
     if stored_course != course_id {
-        return .Invalid
+        return .Malformed
     }
-    let stored_quiz = json_uint_field(doc, "quiz_id".clone()) ?? return .Invalid
+    let stored_quiz = json_uint_field(doc, "quiz_id".clone()) ?? return .Malformed
     if stored_quiz != quiz_id {
-        return .Invalid
+        return .Malformed
     }
-    let actor_value = doc.get_view("actor_id") ?? return .Invalid
-    let actor_id = actor_value.as_u64() ?? return .Invalid
+    let actor_value = doc.get_view("actor_id") ?? return .Malformed
+    let actor_id = actor_value.as_u64() ?? return .Malformed
     if actor_id == 0 {
-        return .Invalid
+        return .Malformed
     }
-    let status_value = doc.get_view("status") ?? return .Invalid
-    let status = status_value.as_str() ?? return .Invalid
+    let status_value = doc.get_view("status") ?? return .Malformed
+    let status = status_value.as_str() ?? return .Malformed
     if status != "active" && status != "uncertain" && status != "submitted" {
-        return .Invalid
+        return .Malformed
     }
     let operation = ""
     let has_operation = false
@@ -4059,11 +4230,11 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
         .None => (),
         .Some(value) => {
             if !value.is_null() {
-                let text_value = value.as_str() ?? return .Invalid
+                let text_value = value.as_str() ?? return .Malformed
                 if text_value != "start" && text_value != "answer" &&
                    text_value != "next" && text_value != "previous" &&
                    text_value != "submit" {
-                    return .Invalid
+                    return .Malformed
                 }
                 operation = text_value.clone()
                 has_operation = true
@@ -4072,26 +4243,39 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     }
     if status == "uncertain" {
         if !has_operation {
-            return .Invalid
+            return .Malformed
         }
     } else {
         if has_operation {
-            return .Invalid
+            return .Malformed
         }
     }
-    match doc.get_view("timer") {
+    let timer: Option<LearnerTimer> = match doc.get_view("timer") {
+        .None => .None,
+        .Some(value) => {
+            if value.is_null() {
+                .None
+            } else {
+                match parse_cursor_timer(value.clone()) {
+                    .Some(parsed) => .Some(parsed),
+                    .None => return .Malformed,
+                }
+            }
+        },
+    }
+    let timer_unknown = false
+    match doc.get_view("timer_unknown") {
         .None => (),
         .Some(value) => {
-            if !value.is_null() {
-                return .Invalid
-            }
+            let flag = value.as_bool() ?? return .Malformed
+            timer_unknown = flag
         },
     }
     match doc.get_view("forward_only") {
         .None => (),
         .Some(value) => {
             if !value.is_null() && value.as_bool() is .None {
-                return .Invalid
+                return .Malformed
             }
         },
     }
@@ -4099,7 +4283,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     let has_attempt = false
     match parse_optional_id_field(doc, "attempt_id".clone()) {
         .Absent => (),
-        .Bad => return .Invalid,
+        .Bad => return .Malformed,
         .Ok(value) => {
             attempt_id = value
             has_attempt = true
@@ -4109,7 +4293,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     let has_page = false
     match parse_optional_id_field(doc, "page".clone()) {
         .Absent => (),
-        .Bad => return .Invalid,
+        .Bad => return .Malformed,
         .Ok(value) => {
             page = value
             has_page = true
@@ -4117,7 +4301,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     }
     if operation != "start" || has_attempt || has_page {
         if !has_attempt || !has_page {
-            return .Invalid
+            return .Malformed
         }
     }
     let has_tab_key = json_has_key(doc, "tab_id".clone())
@@ -4131,7 +4315,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
         } else if has_tab_key && has_frame_key && has_show_key && has_state_key {
             view_kind = 2
         } else {
-            return .Invalid
+            return .Malformed
         }
     }
     let tab_id = ""
@@ -4139,42 +4323,42 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     let shown = ""
     if view_kind != 0 {
         if !has_attempt {
-            return .Invalid
+            return .Malformed
         }
-        let tab_value = doc.get_view("tab_id") ?? return .Invalid
+        let tab_value = doc.get_view("tab_id") ?? return .Malformed
         if !tab_value.is_str() {
-            return .Invalid
+            return .Malformed
         }
-        let tab_text = tab_value.as_str() ?? return .Invalid
+        let tab_text = tab_value.as_str() ?? return .Malformed
         if !cursor_tab_valid(tab_text) {
-            return .Invalid
+            return .Malformed
         }
         tab_id = tab_text.clone()
-        let frame_value = doc.get_view("frame_page") ?? return .Invalid
-        let frame_raw = frame_value.as_u64() ?? return .Invalid
+        let frame_value = doc.get_view("frame_page") ?? return .Malformed
+        let frame_raw = frame_value.as_u64() ?? return .Malformed
         if frame_raw == 0 || frame_raw >= 1000000 {
-            return .Invalid
+            return .Malformed
         }
         frame_page = frame_raw
         if view_kind == 1 && operation != "start" && status != "submitted" {
-            return .Invalid
+            return .Malformed
         }
         if view_kind == 2 {
-            let show_value = doc.get_view("show_incorrect_only") ?? return .Invalid
+            let show_value = doc.get_view("show_incorrect_only") ?? return .Malformed
             if !show_value.is_str() {
-                return .Invalid
+                return .Malformed
             }
-            let show_text = show_value.as_str() ?? return .Invalid
+            let show_text = show_value.as_str() ?? return .Malformed
             if show_text != "true" && show_text != "false" {
-                return .Invalid
+                return .Malformed
             }
             shown = show_text.clone()
-            let state_value = doc.get_view("page_state") ?? return .Invalid
+            let state_value = doc.get_view("page_state") ?? return .Malformed
             if !state_value.is_null() {
-                return .Invalid
+                return .Malformed
             }
             if !has_page || page != frame_page {
-                return .Invalid
+                return .Malformed
             }
         }
     }
@@ -4190,6 +4374,8 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
         tab_id: tab_id,
         frame_page: frame_page,
         show_incorrect_only: shown,
+        timer: timer,
+        timer_unknown: timer_unknown,
     })
 }
 
@@ -4213,7 +4399,7 @@ priv fn cursor_kept_intent(
     } else {
         doc.push("page", .Null)
     }
-    doc.push("timer", .Null)
+    doc.push("timer", stored_timer_value(kept.timer.clone()))
     doc.push("forward_only", boolv(forward_only))
     if kept.view_kind >= 1 {
         doc.push("tab_id", strv(kept.tab_id.clone()))
@@ -4349,12 +4535,22 @@ priv fn count_timer_var(scripts: str, name: str, kind: u64) -> Option<str> {
 priv enum TimerParse {
     Unenforced
     Invalid
+    Enforced(LearnerTimer)
 }
 
-priv fn parse_timer_unenforced(
+priv fn timer_clock_offset(headers: str, sent_ns: i64) -> f64 {
+    match http_date_epoch(headers) {
+        .Some(date) => date.to_f64() + 1.0 - (sent_ns.to_f64() / 1000000000.0),
+        .None => 0.0,
+    }
+}
+
+priv fn parse_timer(
     body: Vec<u8>,
     quiz_id: u64,
     attempt_id: u64,
+    clock_offset: f64,
+    now: f64,
 ) -> TimerParse {
     if body.len() > SUMMARY_MAX_BYTES {
         return .Invalid
@@ -4365,11 +4561,11 @@ priv fn parse_timer_unenforced(
     let logging_quiz = count_timer_var(scripts.clone(), "attemptTimeLoggingQuizId".clone(), 0) ?? return .Invalid
     let logging_attempt = count_timer_var(scripts.clone(), "attemptTimeLoggingAttemptId".clone(), 0) ?? return .Invalid
     let preview = count_timer_var(scripts.clone(), "isPreview".clone(), 1) ?? return .Invalid
-    let _started = count_timer_var(scripts.clone(), "timeStartedTicks".clone(), 2) ?? return .Invalid
-    let _limit = count_timer_var(scripts.clone(), "timeLimit".clone(), 3) ?? return .Invalid
+    let started_raw = count_timer_var(scripts.clone(), "timeStartedTicks".clone(), 2) ?? return .Invalid
+    let limit_raw = count_timer_var(scripts.clone(), "timeLimit".clone(), 3) ?? return .Invalid
     let enforced = count_timer_var(scripts.clone(), "enforceTimeLimit".clone(), 1) ?? return .Invalid
-    let _auto = count_timer_var(scripts.clone(), "hasAutoSubmit".clone(), 1) ?? return .Invalid
-    let _exceeded = count_timer_var(scripts, "timeExceeded".clone(), 1) ?? return .Invalid
+    let auto_raw = count_timer_var(scripts.clone(), "hasAutoSubmit".clone(), 1) ?? return .Invalid
+    let exceeded_raw = count_timer_var(scripts, "timeExceeded".clone(), 1) ?? return .Invalid
     if quiz != "${quiz_id}" || logging_quiz != "${quiz_id}" ||
        logging_attempt != "${attempt_id}" || preview != "false" {
         return .Invalid
@@ -4377,8 +4573,26 @@ priv fn parse_timer_unenforced(
     if enforced == "false" {
         return .Unenforced
     }
-    // Enforced timers and their clock offset are not implemented in this slice.
-    .Invalid
+    let started_ticks = parse_digits_u64(started_raw) ?? return .Invalid
+    let limit = parse_digits_u64(limit_raw) ?? return .Invalid
+    if limit < 1 || started_ticks < UNIX_EPOCH_TICKS {
+        return .Invalid
+    }
+    let started = (started_ticks - UNIX_EPOCH_TICKS).to_f64() / 10000000.0
+    let latest_start = now + TIMER_START_SKEW_SECONDS.to_f64()
+    if started < TIMER_EARLIEST_START.to_f64() || started > latest_start {
+        return .Invalid
+    }
+    let ends_at = started + limit.to_f64()
+    if exceeded_raw == "true" {
+        ends_at = std.f64.min(ends_at, now)
+    }
+    .Enforced(LearnerTimer {
+        limit_seconds: limit,
+        ends_at: ends_at,
+        auto_submit: auto_raw == "true",
+        clock_offset: clock_offset,
+    })
 }
 
 priv fn show_incorrect_only(body: Vec<u8>) -> Option<str> {
@@ -4622,14 +4836,54 @@ priv fn start_unknown_result(json_output: bool) -> u8 needs { std.sys.Stdio } {
     attempt_failure("unknown_outcome", START_UNKNOWN_MESSAGE, json_output, .None)
 }
 
+priv fn timer_read_result(json_output: bool) -> u8 needs { std.sys.Stdio } {
+    attempt_failure("validation", TIMER_MESSAGE, json_output, .None)
+}
+
+priv fn timer_is_up(timer: Option<LearnerTimer>) -> bool needs { std.sys.Clock } {
+    match timer {
+        .Some(value) => {
+            if !value.auto_submit {
+                return false
+            }
+            let now_ns = std.sys.Clock.wall().ns
+            let now = now_ns.to_f64() / 1000000000.0 + value.clock_offset
+            now >= value.ends_at
+        },
+        .None => false,
+    }
+}
+
+priv fn timer_output_value(timer: Option<LearnerTimer>) -> std.json.Value needs { std.sys.Clock } {
+    match timer {
+        .None => .Null,
+        .Some(value) => {
+            let now_ns = std.sys.Clock.wall().ns
+            let now = now_ns.to_f64() / 1000000000.0 + value.clock_offset
+            let remaining = value.ends_at - now
+            let floor_left = std.f64.floor(remaining)
+            let seconds_left: u64 = 0
+            if floor_left > 0.0 {
+                seconds_left = floor_left.to_u64()
+            }
+            let doc = obj()
+            doc.push("limit_seconds", uintv(value.limit_seconds))
+            doc.push("seconds_left", uintv(seconds_left))
+            doc.push("ends_at", strv(utc_iso(value.ends_at.to_i64())))
+            doc.push("auto_submit", boolv(value.auto_submit))
+            doc.finish()
+        },
+    }
+}
+
 priv fn follow_pre_ok(
     cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
     headers: str,
-) -> Option<Vec<u8>> needs { lh.native.Native } {
+) -> Option<Vec<u8>> needs { lh.native.Native, std.sys.Clock } {
     match fetch_page(cfg, api, path, headers) {
-        .Ok(body) => .Some(body),
+        .Ok(value) => .Some(value.body),
         _ => .None,
     }
 }
@@ -4638,7 +4892,8 @@ priv fn start_success_data(
     page_value: std.json.Value,
     quiz_info: QuizInfo,
     resumed: bool,
-) -> Option<std.json.Value> {
+    timer: Option<LearnerTimer>,
+) -> Option<std.json.Value> needs { std.sys.Clock } {
     let keys = match page_value.clone() {
         .Object { keys, .. } => keys,
         _ => return .None,
@@ -4669,7 +4924,7 @@ priv fn start_success_data(
         .None => quiz.push("time_limit_minutes", .Null),
     }
     out.push("quiz", quiz.finish())
-    out.push("timer", .Null)
+    out.push("timer", timer_output_value(timer))
     .Some(out.finish())
 }
 
@@ -4713,12 +4968,150 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if args.len() >= 3 && args[2] == "forget" {
         return lh.attempt_forget.run_forget(args)
     }
+    if args.len() >= 3 && args[2] == "status" {
+        return run_status(args, cfg)
+    }
     return usage_failure(
         args,
         2,
         "lh student attempt [OPTIONS] COMMAND [ARGS]...",
         "lh student attempt",
     )
+}
+
+priv fn status_timer_unknown(cursor: LearnerCursor, mut doc: std.json.ObjectBuilder) {
+    if cursor.timer_unknown {
+        doc.push("timer_unknown", boolv(true))
+        match cursor.timer {
+            .Some(_) => doc.push("timer_last_known", boolv(true)),
+            .None => (),
+        }
+    }
+}
+
+priv fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let parsed = match parse_status_args(args.clone()) {
+        .Help => {
+            emit_out(status_help())
+            return 0
+        },
+        .Usage => return usage_failure(
+            args,
+            3,
+            "lh student attempt status COURSE_ID QUIZ_ID [OPTIONS]",
+            "lh student attempt status",
+        ),
+        .Ok(value) => value,
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return attempt_failure(
+            "refused",
+            BUSY_LOCK_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer release_attempt_lock(lock_fd)
+    let loaded = load_learner_cursor(parsed.course_id, parsed.quiz_id)
+    let value = match loaded {
+        .Absent => {
+            let doc = obj()
+            doc.push("mode", strv("learner"))
+            doc.push("status", strv("absent"))
+            doc.push("course_id", uintv(parsed.course_id))
+            doc.push("quiz_id", uintv(parsed.quiz_id))
+            doc.finish()
+        },
+        .Ok(cursor) => {
+            let doc = obj()
+            doc.push("mode", strv("learner"))
+            doc.push("status", strv(cursor.status.clone()))
+            doc.push("course_id", uintv(parsed.course_id))
+            doc.push("quiz_id", uintv(parsed.quiz_id))
+            if cursor.has_attempt {
+                doc.push("attempt_id", uintv(cursor.attempt_id))
+            } else {
+                doc.push("attempt_id", .Null)
+            }
+            if cursor.has_page {
+                doc.push("page", uintv(cursor.page))
+            } else {
+                doc.push("page", .Null)
+            }
+            if cursor.operation.is_empty() {
+                doc.push("operation", .Null)
+            } else {
+                doc.push("operation", strv(cursor.operation.clone()))
+            }
+            doc.push("timer", timer_output_value(cursor.timer.clone()))
+            status_timer_unknown(cursor, mut doc)
+            doc.finish()
+        },
+        .Unreadable => return attempt_failure(
+            "storage",
+            CHECKPOINT_UNREADABLE_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Malformed => return attempt_failure(
+            "validation",
+            CHECKPOINT_INVALID_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Unsafe => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if parsed.json_output {
+        emit_out("${ok_envelope(value)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
 }
 
 priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
@@ -4829,13 +5222,33 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     defer release_attempt_lock(lock_fd)
     let previous: Option<LearnerCursor> = match load_learner_cursor(parsed.course_id, parsed.quiz_id) {
         .Ok(value) => .Some(value),
-        .Invalid | .Absent => .None,
-        .Locked | .Unsafe => return attempt_failure(
+        .Absent => .None,
+        .Unreadable => return attempt_failure(
+            "storage",
+            CHECKPOINT_UNREADABLE_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Malformed => return attempt_failure(
+            "validation",
+            CHECKPOINT_INVALID_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Unsafe => return attempt_failure(
             "storage",
             STORE_ERROR_MESSAGE,
             parsed.json_output,
             .None,
         ),
+    }
+    match previous.clone() {
+        .Some(prev) => {
+            if prev.status != "submitted" && timer_is_up(prev.timer.clone()) {
+                return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
+            }
+        },
+        .None => (),
     }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(value) => value,
@@ -4929,6 +5342,13 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         },
         .None => .None,
     }
+    let prior_timer: Option<LearnerTimer> = match kept.clone() {
+        .Some(prev) => prev.timer.clone(),
+        .None => .None,
+    }
+    if timer_is_up(prior_timer.clone()) {
+        return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
+    }
     let recovering_start = false
     match own.clone() {
         .Some(prev) => {
@@ -4970,10 +5390,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let quiz_info = match parse_quiz_info(quiz) {
         .Some(value) => value,
         .None => return attempt_failure("validation", SETTINGS_MESSAGE, parsed.json_output, .None),
-    }
-    if quiz_info.time_limit_minutes is .Some(_) {
-        // Timed starts stay blocked before intent, POST or process GET until expiry tracking exists.
-        return attempt_failure("refused", REFUSE_START_TIMED, parsed.json_output, .None)
     }
     let fetched = match fetch_summary(
         lh.transport.clone_config(cfg.clone()),
@@ -5146,6 +5562,9 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
+    if timer_is_up(prior_timer.clone()) {
+        return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
+    }
     let intent = match kept.clone() {
         .Some(prev) => cursor_kept_intent(
             actor,
@@ -5284,6 +5703,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 attempt_id,
                 page,
                 tab_value.clone(),
+                prior_timer.clone(),
             ),
         ) {
             .Ok => (),
@@ -5309,13 +5729,13 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         ),
         .Failure(_) => return start_unknown_result(parsed.json_output),
     }
-    let page_src = frame_src_with_name(frame.clone(), "pageFrame".clone()) ?? return start_unknown_result(parsed.json_output)
-    let header_src = frame_src_with_name(frame, "headerFrame".clone()) ?? return start_unknown_result(parsed.json_output)
+    let page_src = frame_src_with_name(frame.body.clone(), "pageFrame".clone()) ?? return start_unknown_result(parsed.json_output)
+    let header_src = frame_src_with_name(frame.body, "headerFrame".clone()) ?? return start_unknown_result(parsed.json_output)
     if page_src != learner_page_route(parsed.course_id, parsed.quiz_id, attempt_id, page) ||
        header_src != timer_route(parsed.course_id, parsed.quiz_id, attempt_id) {
         return start_unknown_result(parsed.json_output)
     }
-    let timer_body = match fetch_page(
+    let timer_response = match fetch_page(
         lh.transport.clone_config(cfg.clone()),
         api.clone(),
         timer_route(parsed.course_id, parsed.quiz_id, attempt_id),
@@ -5328,12 +5748,48 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             parsed.json_output,
             .None,
         ),
-        .Failure(_) => return start_unknown_result(parsed.json_output),
+        .Failure(_) => return timer_read_result(parsed.json_output),
     }
-    let shown = show_incorrect_only(timer_body.clone()) ?? return start_unknown_result(parsed.json_output)
-    match parse_timer_unenforced(timer_body, parsed.quiz_id, attempt_id) {
-        .Unenforced => (),
-        .Invalid => return start_unknown_result(parsed.json_output),
+    let timer_offset = timer_clock_offset(timer_response.headers.clone(), timer_response.sent_ns)
+    let timer_body = timer_response.body
+    let shown = show_incorrect_only(timer_body.clone()) ?? return timer_read_result(parsed.json_output)
+    let now_ns = std.sys.Clock.wall().ns
+    let timer_now = now_ns.to_f64() / 1000000000.0 + timer_offset
+    let rest_enforced = quiz_info.time_limit_minutes is .Some(_)
+    let timer_model: Option<LearnerTimer> = match parse_timer(
+        timer_body,
+        parsed.quiz_id,
+        attempt_id,
+        timer_offset,
+        timer_now,
+    ) {
+        .Unenforced => {
+            if rest_enforced {
+                return timer_read_result(parsed.json_output)
+            }
+            .None
+        },
+        .Enforced(value) => .Some(round_timer(value)),
+        .Invalid => return timer_read_result(parsed.json_output),
+    }
+    if identity_allowed {
+        match save_learner_cursor(
+            parsed.course_id,
+            parsed.quiz_id,
+            cursor_identity(
+                actor,
+                parsed.course_id,
+                parsed.quiz_id,
+                quiz_info.forward_only,
+                attempt_id,
+                page,
+                tab_value.clone(),
+                timer_model.clone(),
+            ),
+        ) {
+            .Ok => (),
+            _ => return start_unknown_result(parsed.json_output),
+        }
     }
     let page_route = learner_page_route(parsed.course_id, parsed.quiz_id, attempt_id, page)
     let page_body = match fetch_page(
@@ -5342,7 +5798,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         page_route,
         document_headers(frame_path.clone(), false),
     ) {
-        .Ok(value) => value,
+        .Ok(value) => value.body,
         .Expired => return attempt_failure(
             "session_expired",
             SESSION_EXPIRED_MESSAGE,
@@ -5381,12 +5837,16 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             page,
             tab_value.clone(),
             shown,
+            timer_model.clone(),
         ),
     ) {
         .Ok => (),
         _ => return start_unknown_result(parsed.json_output),
     }
-    let data = match start_success_data(page_value, quiz_info, resume) {
+    if timer_is_up(timer_model.clone()) {
+        return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
+    }
+    let data = match start_success_data(page_value, quiz_info, resume, timer_model) {
         .Some(value) => value,
         .None => return start_unknown_result(parsed.json_output),
     }
