@@ -71,6 +71,13 @@ FRESH_INTENT = {
     "timer": None,
     "forward_only": False,
 }
+IDENTITY_SEALED_NO_VIEW = {
+    **FRESH_INTENT,
+    "attempt_id": 30,
+    "page": 1,
+    "tab_id": TAB_ID,
+    "frame_page": 1,
+}
 KEPT_INTENT = {
     "version": 1,
     "origin": ORIGIN,
@@ -118,6 +125,7 @@ def _install_flow(
     attempt_id: int = 30,
     resume: bool = False,
     process_tab_id: str | None = TAB_ID,
+    on_frame: Any = None,
 ) -> dict[str, str]:
     query = f"ou=10&qi=20&isprv=&fromQB=0&inProgress={1 if resume else 0}"
     outer = f"/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l?{query}"
@@ -142,11 +150,16 @@ def _install_flow(
         _process_page(attempt_id=attempt_id, page=page, tab_id=process_tab_id).decode(),
         content_type="text/html; charset=utf-8",
     )
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = text_reply(
-        f'<iframe name="headerFrame" src="{escape(timer, quote=True)}"></iframe>'
-        f'<iframe name="pageFrame" src="{escape(learner_page, quote=True)}"></iframe>',
-        content_type="text/html; charset=utf-8",
-    )
+    def _frame_route(_request: Any) -> Reply:
+        if on_frame is not None:
+            on_frame(_request)
+        return text_reply(
+            f'<iframe name="headerFrame" src="{escape(timer, quote=True)}"></iframe>'
+            f'<iframe name="pageFrame" src="{escape(learner_page, quote=True)}"></iframe>',
+            content_type="text/html; charset=utf-8",
+        )
+
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = _frame_route
     routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = text_reply(
         _timer_header(attempt_id=attempt_id).decode(), content_type="text/html; charset=utf-8"
     )
@@ -642,6 +655,105 @@ def att_02_attempt_start_uncertain_protection(tc: Any) -> dict[str, Any]:
         ],
         "pending_intent": FRESH_INTENT,
         "final_cursor": final_state,
+    }
+
+
+@case(
+    "ATT-02-attempt-start-recovery-continue-no-id",
+    "an uncertain start without an attempt ID recovers only through Continue with one POST and a sealed identity before frame reads",
+    "ATT-02",
+)
+def att_02_attempt_start_recovery_continue_no_id(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    cursor_path, pending_bytes = _uncertain_from_lost_post(tc, cookies, "recovery-setup")
+    if cursor_path.read_bytes() != pending_bytes:
+        raise AssertionError("recovery-setup: pending learner cursor bytes changed")
+    if _decrypt_cursor(tc, cursor_path) != FRESH_INTENT:
+        raise AssertionError("recovery-setup: pending learner intent changed")
+
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    observed_post: dict[str, Any] = {}
+    observed_frame: dict[str, Any] = {}
+    holder: dict[str, str] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed_post)
+        return Reply(status=302, headers={"Location": holder["outer"]})
+
+    paths = _install_flow(
+        tc,
+        continue_summary,
+        post=_post,
+        page=1,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=TAB_ID,
+        on_frame=lambda _request: _observe_at_post(tc, observed_frame),
+    )
+    holder.update(paths)
+    recovered = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "recovery-continue-no-id", ASSERT_PARITY)
+    expect_exit(recovered, 0, tagged)
+    data = parse_success(tc, recovered, tagged)
+    if (
+        data.get("attempt_id") != 30
+        or data.get("page") != 1
+        or data.get("resumed") is not True
+    ):
+        raise AssertionError(f"{tagged}: unexpected recovery data: {data!r}")
+    assert_requests(
+        recovered,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if sum(1 for request in recovered.requests if request.method == "POST") != 1:
+        raise AssertionError(f"{tagged}: expected exactly one continue POST")
+    if "inProgress=true" not in paths["post"]:
+        raise AssertionError(f"{tagged}: recovery POST did not use inProgress=true: {paths['post']!r}")
+    _assert_cursor_sealed(
+        observed_post.get("cursor", {}), FRESH_INTENT, cookies, f"{tagged}-post"
+    )
+    _assert_lock_busy(observed_post.get("lock", {}), f"{tagged}-post")
+    _assert_cursor_sealed(
+        observed_frame.get("cursor", {}),
+        IDENTITY_SEALED_NO_VIEW,
+        cookies,
+        f"{tagged}-frame",
+    )
+    _assert_lock_busy(observed_frame.get("lock", {}), f"{tagged}-frame")
+    _check_fresh_cursor(tc, cookies, secrets, tag=tagged)
+    final_state = _decrypt_cursor(tc, cursor_path)
+    lock_after = _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(recovered, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in recovered.requests
+        ],
+        "intent_at_post": observed_post["cursor"]["state"],
+        "intent_at_frame": observed_frame["cursor"]["state"],
+        "final_cursor": final_state,
+        "lock_at_post": observed_post["lock"],
+        "lock_at_frame": observed_frame["lock"],
+        "lock_after": lock_after,
     }
 
 
