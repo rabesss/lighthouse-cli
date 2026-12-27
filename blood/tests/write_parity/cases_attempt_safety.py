@@ -946,6 +946,22 @@ def att_02_attempt_start_protection_missing(tc: Any) -> dict[str, Any]:
 
 
 @case(
+    "ATT-02-attempt-start-protection-mismatch",
+    "a summary whose referrer token differs from session protection refuses before POST without touching the cursor",
+    "ATT-02",
+)
+def att_02_attempt_start_protection_mismatch(tc: Any) -> dict[str, Any]:
+    mismatch = "FORM_REFERRER_MISMATCH_SENTINEL"
+    return _run_pre_post_refusal(
+        tc,
+        _summary_page(fields={"d2l_referrer": mismatch}),
+        "protection-mismatch",
+        "Quiz form protection could not be verified. Nothing was started.",
+        forbidden=mismatch,
+    )
+
+
+@case(
     "ATT-02-attempt-start-malformed-process",
     "a malformed start process response leaves the sealed no-ID uncertain intent and does not replay the POST",
     "ATT-02",
