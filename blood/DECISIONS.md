@@ -1152,3 +1152,33 @@ Coverage credits ATT-10 and ATT-21 (143 done / 1 blocked / 15 not started /
 159). The unverified recovery patches under `blood/recovery-wip/` remain
 untouched: the images/ATT-21 patch content is fully integrated by this change,
 while the navigation patch stays pending.
+
+## ATT-12/ATT-19 confirmation, dry-run and graded opt-in matrix
+
+Added `blood/tests/write_parity/cases_attempt_confirmations.py` (SHA-256
+`8d26133ba1459417cc2c5258bbc4688e106d680ff509fafbf5a9f3cfc045effb`) and
+its additive import/list entries in the write differential runner, preserving
+all existing ATT-07 submit and ATT-20 workflow modules and cases. The module
+adds eight ATT-12 comparisons and one ATT-19 gate matrix, plus the existing
+start guard/TTY cases under the ATT-19 filter.
+
+Verified on the source-matched fixture sha256
+`966e53f8c07fb1700d20819a7ec678aaf47e9ab8a9335fb662f9aebe47f2a396`:
+`--filter ATT-12` passes reference+native 8/8, `--filter ATT-19` passes
+reference+native 3/3, and the four supporting confirmation regressions
+`ATT-04-answer-confirmation-gates`, `ATT-09-attempt-forget-tty-confirmation`,
+`ATT-05-attempt-next-dry-run-help-cancel-guard` and
+`ATT-06-attempt-previous-dry-run-help-cancel-guard` pass reference+native 4/4.
+Evidence is published under `rewrite/att-12-evidence/` and
+`rewrite/att-19-evidence/`. Native-only distinction: the reference CLI has no
+`--allow-real-graded-attempt` flag; the reference run covers only shared
+malformed-flag usage and local-absent-refusal checks, while the native run
+additionally proves default-off fail-closed refusal before credentials,
+network, prompt or cursor mutation, rejects lookalike env/config inputs and
+labels graded writes in help (21/21 native checks). The eight ATT-12 cases
+cover command listings and every leaf help/`--json`, write dry-run plans
+without credentials or writes, read and local-forget exceptions, answer
+cancellation and malformed rejection before prompt/network, TTY decline and
+cancel prompts on stderr, next/previous TTY acceptance page changes, and
+submit cancellation plus final/graded warnings. Coverage credits ATT-12 and
+ATT-19 (152 done / 2 blocked / 5 not started / 159).
