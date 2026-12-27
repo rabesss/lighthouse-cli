@@ -478,3 +478,17 @@ RD-01..10); those 25 coverage rows are credited with the case IDs. Production
 and fixture binaries build. Role comparison files remain unstaged pending the
 orchestrator relay; downloads/sync, role/write groups and remaining CLI/NET/auth
 gaps stay pending.
+
+## Projection fixes and shared-layer integration checkpoint
+
+Integrated the projection/sanitization patch (`reads.blood`, `courseconf.blood`):
+semester and grade labels use the shared display sanitizer, config `safe_label`
+recovers only benign title-case keyword prose after all remaining sanitizer
+checks pass, config loading blanks unquoted non-finite tokens without rewriting
+bytes, config saving creates `0600` atomically, grade numbers reject booleans
+and non-finite values with bounds, and printable string weights stay raw.
+`get_value` now maps non-2xx responses through the shared HTTP phrase error
+(400 `Bad Request (HTTP 400).`, etc.). Shared differential on fixture
+`c89b0c0f…` passes 29/29 on both targets with no assertion changes. No coverage
+row is credited by this checkpoint: AUTH-04/06/11/14/21/23/24/25 and NET-01..08
+require their broader workflows, and downloads/sync remain `not started`.

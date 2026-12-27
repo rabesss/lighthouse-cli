@@ -36,6 +36,14 @@ so DL/SYNC rows stay `not started`. The reference-only development run of
 `download_parity` passes 21/21 (not acceptance); shared-parity gaps recorded
 in `rewrite/shared-parity.md` remain open.
 
+Projection integration checkpoint `dc69293` adds the TTY prompts, cookie
+reuse/CDP recovery, projection sanitization/config non-finite handling and
+HTTP status error wording. The shared differential now passes 29/29 on both
+targets (fixture sha256 `c89b0c0f6a1d7bbc9f468f4f5d62849856b88b40f98cff5a288c5db22f909b2b`).
+No additional coverage rows are marked done: the map remains 59 done / 100
+not started / 159. The shared rows (AUTH-04/06/11/14/21/23/24/25, NET-01..08)
+are broader than the 29 cases, and DL/SYNC native wiring is still pending.
+
 ## Root and CLI contract
 
 | ID | Old leaf | Old options / distinct workflow | Reference source | Reference tests | New command | Status | Comparison evidence |
