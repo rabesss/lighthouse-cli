@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import re
 from html import escape
 from typing import Any
 
-from auth_parity.harness import parse_json_document
-from read_parity.support import expect_exit
+from auth_parity.harness import DEFAULT_PASSPHRASE, Reply, parse_json_document
+from auth_parity.store_helpers import (
+    native_decrypt_artifact,
+    reference_decrypt_artifact,
+)
+from read_parity.support import ORIGIN, expect_exit
 from write_parity.support import (
     USAGE_MESSAGE,
     assert_requests,
@@ -127,6 +132,357 @@ def _start_routes(summary: bytes) -> dict[tuple[str, str], Any]:
         ("GET", SUMMARY_ROUTE): text_reply(
             summary.decode("utf-8"), content_type="text/html; charset=utf-8"
         ),
+    }
+
+
+START_OUTER = (
+    "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l"
+    "?ou=10&qi=20&isprv=&fromQB=0&inProgress=0"
+)
+START_INNER = (
+    "/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l"
+    "?ou=10&qi=20&isprv=&fromQB=0&inProgress=0"
+)
+START_PROCESS = (
+    "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l"
+    "?ou=10&qi=20&isprv=&fromQB=0&inProgress=0"
+)
+ATTEMPT_FRAME = (
+    "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l"
+    "?qi=20&ai=30&isprv=&dnb=0&drc=&pg=1&cfql=0&rldbsv=1&fromQB=0"
+    "&cft=&d2l_body_type=1&ou=10"
+)
+TIMER_ROUTE = (
+    "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l"
+    "?ou=10&isprv=&impcf=&qi=20&ai=30&dnb=0&cfql=0&fromQB=0&cft=&d2l_body_type=3"
+)
+PAGE_ROUTE = (
+    "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l"
+    "?ou=10&isprv=&impcf=&pg=1&qi=20&ai=30&dnb=0&cfql=0&fromQB=0"
+    "&showIncorrectOnly=1&cft=&d2l_body_type=3"
+)
+POST_SUMMARY = f"{SUMMARY_ROUTE}?qi=20&ou=10&cfql=0&inProgress=false"
+TAB_ID = "1234567890123"
+
+
+def _process_page() -> bytes:
+    return (
+        "<script>try {\r\n"
+        f" sessionStorage.setItem( 'D2L_BROWSER_TAB_ID', '{TAB_ID}' );\r\n"
+        "} catch( err ) {}\r\n"
+        " parent.GoToAttemptQuizAuto( 30,1,0 );\r\n"
+        "</script>"
+    ).encode()
+
+
+def _timer_header() -> bytes:
+    ticks = 621_355_968_000_000_000 + 1_791_000_000 * 10**7
+    return (
+        "<script>function OnTimeUp() {\n"
+        "      timeExceeded = true;\n"
+        "}\n"
+        'function Limit() { return typeof timeLimit == "undefined" ? 30000 : timeLimit; }</script>'
+        "<script>\n"
+        "\t\tvar quizId = 20;\n"
+        "\t\tvar isPreview = false;\n"
+        f"\t\tvar timeStartedTicks = {ticks};\n"
+        "\t\tvar attemptTimeLoggingQuizId = 20;\n"
+        "\t\tvar attemptTimeLoggingAttemptId = 30;\n"
+        "\t\tvar timeLimit = 240;\n"
+        "\t\tvar enforceTimeLimit = false;\n"
+        "\t\tvar timeExceeded = false;\n"
+        "\t\tvar hasAutoSubmit = true;\n"
+        "\t\tvar isPreviewFromQB = '0';\n"
+        "</script>"
+        "<script>var QuizAttemptViewState = {};\r\n"
+        "QuizAttemptViewState.showIncorrectOnly = true;</script>"
+    ).encode()
+
+
+def _learner_page() -> bytes:
+    hidden = {
+        "ou": "10",
+        "qi": "20",
+        "ai": "30",
+        "pg": "1",
+        "isprv": "",
+        "d2l_referrer": "SESSION_SENTINEL",
+        "d2l_controlMap": json.dumps([{"hdn_resp_101": ["z_r1"]}, {}]),
+        "z_r1": "0",
+    }
+    metadata = {
+        "object-id": "101",
+        "autosave-question-num": "1",
+        "autosave-page": "1",
+        "autosave-tid": "201",
+        "autosave-tvid": "300",
+        "autosave-is-saved": "False",
+    }
+    meta_html = "".join(
+        f'<div class="d2l-quiz-question-{key}"><input type="hidden" value="{value}"></div>'
+        for key, value in metadata.items()
+    )
+    rows = "".join(
+        f'<tr><td><input type="radio" name="tAtom201_300" id="tAtom201_300_{value}_id" '
+        f'value="{value}"></td><td><d2l-html-block html="&lt;p&gt;Answer {value}&lt;/p&gt;">'
+        "</d2l-html-block></td></tr>"
+        for value in ("o1", "o2")
+    )
+    question = (
+        '<div class="d2l-quiz-question-autosave-container">'
+        f"{meta_html}"
+        '<div><d2l-html-block html="Pick the right answer."></d2l-html-block></div>'
+        "<fieldset><legend>Question 1 options:</legend><table>"
+        f"{rows}</table></fieldset></div>"
+    )
+    fields = "".join(
+        f'<input name="{key}" type="hidden" value="{escape(value, quote=True)}">'
+        for key, value in hidden.items()
+    )
+    return f"<form>{fields}{question}</form>".encode()
+
+
+def _multipart_fields(request: Any) -> list[tuple[str, str]]:
+    content_type = request.headers.get("content-type", "")
+    match = re.fullmatch(r"multipart/form-data; boundary=([0-9a-f]{32})", content_type)
+    if match is None:
+        raise AssertionError(f"fresh: unexpected multipart Content-Type {content_type!r}")
+    boundary = match.group(1).encode("ascii")
+    delimiter = b"--" + boundary
+    body = request.body
+    if not body.startswith(delimiter + b"\r\n"):
+        raise AssertionError("fresh: multipart body lacks its opening boundary")
+    pos = len(delimiter)
+    fields: list[tuple[str, str]] = []
+    while True:
+        if body[pos : pos + 2] == b"--":
+            if body[pos:] != b"--\r\n":
+                raise AssertionError("fresh: malformed multipart closing boundary")
+            break
+        if body[pos : pos + 2] != b"\r\n":
+            raise AssertionError("fresh: malformed multipart boundary terminator")
+        pos += 2
+        head_end = body.find(b"\r\n\r\n", pos)
+        if head_end < 0:
+            raise AssertionError("fresh: unterminated multipart part headers")
+        head = body[pos:head_end].decode("utf-8")
+        disposition = re.fullmatch(
+            r'Content-Disposition: form-data; name="([A-Za-z0-9_]+)"', head
+        )
+        if disposition is None:
+            raise AssertionError(f"fresh: unexpected multipart part headers {head!r}")
+        value_start = head_end + 4
+        marker = b"\r\n" + delimiter
+        next_at = body.find(marker, value_start)
+        if next_at < 0:
+            raise AssertionError("fresh: multipart part lacks its next boundary")
+        value = body[value_start:next_at].decode("utf-8")
+        fields.append((disposition.group(1), value))
+        pos = next_at + 2 + len(delimiter)
+    return fields
+
+
+def _check_fresh_cursor(tc: Any, cookies: dict[str, str], _secrets: dict[str, str]) -> None:
+    path = tc.config / "learner-10-20.json"
+    if not path.is_file():
+        raise AssertionError("fresh: learner cursor was not written")
+    if (path.stat().st_mode & 0o777) != 0o600:
+        raise AssertionError("fresh: learner cursor mode is not 0600")
+    raw = path.read_bytes()
+    if b"4242" in raw or b"SESSION_SENTINEL" in raw:
+        raise AssertionError("fresh: cursor bytes contain plaintext identity data")
+    for value in cookies.values():
+        if value.encode() in raw:
+            raise AssertionError("fresh: cursor bytes contain a cookie value")
+    expected = {
+        "version": 1,
+        "origin": ORIGIN,
+        "mode": "learner",
+        "actor_id": 4242,
+        "course_id": 10,
+        "quiz_id": 20,
+        "status": "active",
+        "operation": None,
+        "attempt_id": 30,
+        "page": 1,
+        "timer": None,
+        "forward_only": False,
+        "tab_id": TAB_ID,
+        "frame_page": 1,
+        "show_incorrect_only": "true",
+        "page_state": None,
+    }
+    if tc.is_native:
+        envelope, state = native_decrypt_artifact(path, DEFAULT_PASSPHRASE)
+        if envelope.get("purpose") != "learner_attempt" or envelope.get("origin") != ORIGIN:
+            raise AssertionError(f"fresh: native cursor envelope mismatch: {envelope!r}")
+    else:
+        metadata, state = reference_decrypt_artifact(path, DEFAULT_PASSPHRASE)
+        if metadata != {}:
+            raise AssertionError(f"fresh: reference cursor metadata is not empty: {metadata!r}")
+    if state != expected:
+        raise AssertionError(f"fresh: cursor state mismatch: {state!r} != {expected!r}")
+
+
+@case(
+    "ATT-01-attempt-start-fresh",
+    "learner attempt start posts the summary form once and opens a fresh attempt",
+    "ATT-01",
+)
+def att_01_attempt_start_fresh(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    summary = _summary_page()
+    routes = _start_routes(summary)
+    routes[("POST", SUMMARY_ROUTE)] = Reply(status=302, headers={"Location": START_OUTER})
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = text_reply(
+        f'<iframe src="{escape(START_INNER, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l")] = text_reply(
+        f'<iframe name="hiddenFrame" src="{escape(START_PROCESS, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l")] = text_reply(
+        _process_page().decode(), content_type="text/html; charset=utf-8"
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = text_reply(
+        f'<iframe name="headerFrame" src="{escape(TIMER_ROUTE, quote=True)}"></iframe>'
+        f'<iframe name="pageFrame" src="{escape(PAGE_ROUTE, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = text_reply(
+        _timer_header().decode(), content_type="text/html; charset=utf-8"
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l")] = text_reply(
+        _learner_page().decode(), content_type="text/html; charset=utf-8"
+    )
+    install_routes(tc, routes)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(result, 0, "fresh")
+    if result.stderr != "":
+        raise AssertionError(f"fresh: unexpected stderr: {result.stderr[:500]!r}")
+    data = parse_success(tc, result, "fresh")
+    expected_data = {
+        "mode": "learner",
+        "course_id": 10,
+        "quiz_id": 20,
+        "attempt_id": 30,
+        "page": 1,
+        "questions": [
+            {
+                "question_id": 101,
+                "number": 1,
+                "text": "Pick the right answer.",
+                "kind": "single-choice",
+                "supported": True,
+                "choices": [
+                    {"choice_id": "o1", "text": "Answer o1"},
+                    {"choice_id": "o2", "text": "Answer o2"},
+                ],
+                "selected_choice_ids": [],
+                "blanks": [],
+                "images": [],
+                "saved": False,
+            }
+        ],
+        "has_next_control": False,
+        "has_previous_control": False,
+        "resumed": False,
+        "quiz": {
+            "name": "Week 3",
+            "forward_only": False,
+            "attempts_allowed": 2,
+            "time_limit_minutes": None,
+        },
+        "timer": None,
+    }
+    if data != expected_data:
+        raise AssertionError(f"fresh: success data mismatch: {data!r} != {expected_data!r}")
+    expected_requests = [
+        ("GET", WHOAMI_PATH),
+        ("GET", QUIZ_DETAIL_PATH),
+        ("GET", SUMMARY_PATH),
+        ("POST", POST_SUMMARY),
+        ("GET", START_OUTER),
+        ("GET", START_INNER),
+        ("GET", START_PROCESS),
+        ("GET", ATTEMPT_FRAME),
+        ("GET", TIMER_ROUTE),
+        ("GET", PAGE_ROUTE),
+    ]
+    assert_requests(result, expected_requests, "fresh", cookies=cookies)
+    post = result.requests[3]
+    if post.headers.get("origin") != ORIGIN:
+        raise AssertionError(f"fresh: POST Origin mismatch: {post.headers.get('origin')!r}")
+    if post.headers.get("referer") != ORIGIN + SUMMARY_PATH:
+        raise AssertionError(f"fresh: POST Referer mismatch: {post.headers.get('referer')!r}")
+    if post.headers.get("upgrade-insecure-requests") != "1":
+        raise AssertionError("fresh: POST lacks Upgrade-Insecure-Requests")
+    if post.headers.get("cache-control") != "max-age=0":
+        raise AssertionError("fresh: POST lacks Cache-Control max-age=0")
+    if post.headers.get("x-csrf-token"):
+        raise AssertionError("fresh: POST unexpectedly carried X-Csrf-Token")
+    fields = _multipart_fields(post)
+    expected_names = [
+        "d2l_action",
+        "d2l_actionparam",
+        "d2l_hitCode",
+        "d2l_rf",
+        "d2l_controlMapPrev",
+        "hps",
+        "drc",
+        "LockDownBrowserUrl",
+        "LockDownBrowserLaunchTimeout",
+        "d2l_controlMap",
+        "d2l_state",
+        "d2l_referrer",
+        "d2l_multiedit",
+        "d2l_stateScopes",
+        "d2l_stateGroups",
+        "d2l_statePageId",
+    ]
+    if [name for name, _ in fields] != expected_names:
+        raise AssertionError(
+            f"fresh: POST field order mismatch: {[name for name, _ in fields]!r}"
+        )
+    values = dict(fields)
+    if not (
+        values["d2l_hitCode"].startswith("1234567890")
+        and values["d2l_hitCode"].endswith("2")
+        and values["d2l_hitCode"][10:-1].isdigit()
+    ):
+        raise AssertionError(f"fresh: unexpected hit code {values['d2l_hitCode']!r}")
+    expected_values = {
+        "d2l_action": "Custom",
+        "d2l_actionparam": "1",
+        "d2l_rf": "",
+        "d2l_controlMapPrev": '{"ID":{},"SID":{}}',
+        "hps": "",
+        "drc": "0",
+        "LockDownBrowserUrl": "0",
+        "LockDownBrowserLaunchTimeout": "0",
+        "d2l_controlMap": "[{},{}]",
+        "d2l_state": '[{"1":["pagenum"]},[]]',
+        "d2l_referrer": "SESSION_SENTINEL",
+        "d2l_multiedit": '{"Controls":[]}',
+        "d2l_stateScopes": '{"1":["pagenum"]}',
+        "d2l_stateGroups": "",
+        "d2l_statePageId": "77",
+    }
+    for name, wanted in expected_values.items():
+        if values[name] != wanted:
+            raise AssertionError(
+                f"fresh: POST field {name} mismatch: {values[name]!r} != {wanted!r}"
+            )
+    _check_fresh_cursor(tc, cookies, secrets)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "attempt_id": data["attempt_id"],
+        "page": data["page"],
     }
 
 
