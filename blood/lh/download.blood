@@ -35,6 +35,7 @@ enum TextResult {
 enum ParseOutcome {
     Ok(Opts)
     Usage
+    Help
 }
 
 struct MEntry {
@@ -304,7 +305,7 @@ priv fn parse_opts(args: Vec<str>, is_sync: bool) -> ParseOutcome {
             continue
         }
         if !after_dash && arg == "--help" {
-            return .Usage
+            return .Help
         }
         if !after_dash && arg == "--json" {
             opts.json_output = true
@@ -1036,7 +1037,13 @@ priv fn validate_output_root(raw: str) -> TextResult needs { std.sys.Env, std.sy
             return .Err("Output directory is not a directory".clone())
         }
     }
-    .Ok(std.path.normalize(candidate))
+    let normalized = std.path.normalize(candidate)
+    let resolved = try {
+        std.path.resolve(normalized.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Unable to validate output directory".clone()),
+    }
+    .Ok(resolved)
 }
 
 priv fn course_boundary(dest: str) -> TextResult needs { std.sys.Env, std.sys.Fs } {
@@ -1064,10 +1071,22 @@ priv fn course_boundary(dest: str) -> TextResult needs { std.sys.Env, std.sys.Fs
     .Ok(absolute)
 }
 
+priv fn resolve_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let normalized = std.path.normalize(path.clone())
+    let resolved = try {
+        std.path.resolve(normalized)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(resolved)
+}
+
 priv fn validate_course_destination(root: str, dest: str) -> Option<str> needs { std.sys.Fs } {
     let normalized_root = std.path.normalize(root.clone())
     let normalized_dest = std.path.normalize(dest.clone())
-    if relative_under(normalized_root.clone(), normalized_dest.clone()) is .None {
+    let root_resolved = resolve_path(normalized_root.clone()) ?? return .Some("Unable to validate course destination".clone())
+    let dest_resolved = resolve_path(normalized_dest.clone()) ?? return .Some("Unable to validate course destination".clone())
+    if relative_under(root_resolved, dest_resolved) is .None {
         return .Some("Course destination escapes the output root".clone())
     }
     if has_symlink_between(normalized_dest.clone(), normalized_root.clone()) ||
@@ -1210,6 +1229,7 @@ priv fn atomic_write_file(path: str, data: Vec<u8>) -> bool needs { lh.native.Na
         file.abort()
         return false
     }
+    let temp = std.path.OsPath.to_str_lossy(file.temp_path())
     let committed = try {
         file.commit()?
         true
@@ -1217,6 +1237,11 @@ priv fn atomic_write_file(path: str, data: Vec<u8>) -> bool needs { lh.native.Na
         std.sys.IoError { .. } => false,
     }
     if !committed {
+        try {
+            std.sys.Fs.remove(temp)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
         return false
     }
     let bytes = std.bytes.of_str(path)
@@ -1367,6 +1392,62 @@ priv fn strict_nonneg_size(sz: std.json.Value) -> bool {
     }
 }
 
+priv fn strict_json_text_ok(text: str) -> bool {
+    let i: u64 = 0
+    let in_string = false
+    let escaped = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_string = true
+            i += 1
+            continue
+        }
+        if b == 'N' || b == 'I' {
+            return false
+        }
+        if b == '-' || (b >= '0' && b <= '9') {
+            let start = i
+            let has_float = false
+            i += 1
+            while i < text.len() {
+                let c = text.byte(i)
+                if c >= '0' && c <= '9' {
+                    i += 1
+                } else if c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+                    if c == '.' || c == 'e' || c == 'E' {
+                        has_float = true
+                    }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if has_float {
+                let token = text[start..i].clone()
+                let parsed = std.num.parse_f64(token) ?? return false
+                if !std.f64.is_finite(parsed) {
+                    return false
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
 priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
     let empty: Vec<MEntry> = Vec.new()
     if has_symlink_component(path.clone()) {
@@ -1378,6 +1459,9 @@ priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
     }
     let raw = read_file_bytes(path, 67108864) ?? return .Corrupt
     let text = std.text.from_utf8_slice(raw) ?? return .Corrupt
+    if !strict_json_text_ok(text.clone()) {
+        return .Corrupt
+    }
     let parsed = try {
         std.json.Value.parse(text)?
     } catch {
