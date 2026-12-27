@@ -3253,7 +3253,7 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if sub == "assignment" {
         if args.len() >= 3 && args[2] == "create" {
-            return lh.assess.run_assignment_create(args)
+            return lh.assess.run_assignment_create(args, lh.transport.clone_config(cfg.clone()))
         }
         if args.len() >= 3 && args[2] == "submissions" {
             return run_role_leaf(args, 3, cfg, 2, "instructor_submissions".clone(), "lh instructor assignment submissions COURSE FOLDER [OPTIONS]".clone(), "lh instructor assignment submissions".clone())

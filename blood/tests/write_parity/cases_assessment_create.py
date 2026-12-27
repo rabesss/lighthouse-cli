@@ -2009,3 +2009,889 @@ def create_03_assignment_create_dry_run(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("CREATE-03 failed: " + " | ".join(failures))
     return {"scenarios": 20}
+
+
+# ---------------------------------------------------------------------------
+# CREATE-04 — assignment create real write
+# ---------------------------------------------------------------------------
+
+CREATE04_COURSE = 22985
+ASSIGNMENT_ENDPOINT = f"/d2l/api/le/1.93/{CREATE04_COURSE}/dropbox/folders/"
+CREATE04_NEEDS_OPT_IN = (
+    "Refusing to create an assignment without --allow-real-assessment-create. "
+    "Pass --allow-real-assessment-create to confirm this remote write."
+)
+CREATE04_HIDDEN_RESPONSE_MARKER = "CREATE04_HIDDEN_VALUE"
+PROJECTED_ASSIGNMENT_RESPONSE_KEYS = [
+    "Id",
+    "Name",
+    "CategoryId",
+    "CustomInstructions",
+    "Availability",
+    "DueDate",
+    "IsHidden",
+    "Assessment",
+    "IsAnonymous",
+    "DropboxType",
+    "SubmissionType",
+    "CompletionType",
+    "GradeItemId",
+    "AllowOnlyUsersWithSpecialAccess",
+]
+
+
+def _expected_assignment_payload(
+    *,
+    name: str = "Practice Assignment",
+    instructions: str = "Write an answer",
+    submission_type: str = "text",
+) -> dict[str, Any]:
+    return {
+        "Name": name,
+        "CategoryId": None,
+        "CustomInstructions": {"Content": instructions, "Type": "Text"},
+        "Availability": None,
+        "GroupTypeId": None,
+        "DueDate": None,
+        "DisplayInCalendar": False,
+        "NotificationEmail": None,
+        "IsHidden": True,
+        "Assessment": None,
+        "IsAnonymous": False,
+        "DropboxType": 2,
+        "SubmissionType": 0 if submission_type == "file" else 1,
+        "CompletionType": 0,
+        "GradeItemId": None,
+        "AllowOnlyUsersWithSpecialAccess": False,
+    }
+
+
+def _assignment_response(
+    *,
+    id_value: Any = 701,
+    name: str = "Practice Assignment",
+    instructions: str = "Write an answer",
+    submission_type: str = "text",
+) -> dict[str, Any]:
+    return {
+        "Id": id_value,
+        "Name": name,
+        "CategoryId": None,
+        "CustomInstructions": {"Content": instructions, "Type": "Text"},
+        "Availability": None,
+        "GroupTypeId": None,
+        "DueDate": None,
+        "DisplayInCalendar": False,
+        "NotificationEmail": None,
+        "IsHidden": True,
+        "Assessment": None,
+        "IsAnonymous": False,
+        "DropboxType": 2,
+        "SubmissionType": 0 if submission_type == "file" else 1,
+        "CompletionType": 0,
+        "GradeItemId": None,
+        "AllowOnlyUsersWithSpecialAccess": False,
+        "UnknownSecret": CREATE04_HIDDEN_RESPONSE_MARKER,
+    }
+
+
+def _projected_assignment_response(response: dict[str, Any]) -> dict[str, Any]:
+    return {key: response[key] for key in PROJECTED_ASSIGNMENT_RESPONSE_KEYS}
+
+
+def _assignment_routes(
+    *,
+    home: Any = None,
+    post: Any = None,
+) -> dict[tuple[str, str], Any]:
+    return {
+        ("GET", CSRF_HOME): home if home is not None else _csrf_homepage(),
+        ("POST", ASSIGNMENT_ENDPOINT): post
+        if post is not None
+        else json_reply(_assignment_response()),
+    }
+
+
+def _assert_created_assignment_post(
+    tc: Any,
+    result: Any,
+    cookies: dict[str, str],
+    label: str,
+    *,
+    expected_payload: dict[str, Any],
+) -> None:
+    assert_requests(
+        result,
+        [("GET", CSRF_HOME), ("POST", ASSIGNMENT_ENDPOINT)],
+        label,
+        cookies=cookies,
+    )
+    post = result.requests[1]
+    request_headers = getattr(post, "headers", {})
+    content_type = request_headers.get("content-type", "")
+    if content_type != "application/json":
+        raise AssertionError(
+            f"{label}: unexpected POST Content-Type {content_type!r}"
+        )
+    csrf_header = request_headers.get("x-csrf-token", "")
+    if csrf_header != CSRF_TOKEN:
+        raise AssertionError(
+            f"{label}: POST carried wrong/missing X-Csrf-Token header: {csrf_header!r}"
+        )
+    content_length = request_headers.get("content-length", "")
+    if content_length != str(len(post.body)):
+        raise AssertionError(
+            f"{label}: POST Content-Length {content_length!r} != body length {len(post.body)}"
+        )
+    try:
+        body = json.loads(post.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AssertionError(f"{label}: POST body is not JSON: {exc}") from None
+    if body != expected_payload:
+        raise AssertionError(
+            f"{label}: assignment payload mismatch: {body!r} != {expected_payload!r}"
+        )
+    if list(body) != list(expected_payload):
+        raise AssertionError(
+            f"{label}: assignment payload key order mismatch: {list(body)!r}"
+        )
+
+
+@case(
+    "CREATE-04-assignment-create-real-write",
+    "assignment create confirmation, opt-in, CSRF bootstrap, single POST, projection, unknown outcomes and 4xx refusals",
+    "CREATE-04",
+)
+def create_04_assignment_create_real_write(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _assert_config_unchanged(label: str) -> None:
+        after = tree_state(tc.config)
+        if after != config_before:
+            raise AssertionError(f"{label}: config/session tree changed")
+
+    def _cancel_non_tty() -> None:
+        for json_mode in (True, False):
+            label = f"non-TTY cancel {'json' if json_mode else 'human'}"
+            install_routes(tc, _assignment_routes())
+            result = tc.run(
+                _assignment_create_argv(
+                    tc,
+                    str(CREATE04_COURSE),
+                    name="Practice Assignment",
+                    instructions="Write an answer",
+                    submission_type="text",
+                    json_output=json_mode,
+                    allow_real_native=True,
+                )
+            )
+            if json_mode:
+                _assert_plain_failure(
+                    tc,
+                    result,
+                    label,
+                    CREATE_NEEDS_YES,
+                    native_code="cancelled",
+                    native_details={"cancelled": True},
+                    reference_doc={"cancelled": True},
+                )
+                _assert_no_leaks(result, secrets, label)
+            else:
+                expect_exit(result, 1, label)
+                if result.stdout != "":
+                    raise AssertionError(f"{label}: expected empty stdout")
+                if canonical_message(stderr_error_line(result)) != CREATE_NEEDS_YES:
+                    raise AssertionError(
+                        f"{label}: stderr mismatch: {result.stderr[:300]!r}"
+                    )
+            if result.requests:
+                raise AssertionError(
+                    f"{label}: cancel contacted fixture: {len(result.requests)} requests"
+                )
+            _assert_config_unchanged(label)
+
+    def _opt_in_gate() -> None:
+        if tc.is_native:
+            for label, extra_env in (
+                ("missing opt-in", None),
+                (
+                    "env opt-in bypass",
+                    {
+                        "LH_ALLOW_REAL_ASSESSMENT_CREATE": "1",
+                        "LIGHTHOUSE_ALLOW_REAL_ASSESSMENT_CREATE": "1",
+                        "LH_ALLOW_REAL_ASSESSMENT_CREATION": "1",
+                    },
+                ),
+            ):
+                install_routes(tc, _assignment_routes())
+                result = tc.run(
+                    _assignment_create_argv(
+                        tc,
+                        str(CREATE04_COURSE),
+                        name="Practice Assignment",
+                        instructions="Write an answer",
+                        submission_type="text",
+                        json_output=True,
+                        yes=True,
+                    ),
+                    extra_env=extra_env,
+                )
+                _assert_plain_failure(
+                    tc,
+                    result,
+                    label,
+                    CREATE04_NEEDS_OPT_IN,
+                    native_code="refused",
+                    native_details=None,
+                    reference_doc={},
+                )
+                if result.requests:
+                    raise AssertionError(f"{label}: gate contacted fixture")
+                _assert_no_leaks(result, secrets, label)
+                _assert_config_unchanged(label)
+
+            install_routes(tc, _assignment_routes())
+            result = run_scripted_tty(
+                tc,
+                _assignment_create_argv(
+                    tc,
+                    str(CREATE04_COURSE),
+                    name="Practice Assignment",
+                    instructions="Write an answer",
+                    submission_type="text",
+                    json_output=True,
+                ),
+                timeout=10.0,
+            )
+            _assert_plain_failure(
+                tc,
+                result,
+                "tty missing opt-in",
+                CREATE04_NEEDS_OPT_IN,
+                native_code="refused",
+                native_details=None,
+                reference_doc={},
+            )
+            if "Create a hidden assignment" in result.stderr:
+                raise AssertionError("tty missing opt-in unexpectedly prompted")
+            if result.requests:
+                raise AssertionError("tty missing opt-in contacted fixture")
+        else:
+            label = "reference rejects unknown opt-in flag"
+            install_routes(tc, _assignment_routes())
+            result = tc.run(
+                _assignment_create_argv(
+                    tc,
+                    str(CREATE04_COURSE),
+                    name="Practice Assignment",
+                    instructions="Write an answer",
+                    submission_type="text",
+                    json_output=True,
+                    yes=True,
+                    extra=("--allow-real-assessment-create",),
+                )
+            )
+            expect_exit(result, 1, label)
+            doc = parse_json_document(result.stdout)
+            if doc != {"error": USAGE_MESSAGE}:
+                raise AssertionError(f"{label}: unexpected usage document: {doc!r}")
+            if USAGE_MESSAGE not in result.stderr:
+                raise AssertionError(f"{label}: missing sanitized usage error")
+            if "Usage:" not in result.stderr:
+                raise AssertionError(f"{label}: missing usage line")
+            if result.requests:
+                raise AssertionError(f"{label}: usage failure contacted fixture")
+            _assert_no_leaks(result, secrets, label)
+            _assert_config_unchanged(label)
+
+    def _real_create_json() -> None:
+        label = "real create json"
+        response = _assignment_response()
+        install_routes(tc, _assignment_routes(post=json_reply(response)))
+        result = tc.run(
+            _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                instructions="Write an answer",
+                submission_type="text",
+                json_output=True,
+                yes=True,
+                allow_real_native=True,
+            )
+        )
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:400]!r}"
+            )
+        data = parse_success(tc, result, label)
+        expected_doc = {
+            "course_id": CREATE04_COURSE,
+            "data": _projected_assignment_response(response),
+        }
+        if data != expected_doc:
+            raise AssertionError(
+                f"{label}: success document mismatch: {data!r} != {expected_doc!r}"
+            )
+        payload_data = data.get("data")
+        if not isinstance(payload_data, dict) or list(payload_data) != PROJECTED_ASSIGNMENT_RESPONSE_KEYS:
+            raise AssertionError(
+                f"{label}: projected assignment key order mismatch: {payload_data!r}"
+            )
+        _assert_created_assignment_post(
+            tc,
+            result,
+            cookies,
+            label,
+            expected_payload=_expected_assignment_payload(),
+        )
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+        )
+        _assert_config_unchanged(label)
+
+    def _real_create_human() -> None:
+        label = "real create human"
+        response = _assignment_response(
+            id_value="702",
+            name="Practice Assignment",
+            instructions="",
+            submission_type="file",
+        )
+        install_routes(tc, _assignment_routes(post=json_reply(response)))
+        result = tc.run(
+            _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                json_output=False,
+                yes=True,
+                allow_real_native=True,
+            )
+        )
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:400]!r}"
+            )
+        expected_doc = {
+            "course_id": CREATE04_COURSE,
+            "data": _projected_assignment_response(response),
+        }
+        try:
+            actual = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"{label}: human output is not JSON: {exc}") from None
+        if actual != expected_doc:
+            raise AssertionError(
+                f"{label}: human document mismatch: {actual!r} != {expected_doc!r}"
+            )
+        pretty = json.dumps(expected_doc, indent=2, ensure_ascii=False) + "\n"
+        if result.stdout != pretty:
+            raise AssertionError(
+                f"{label}: human pretty bytes mismatch: {result.stdout!r} != {pretty!r}"
+            )
+        _assert_created_assignment_post(
+            tc,
+            result,
+            cookies,
+            label,
+            expected_payload=_expected_assignment_payload(
+                name="Practice Assignment",
+                instructions="",
+                submission_type="file",
+            ),
+        )
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+        )
+        _assert_config_unchanged(label)
+
+    def _post_outcome_cases() -> None:
+        cases: list[tuple[str, Any, str, str]] = [
+            ("204 unknown", text_reply("", status=204), WRITE_UNKNOWN, "unknown_outcome"),
+            (
+                "missing assignment id",
+                json_reply({"Name": "Practice Assignment"}),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+            ),
+            ("zero assignment id", json_reply({"Id": 0}), WRITE_UNKNOWN, "unknown_outcome"),
+            ("negative assignment id", json_reply({"Id": -1}), WRITE_UNKNOWN, "unknown_outcome"),
+            ("bool assignment id", json_reply({"Id": True}), WRITE_UNKNOWN, "unknown_outcome"),
+            ("invalid string assignment id", json_reply({"Id": "not-a-number"}), WRITE_UNKNOWN, "unknown_outcome"),
+            ("non-object response", json_reply([{"Id": 701}]), WRITE_UNKNOWN, "unknown_outcome"),
+            (
+                "malformed json response",
+                text_reply(
+                    "{not-json FORBIDDEN_BAD_JSON_MARKER",
+                    content_type="application/json",
+                ),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+            ),
+            (
+                "401 after dispatch",
+                json_reply({"Message": "signed out"}, status=401),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+            ),
+            (
+                "429 no replay",
+                json_reply({"Message": "slow down"}, status=429),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+            ),
+            (
+                "502 no replay",
+                json_reply({"Message": "bad gateway"}, status=502),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+            ),
+            (
+                "403 permission",
+                json_reply({"Message": "FORBIDDEN_BODY_MARKER"}, status=403),
+                "Permission denied (HTTP 403).",
+                "permission",
+            ),
+            (
+                "404 not found",
+                json_reply({"Message": "NOT_FOUND_BODY_MARKER"}, status=404),
+                "Not found (HTTP 404).",
+                "not_found",
+            ),
+            (
+                "422 refusal",
+                json_reply({"Message": "UNPROCESSABLE_BODY_MARKER"}, status=422),
+                "Unprocessable Entity (HTTP 422).",
+                "refused",
+            ),
+        ]
+        for label, reply, message, code in cases:
+            install_routes(tc, _assignment_routes(post=reply))
+            result = tc.run(
+                _assignment_create_argv(
+                    tc,
+                    str(CREATE04_COURSE),
+                    name="Practice Assignment",
+                    instructions="Write an answer",
+                    submission_type="text",
+                    json_output=True,
+                    yes=True,
+                    allow_real_native=True,
+                )
+            )
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code=code,
+                native_details={"course_id": CREATE04_COURSE, "data": None},
+                reference_doc={
+                    "course_id": CREATE04_COURSE,
+                    "data": None,
+                    "error": message,
+                },
+            )
+            assert_requests(
+                result,
+                [("GET", CSRF_HOME), ("POST", ASSIGNMENT_ENDPOINT)],
+                label,
+                cookies=cookies,
+            )
+            _assert_no_leaks(
+                result,
+                secrets,
+                label,
+                forbidden=(
+                    "FORBIDDEN_BODY_MARKER",
+                    "NOT_FOUND_BODY_MARKER",
+                    "UNPROCESSABLE_BODY_MARKER",
+                    "FORBIDDEN_BAD_JSON_MARKER",
+                    CREATE04_HIDDEN_RESPONSE_MARKER,
+                ),
+            )
+            _assert_config_unchanged(label)
+
+    def _dropped_post() -> None:
+        label = "dropped POST"
+
+        def _drop(_request: Any) -> Any:
+            raise DropConnection("synthetic dropped POST connection")
+
+        install_routes(tc, _assignment_routes(post=_drop))
+        with mute_fixture_errors(tc.fixture):
+            result = tc.run(
+                _assignment_create_argv(
+                    tc,
+                    str(CREATE04_COURSE),
+                    name="Practice Assignment",
+                    instructions="Write an answer",
+                    submission_type="text",
+                    json_output=True,
+                    yes=True,
+                    allow_real_native=True,
+                ),
+                timeout=60.0,
+            )
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            WRITE_UNKNOWN,
+            native_code="unknown_outcome",
+            native_details={"course_id": CREATE04_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE04_COURSE,
+                "data": None,
+                "error": WRITE_UNKNOWN,
+            },
+        )
+        assert_requests(
+            result,
+            [("GET", CSRF_HOME), ("POST", ASSIGNMENT_ENDPOINT)],
+            label,
+            cookies=cookies,
+        )
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=("synthetic dropped", CREATE04_HIDDEN_RESPONSE_MARKER),
+        )
+        _assert_config_unchanged(label)
+
+    def _csrf_bootstrap_failures() -> None:
+        scenarios: list[tuple[str, Any, str, str]] = [
+            (
+                "csrf no script token",
+                text_reply(
+                    "<html><body><div>localStorage.setItem('XSRF.Token', 'div-only')</div></body></html>",
+                    content_type="text/html; charset=utf-8",
+                ),
+                NETWORK_ERROR,
+                "network",
+            ),
+            (
+                "csrf homepage 404",
+                json_reply({"Message": "homepage missing"}, status=404),
+                "Not found (HTTP 404).",
+                "not_found",
+            ),
+        ]
+        for label, home_reply, message, code in scenarios:
+            install_routes(tc, _assignment_routes(home=home_reply))
+            result = tc.run(
+                _assignment_create_argv(
+                    tc,
+                    str(CREATE04_COURSE),
+                    name="Practice Assignment",
+                    instructions="Write an answer",
+                    submission_type="text",
+                    json_output=True,
+                    yes=True,
+                    allow_real_native=True,
+                )
+            )
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code=code,
+                native_details={"course_id": CREATE04_COURSE, "data": None},
+                reference_doc={
+                    "course_id": CREATE04_COURSE,
+                    "data": None,
+                    "error": message,
+                },
+            )
+            assert_requests(
+                result,
+                [("GET", CSRF_HOME)],
+                label,
+                cookies=cookies,
+            )
+            _assert_no_leaks(
+                result,
+                secrets,
+                label,
+                forbidden=("homepage missing", "div-only"),
+            )
+            _assert_config_unchanged(label)
+
+    def _missing_session() -> None:
+        label = "missing session"
+        empty_config = tc.root / "create04-missing-session-config"
+        empty_config.mkdir(mode=0o700, exist_ok=True)
+        empty_config.chmod(0o700)
+        install_routes(tc, _assignment_routes())
+        env_key = "LH_CONFIG_DIR" if tc.is_native else "LIGHTHOUSE_CONFIG_DIR"
+        result = tc.run(
+            _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                instructions="Write an answer",
+                submission_type="text",
+                json_output=True,
+                yes=True,
+                allow_real_native=True,
+            ),
+            extra_env={env_key: str(empty_config)},
+        )
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            SESSION_EXPIRED,
+            native_code="session_expired",
+            native_details={"course_id": CREATE04_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE04_COURSE,
+                "data": None,
+                "error": SESSION_EXPIRED,
+            },
+        )
+        if result.requests:
+            raise AssertionError(f"{label}: missing session contacted fixture")
+        if list(empty_config.iterdir()):
+            raise AssertionError(f"{label}: missing session wrote config files")
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+        )
+        _assert_config_unchanged(label)
+
+    def _interactive() -> None:
+        prompt = (
+            f"Create a hidden assignment in course {CREATE04_COURSE}? [y/N]:"
+        )
+
+        def _accept() -> None:
+            label = "interactive accept"
+            response = _assignment_response()
+            install_routes(tc, _assignment_routes(post=json_reply(response)))
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                instructions="Write an answer",
+                submission_type="text",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[TtyAction(prompt, "y\n", stream="stderr")],
+                timeout=15.0,
+            )
+            expect_exit(result, 0, label)
+            if prompt not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing stderr prompt: {result.stderr[:400]!r}"
+                )
+            if "Create a hidden assignment" in result.stdout:
+                raise AssertionError(f"{label}: prompt unexpectedly leaked to stdout")
+            data = parse_success(tc, result, label)
+            if data != {
+                "course_id": CREATE04_COURSE,
+                "data": _projected_assignment_response(response),
+            }:
+                raise AssertionError(f"{label}: success document mismatch: {data!r}")
+            _assert_created_assignment_post(
+                tc,
+                result,
+                cookies,
+                label,
+                expected_payload=_expected_assignment_payload(),
+            )
+            _assert_no_leaks(
+                result,
+                secrets,
+                label,
+                forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+            )
+            _assert_config_unchanged(label)
+
+        def _invalid_then_yes() -> None:
+            label = "interactive invalid then yes"
+            response = _assignment_response()
+            install_routes(tc, _assignment_routes(post=json_reply(response)))
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                instructions="Write an answer",
+                submission_type="text",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[
+                    TtyAction(prompt, "maybe\n", stream="stderr", occurrence=0),
+                    TtyAction(prompt, " YES \n", stream="stderr", occurrence=1),
+                ],
+                timeout=15.0,
+            )
+            expect_exit(result, 0, label)
+            if result.stderr.count(prompt) < 2:
+                raise AssertionError(
+                    f"{label}: prompt was not repeated: {result.stderr[:500]!r}"
+                )
+            if "Error: invalid input" not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing invalid-input message: {result.stderr[:500]!r}"
+                )
+            data = parse_success(tc, result, label)
+            if data != {
+                "course_id": CREATE04_COURSE,
+                "data": _projected_assignment_response(response),
+            }:
+                raise AssertionError(f"{label}: success document mismatch: {data!r}")
+            _assert_created_assignment_post(
+                tc,
+                result,
+                cookies,
+                label,
+                expected_payload=_expected_assignment_payload(),
+            )
+            _assert_no_leaks(
+                result,
+                secrets,
+                label,
+                forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+            )
+            _assert_config_unchanged(label)
+
+        def _decline() -> None:
+            label = "interactive decline"
+            install_routes(tc, _assignment_routes())
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                instructions="Write an answer",
+                submission_type="text",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[TtyAction(prompt, "\n", stream="stderr")],
+                timeout=15.0,
+            )
+            expect_exit(result, 1, label)
+            if prompt not in result.stderr or CREATE_NEEDS_YES not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing prompt/cancel stderr: {result.stderr[:500]!r}"
+                )
+            doc = parse_json_document(result.stdout)
+            if tc.is_native:
+                if set(doc) != {"ok", "error", "details"}:
+                    raise AssertionError(
+                        f"{label}: native cancel keys mismatch: {doc!r}"
+                    )
+                if doc.get("ok") is not False:
+                    raise AssertionError(f"{label}: native ok must be false")
+                error = doc.get("error")
+                if (
+                    not isinstance(error, dict)
+                    or error.get("code") != "cancelled"
+                    or error.get("message") != CREATE_NEEDS_YES
+                ):
+                    raise AssertionError(
+                        f"{label}: native cancel error mismatch: {error!r}"
+                    )
+                if doc.get("details") != {"cancelled": True}:
+                    raise AssertionError(
+                        f"{label}: native cancel details mismatch: {doc.get('details')!r}"
+                    )
+            elif doc != {"cancelled": True}:
+                raise AssertionError(
+                    f"{label}: reference cancel doc mismatch: {doc!r}"
+                )
+            if result.requests:
+                raise AssertionError(
+                    f"{label}: declined confirmation sent requests"
+                )
+            _assert_no_leaks(result, secrets, label)
+            _assert_config_unchanged(label)
+
+        def _eof_aborts() -> None:
+            label = "interactive EOF"
+            install_routes(tc, _assignment_routes())
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE04_COURSE),
+                name="Practice Assignment",
+                instructions="Write an answer",
+                submission_type="text",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[TtyAction(prompt, b"\x04", stream="stderr")],
+                timeout=15.0,
+            )
+            expect_exit(result, 1, label)
+            if "Aborted!" not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing Aborted! stderr: {result.stderr[:400]!r}"
+                )
+            if result.stdout.strip() != "":
+                raise AssertionError(
+                    f"{label}: unexpected stdout on abort: {result.stdout[:400]!r}"
+                )
+            if result.requests:
+                raise AssertionError(f"{label}: EOF sent requests")
+            _assert_no_leaks(result, secrets, label)
+            _assert_config_unchanged(label)
+
+        for label, fn in (
+            ("accept", _accept),
+            ("invalid-then-yes", _invalid_then_yes),
+            ("decline", _decline),
+            ("eof", _eof_aborts),
+        ):
+            _check(f"interactive-{label}", fn)
+
+    _check("non-tty-cancel", _cancel_non_tty)
+    _check("opt-in-gate", _opt_in_gate)
+    _check("real-create-json", _real_create_json)
+    _check("real-create-human", _real_create_human)
+    _check("post-outcomes", _post_outcome_cases)
+    _check("dropped-post", _dropped_post)
+    _check("csrf-failures", _csrf_bootstrap_failures)
+    _check("missing-session", _missing_session)
+    _check("interactive", _interactive)
+
+    assert_no_secrets_in_config(tc, secrets)
+    _assert_config_unchanged("final")
+    if failures:
+        raise AssertionError("CREATE-04 failed: " + " | ".join(failures))
+    return {"scenarios": 30}

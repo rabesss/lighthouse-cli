@@ -1211,9 +1211,99 @@ priv fn assignment_usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-pub fn run_assignment_create(args: Vec<str>) -> u8 needs {
+priv fn confirm_assignment_create(course_id: u64) -> ConfirmOutcome needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Create a hidden assignment in course ${course_id}? [y/N]:"
+    while true {
+        emit_err_raw(question.clone())
+        emit_out(" ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Aborted,
+        }
+    }
+    .Declined
+}
+
+priv fn post_assignment_create(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    payload: std.json.Value,
+) -> PostOutcome needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/"
+    let body_text = std.json.encode(payload)
+    let body = std.bytes.of_str(body_text)
+    let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        origin,
+        path,
+        cookie,
+        headers,
+        body,
+        WRITE_TIMEOUT_MS,
+        WRITE_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(_) => .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 204 || status == 401 || status == 429 || status >= 500 ||
+               (status >= 300 && status < 400) {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            if status < 200 || status >= 300 {
+                return .Err(write_failure(
+                    status_failure_code(status).clone(),
+                    http_status_message(status),
+                ))
+            }
+            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if !parsed.is_object() {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            let assignment_id = match parsed.get_view("Id") {
+                .Some(value) => value,
+                .None => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if lh.api.positive_id_value(assignment_id) is .None {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+pub fn run_assignment_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
 } {
     let parsed = match parse_assignment_args(args.clone()) {
         .Help => {
@@ -1282,10 +1372,87 @@ pub fn run_assignment_create(args: Vec<str>) -> u8 needs {
             .None,
         )
     }
-    assessment_failure(
-        "refused",
-        "Real assessment creation is not available yet.",
-        parsed.json_output,
-        .None,
-    )
+    if !parsed.yes {
+        match confirm_assignment_create(parsed.course_id) {
+            .Confirmed => (),
+            .Declined => {
+                let details = cancelled_details()
+                return assessment_failure(
+                    "cancelled",
+                    NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+            .Aborted => {
+                emit_err("Aborted!")
+                return 1
+            },
+        }
+    }
+    let cookies = match load_session_for_write() {
+        .Ok(value) => value,
+        .Failed => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "session_expired",
+                SESSION_EXPIRED_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let cookie = lh.store.cookie_header(cookies)
+    let csrf_token = match fetch_csrf_token(lh.transport.clone_config(cfg.clone()), cookie.clone()) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let created = match post_assignment_create(
+        lh.transport.clone_config(cfg),
+        cookie,
+        csrf_token,
+        parsed.course_id,
+        payload,
+    ) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let projected = match lh.role.project(created) {
+        .Ok(value) => value,
+        .Err(_) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "storage",
+                "Command failed.",
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let doc = obj()
+    doc.push("course_id", uintv(parsed.course_id))
+    doc.push("data", projected)
+    let value = doc.finish()
+    if parsed.json_output {
+        emit_out("${ok_envelope(value)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
 }
