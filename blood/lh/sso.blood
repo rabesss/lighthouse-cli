@@ -876,7 +876,6 @@ pub fn prompt_line(prompt: str, to_stderr: bool) -> PromptResult needs {
     std.sys.Poll,
     std.sys.Signals,
 } {
-    prompt_write(prompt, to_stderr)
     let sigs = Vec.new<std.sys.Signal>()
     sigs.push(std.sys.Signal.Int)
     let watcher_opt: Option<std.sys.SignalWatcher> = try {
@@ -884,6 +883,7 @@ pub fn prompt_line(prompt: str, to_stderr: bool) -> PromptResult needs {
     } catch {
         std.sys.IoError { .. } => .None,
     }
+    prompt_write(prompt, to_stderr)
     match watcher_opt {
         .None => read_cooked_line(),
         .Some(watcher) => {

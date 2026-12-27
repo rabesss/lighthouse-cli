@@ -59,6 +59,7 @@ from .support import (
     run_grade_list,
     run_scripted_tty,
     run_tty_delayed_hidden_prompt,
+    run_tty_with_signal_delay,
     seed_cookies,
     set_auth_step,
     set_auth_username,
@@ -730,63 +731,118 @@ def login_human_tty_explicit_totp_stays_auto(tc: TargetCase) -> dict[str, Any]:
     return {"requests": len(result.requests)}
 
 
+def _run_ctrl_c_at_username(
+    tc: TargetCase,
+    *,
+    json_output: bool,
+    flow_tag: str,
+    label_prefix: str,
+    delay_signal_watcher: bool = False,
+) -> None:
+    reference_json = (
+        '{"success": false, "error": "Interrupted by user"}\n'
+    )
+    native_json = (
+        '{"ok":false,"error":{"code":"auth_failed","message":"Interrupted by user"}}\n'
+    )
+    flow = make_flow(flow_tag)
+    secrets = flow_secrets(flow)
+    tc.fixture.reset(build_sso_scenario(flow))
+    args = ["auth", "login", "--json"] if json_output else ["auth", "login"]
+    stream = "stderr" if json_output else "stdout"
+    actions = [
+        TtyAction(
+            "Username (email): ",
+            lambda proc: proc.send_signal(signal.SIGINT),
+            stream=stream,
+        )
+    ]
+    label = f"{label_prefix} {'json' if json_output else 'human'}"
+    if delay_signal_watcher and tc.is_native:
+        result, delay_started, delay_completed = run_tty_with_signal_delay(
+            tc,
+            args,
+            extra_env=cleared_auth_env(tc),
+            actions=actions,
+            timeout=15.0,
+        )
+    else:
+        result = run_scripted_tty(
+            tc,
+            args,
+            extra_env=cleared_auth_env(tc),
+            actions=actions,
+            timeout=15.0,
+        )
+    expect_exit(result, 130, label)
+    if delay_signal_watcher and tc.is_native and (
+        not delay_started or not delay_completed
+    ):
+        raise AssertionError(
+            f"{label}: signal watcher delay did not complete "
+            f"(started={delay_started}, completed={delay_completed})"
+        )
+    if json_output:
+        raw_doc, message = parse_failure(tc, result, label, exit_code=130)
+        if message != "Interrupted by user":
+            raise AssertionError(f"{label}: message mismatch: {message!r}")
+        if not tc.is_native and raw_doc != {
+            "success": False,
+            "error": "Interrupted by user",
+        }:
+            raise AssertionError(f"{label}: reference JSON shape mismatch: {raw_doc!r}")
+        _assert_exact_text(
+            result.stderr,
+            "Username (email): Error: Interrupted by user\n",
+            f"{label} stderr",
+        )
+        _assert_exact_text(
+            result.stdout,
+            native_json if tc.is_native else reference_json,
+            f"{label} stdout",
+        )
+    else:
+        _assert_exact_text(result.stdout, "Username (email): ", f"{label} stdout")
+        _assert_exact_text(result.stderr, "\nInterrupted.\n", f"{label} stderr")
+    if result.requests:
+        raise AssertionError(f"{label}: interrupted login contacted the network")
+    for name in ("cookies.json", "session.json", "credentials.json", "authenticator.json"):
+        if (tc.config / name).exists():
+            raise AssertionError(f"{label}: interrupted login wrote {name}")
+    _assert_clean_result(result, secrets, label)
+    assert_config_private(tc)
+
+
 @case(
     "AUTH11-login-tty-ctrl-c-at-username",
     "Ctrl-C at the username prompt exits 130 with no request for JSON and human output",
     "AUTH-11", "AUTH-04",
 )
 def login_tty_ctrl_c_at_username(tc: TargetCase) -> dict[str, Any]:
-    reference_json = (
-        '{"success": false, "error": "Interrupted by user"}\n'
-    )
     for json_output in (True, False):
-        flow = make_flow("S11CJ" if json_output else "S11CH")
-        secrets = flow_secrets(flow)
-        tc.fixture.reset(build_sso_scenario(flow))
-        args = ["auth", "login", "--json"] if json_output else ["auth", "login"]
-        stream = "stderr" if json_output else "stdout"
-        result = run_scripted_tty(
+        _run_ctrl_c_at_username(
             tc,
-            args,
-            extra_env=cleared_auth_env(tc),
-            actions=[
-                TtyAction(
-                    "Username (email): ",
-                    lambda proc: proc.send_signal(signal.SIGINT),
-                    stream=stream,
-                )
-            ],
-            timeout=15.0,
+            json_output=json_output,
+            flow_tag="S11CJ" if json_output else "S11CH",
+            label_prefix="AUTH-11 Ctrl-C",
         )
-        label = f"AUTH-11 Ctrl-C {'json' if json_output else 'human'}"
-        expect_exit(result, 130, label)
-        if json_output:
-            raw_doc, message = parse_failure(tc, result, label, exit_code=130)
-            if message != "Interrupted by user":
-                raise AssertionError(f"{label}: message mismatch: {message!r}")
-            if not tc.is_native and raw_doc != {
-                "success": False,
-                "error": "Interrupted by user",
-            }:
-                raise AssertionError(f"{label}: reference JSON shape mismatch: {raw_doc!r}")
-            _assert_exact_text(
-                result.stderr,
-                "Username (email): Error: Interrupted by user\n",
-                f"{label} stderr",
-            )
-            _assert_exact_text(result.stdout, reference_json if not tc.is_native else result.stdout, f"{label} stdout")
-            if tc.is_native and not result.stdout.strip():
-                raise AssertionError(f"{label}: native JSON interrupt produced no document")
-        else:
-            _assert_exact_text(result.stdout, "Username (email): ", f"{label} stdout")
-            _assert_exact_text(result.stderr, "\nInterrupted.\n", f"{label} stderr")
-        if result.requests:
-            raise AssertionError(f"{label}: interrupted login contacted the network")
-        for name in ("cookies.json", "session.json", "credentials.json", "authenticator.json"):
-            if (tc.config / name).exists():
-                raise AssertionError(f"{label}: interrupted login wrote {name}")
-        _assert_clean_result(result, secrets, label)
-        assert_config_private(tc)
+    return {"scenarios": 2}
+
+
+@case(
+    "AUTH11-login-tty-ctrl-c-before-signal-watcher",
+    "Ctrl-C sent at the username prompt stays caught when native signal watcher setup is delayed",
+    "AUTH-11", "AUTH-04",
+)
+def login_tty_ctrl_c_before_signal_watcher(tc: TargetCase) -> dict[str, Any]:
+    for json_output in (True, False):
+        _run_ctrl_c_at_username(
+            tc,
+            json_output=json_output,
+            flow_tag="S11RJ" if json_output else "S11RH",
+            label_prefix="AUTH-11 Ctrl-C watcher-delay",
+            delay_signal_watcher=True,
+        )
     return {"scenarios": 2}
 
 

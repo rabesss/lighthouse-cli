@@ -395,6 +395,53 @@ def _delay_trace_state(trace_path: Path) -> tuple[bool, bool]:
     return "delay-start" in lines, "delay-end" in lines
 
 
+def _signal_delay_trace_state(trace_path: Path) -> tuple[bool, bool]:
+    try:
+        lines = trace_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False, False
+    return "signal-delay-start" in lines, "signal-delay-end" in lines
+
+
+def run_tty_with_signal_delay(
+    tc: TargetCase,
+    args: list[str],
+    *,
+    actions: list[TtyAction] | tuple[TtyAction, ...] = (),
+    passphrase: str | None = DEFAULT_PASSPHRASE,
+    extra_env: dict[str, str | None] | None = None,
+    timeout: float = 15.0,
+    delay_ms: int = 600,
+) -> tuple[Result, bool, bool]:
+    """Run a scripted TTY while delaying the native SIGINT watcher setup.
+
+    The shim delays the first sigprocmask call that includes SIGINT. The
+    returned booleans report whether the delay started and completed.
+    """
+    shim = _compile_tty_delay_shim(tc)
+    trace_path = tc.tmp / "lh-signal-delay-trace.log"
+    with contextlib.suppress(FileNotFoundError):
+        trace_path.unlink()
+    merged_extra: dict[str, str | None] = dict(extra_env or {})
+    merged_extra.update(
+        {
+            "LD_PRELOAD": str(shim),
+            "LH_TEST_SIGNAL_DELAY_MS": str(delay_ms),
+            "LH_TEST_SIGNAL_DELAY_TRACE": str(trace_path),
+        }
+    )
+    result = run_scripted_tty(
+        tc,
+        args,
+        actions=actions,
+        passphrase=passphrase,
+        extra_env=merged_extra,
+        timeout=timeout,
+    )
+    delay_started, delay_completed = _signal_delay_trace_state(trace_path)
+    return result, delay_started, delay_completed
+
+
 def run_tty_delayed_hidden_prompt(
     tc: TargetCase,
     args: list[str],

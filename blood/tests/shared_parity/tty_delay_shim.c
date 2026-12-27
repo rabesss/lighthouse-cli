@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,9 +16,20 @@
 #include <unistd.h>
 
 static int delayed_once = 0;
+static int signal_delayed_once = 0;
 
 static void mark_event(const char *event) {
     const char *path = getenv("LH_TEST_TTY_DELAY_TRACE");
+    if (!path || !*path) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    ssize_t ignored = write(fd, event, strlen(event));
+    (void)ignored;
+    close(fd);
+}
+
+static void mark_signal_event(const char *event) {
+    const char *path = getenv("LH_TEST_SIGNAL_DELAY_TRACE");
     if (!path || !*path) return;
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) return;
@@ -35,6 +47,26 @@ static int take_delay(void) {
 static void delay_once(void) {
     const char *ms = getenv("LH_TEST_TTY_DELAY_MS");
     if (ms && atoi(ms) > 0) usleep((useconds_t)atoi(ms) * 1000);
+}
+
+static int take_signal_delay(void) {
+    if (__atomic_exchange_n(&signal_delayed_once, 1, __ATOMIC_SEQ_CST) != 0) return 0;
+    const char *ms = getenv("LH_TEST_SIGNAL_DELAY_MS");
+    return ms && atoi(ms) > 0;
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    static int (*real_sigprocmask)(int, const sigset_t *, sigset_t *) = NULL;
+    if (!real_sigprocmask) real_sigprocmask = dlsym(RTLD_NEXT, "sigprocmask");
+    if (set != NULL && sigismember(set, SIGINT) == 1 && take_signal_delay()) {
+        const char *ms = getenv("LH_TEST_SIGNAL_DELAY_MS");
+        mark_signal_event("signal-delay-start\n");
+        if (ms && atoi(ms) > 0) usleep((useconds_t)atoi(ms) * 1000);
+        int rc = real_sigprocmask(how, set, oldset);
+        mark_signal_event("signal-delay-end\n");
+        return rc;
+    }
+    return real_sigprocmask(how, set, oldset);
 }
 
 int ioctl(int fd, unsigned long request, ...) {
