@@ -1332,6 +1332,20 @@ priv fn get_entry_str(entry: std.json.Value, key: str) -> Option<str> {
     .None
 }
 
+priv fn entry_size_u64(entry: std.json.Value) -> Option<u64> {
+    let sz = entry.get_view("size") ?? return .None
+    match sz {
+        .Number { value } => {
+            if value.text.is_empty() {
+                return .None
+            }
+            let parsed = std.num.parse_u64(value.text.clone()) ?? return .None
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
 priv fn normalize_entry(entry: std.json.Value) -> std.json.Value {
     if !entry.is_object() {
         return entry.clone()
@@ -1926,6 +1940,70 @@ priv fn reserve_topic_path(
     .Err("Command failed.".clone())
 }
 
+priv fn multi_synced_entry(dest: str, plan: DlTopicPlan, manifest: Manifest) -> Option<EntryRec> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    lh.native.Native,
+} {
+    let tid = "${plan.topic_id}"
+    let entry = mget(manifest, tid.clone()) ?? return .None
+    if !entry.is_object() {
+        return .None
+    }
+    let manifest_lm = get_entry_str(entry.clone(), "last_modified") ?? return .None
+    if manifest_lm != plan.last_modified {
+        return .None
+    }
+    let filename = get_entry_str(entry.clone(), "filename") ?? return .None
+    if filename.is_empty() || filename == "." || filename == ".." || filename.starts_with("/") {
+        return .None
+    }
+    if !safe_topic_manifest_filename(filename.clone()) {
+        return .None
+    }
+    let expected_size = entry_size_u64(entry.clone()) ?? return .None
+    let expected_sha = normalize_sha(get_entry_str(entry.clone(), "sha256") ?? "".clone())
+    if expected_sha.is_empty() {
+        return .None
+    }
+    let planned_rel = if plan.module_path.is_empty() {
+        plan.path_name.clone()
+    } else {
+        "${plan.module_path}/${plan.path_name}"
+    }
+    let ignored = Vec.new<str>()
+    let pair = match topic_directory(dest, planned_rel, mut ignored, false) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let candidate = std.path.normalize("${pair.dir}/${filename}")
+    if relative_under(pair.course_root.clone(), candidate.clone()) is .None {
+        return .None
+    }
+    let resolved_root = resolve_path(pair.course_root.clone()) ?? return .None
+    let resolved_candidate = resolve_path(candidate.clone()) ?? return .None
+    if relative_under(resolved_root, resolved_candidate) is .None {
+        return .None
+    }
+    if !file_sha_matches(candidate.clone(), expected_size, expected_sha.clone()) {
+        return .None
+    }
+    let dir_rel = relative_under(pair.course_root.clone(), pair.dir.clone()) ?? "".clone()
+    let rel_path = if dir_rel.is_empty() {
+        filename.clone()
+    } else {
+        "${dir_rel}/${filename}"
+    }
+    .Some(EntryRec {
+        topic_id: tid,
+        filename: filename,
+        path: rel_path,
+        size: expected_size,
+        sha256: expected_sha,
+        kind: "file".clone(),
+    })
+}
+
 struct MultiCourseRun {
     org_id: u64
     course_name: str
@@ -1934,6 +2012,7 @@ struct MultiCourseRun {
     topic_count: u64
     planned: Vec<DlTopicPlan>
     downloaded: Vec<EntryRec>
+    skipped: Vec<EntryRec>
     errors: Vec<ErrRec>
     manifest_total: u64
     empty: bool
@@ -3086,6 +3165,7 @@ priv fn run_multi_course(
     dry_run: bool,
     force: bool,
     types: str,
+    is_sync: bool,
 ) -> MultiCourseRun needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -3104,7 +3184,7 @@ priv fn run_multi_course(
                 manifest_path: "".clone(),
                 topic_count: 0,
                 planned: Vec.new<DlTopicPlan>(),
-                downloaded: Vec.new<EntryRec>(),
+                downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
                 errors: Vec.new<ErrRec>(),
                 manifest_total: 0,
                 empty: false,
@@ -3121,7 +3201,7 @@ priv fn run_multi_course(
             manifest_path: "".clone(),
             topic_count: 0,
             planned: Vec.new<DlTopicPlan>(),
-            downloaded: Vec.new<EntryRec>(),
+            downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: false,
@@ -3139,7 +3219,7 @@ priv fn run_multi_course(
                 manifest_path: "".clone(),
                 topic_count: 0,
                 planned: Vec.new<DlTopicPlan>(),
-                downloaded: Vec.new<EntryRec>(),
+                downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
                 errors: Vec.new<ErrRec>(),
                 manifest_total: 0,
                 empty: false,
@@ -3156,7 +3236,7 @@ priv fn run_multi_course(
             manifest_path: "".clone(),
             topic_count: 0,
             planned: Vec.new<DlTopicPlan>(),
-            downloaded: Vec.new<EntryRec>(),
+            downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: false,
@@ -3205,7 +3285,7 @@ priv fn run_multi_course(
             manifest_path: manifest_path.clone(),
             topic_count: plans.len(),
             planned: Vec.new<DlTopicPlan>(),
-            downloaded: Vec.new<EntryRec>(),
+            downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
             errors: errs,
             manifest_total: 0,
             empty: false,
@@ -3221,7 +3301,7 @@ priv fn run_multi_course(
             manifest_path: manifest_path.clone(),
             topic_count: plans.len(),
             planned: plans.clone(),
-            downloaded: Vec.new<EntryRec>(),
+            downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: false,
@@ -3248,7 +3328,7 @@ priv fn run_multi_course(
                     manifest_path: manifest_path.clone(),
                     topic_count: 0,
                     planned: Vec.new<DlTopicPlan>(),
-                    downloaded: Vec.new<EntryRec>(),
+                    downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
                     errors: errs,
                     manifest_total: 0,
                     empty: true,
@@ -3264,7 +3344,7 @@ priv fn run_multi_course(
             manifest_path: manifest_path.clone(),
             topic_count: 0,
             planned: Vec.new<DlTopicPlan>(),
-            downloaded: Vec.new<EntryRec>(),
+            downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: true,
@@ -3293,7 +3373,7 @@ priv fn run_multi_course(
                     manifest_path: manifest_path.clone(),
                     topic_count: plans.len(),
                     planned: Vec.new<DlTopicPlan>(),
-                    downloaded: Vec.new<EntryRec>(),
+                    downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
                     errors: errs,
                     manifest_total: 0,
                     empty: false,
@@ -3318,6 +3398,7 @@ priv fn run_multi_course(
         force,
     )
     let downloaded = Vec.new<EntryRec>()
+    let skipped = Vec.new<EntryRec>()
     let errors = Vec.new<ErrRec>()
     let total = plans.len()
     let index: u64 = 0
@@ -3328,6 +3409,15 @@ priv fn run_multi_course(
             plan.path_name.clone()
         } else {
             "${plan.module_path}/${plan.path_name}"
+        }
+        if is_sync {
+            match multi_synced_entry(dest.clone(), plan.clone(), manifest.clone()) {
+                .Some(entry) => {
+                    skipped.push(entry);
+                    continue
+                },
+                .None => (),
+            }
         }
         let warnings = Vec.new<str>()
         let dir_result = topic_directory(dest.clone(), planned_rel.clone(), mut warnings, true)
@@ -3520,6 +3610,7 @@ priv fn run_multi_course(
         topic_count: total,
         planned: Vec.new<DlTopicPlan>(),
         downloaded: downloaded.clone(),
+        skipped: skipped.clone(),
         errors: errors.clone(),
         manifest_total: manifest.entries.len(),
         empty: false,
@@ -3614,6 +3705,17 @@ priv fn duplicate_count(downloaded: Vec<EntryRec>) -> u64 {
     duplicate_values(downloaded).len()
 }
 
+priv fn tracked_entries(run: MultiCourseRun) -> Vec<EntryRec> {
+    let entries = Vec.new<EntryRec>()
+    for entry in run.skipped.clone() {
+        entries.push(entry.clone())
+    }
+    for entry in run.downloaded.clone() {
+        entries.push(entry.clone())
+    }
+    entries
+}
+
 priv fn multi_course_json(run: MultiCourseRun, sem_name: str, root: str, dry_run: bool, is_sync: bool) -> std.json.Value {
     let course = std.json.object()
     course.push("course_id", jint(run.org_id))
@@ -3661,12 +3763,16 @@ priv fn multi_course_json(run: MultiCourseRun, sem_name: str, root: str, dry_run
         downloaded.push(pipeline_entry_value(entry))
     }
     course.push("downloaded", jlist(downloaded))
-    course.push("skipped", jlist(Vec.new<std.json.Value>()))
+    let skipped = Vec.new<std.json.Value>()
+    for entry in run.skipped.clone() {
+        skipped.push(pipeline_entry_value(entry))
+    }
+    course.push("skipped", jlist(skipped))
     course.push("updated", jlist(Vec.new<std.json.Value>()))
     if is_sync {
         course.push("orphaned", jlist(Vec.new<std.json.Value>()))
     }
-    course.push("duplicates", jlist(duplicate_values(run.downloaded.clone())))
+    course.push("duplicates", jlist(duplicate_values(tracked_entries(run.clone()))))
     course.push("errors", jlist(safe_error_values(run.errors.clone())))
     course.push("assignments_downloaded", jlist(Vec.new<std.json.Value>()))
     if is_sync {
@@ -3850,6 +3956,7 @@ priv fn run_multi_scope(
     let course_values = Vec.new<MultiCourseValue>()
     let failed = false
     let count_downloaded: u64 = 0
+    let count_skipped: u64 = 0
     let count_errors: u64 = 0
     let count_duplicates: u64 = 0
     for cid in combined.clone() {
@@ -3862,6 +3969,7 @@ priv fn run_multi_scope(
             dry_run,
             force,
             types.clone(),
+            is_sync,
         )
         if run.fatal {
             count_errors += 1
@@ -3871,8 +3979,9 @@ priv fn run_multi_scope(
             }
         } else {
             count_downloaded += run.downloaded.len()
+            count_skipped += run.skipped.len()
             count_errors += run.errors.len()
-            count_duplicates += duplicate_count(run.downloaded.clone())
+            count_duplicates += duplicate_count(tracked_entries(run.clone()))
             if run.errors.len() > 0 {
                 failed = true
             }
@@ -3900,7 +4009,7 @@ priv fn run_multi_scope(
         let summary = std.json.object()
         summary.push("courses_checked", jint(combined.len()))
         summary.push("downloaded", jint(count_downloaded))
-        summary.push("skipped", jint(0))
+        summary.push("skipped", jint(count_skipped))
         summary.push("updated", jint(0))
         summary.push("duplicates", jint(count_duplicates))
         summary.push("errors", jint(count_errors))
