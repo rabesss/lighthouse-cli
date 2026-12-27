@@ -605,22 +605,22 @@ priv struct AnchorRec {
     in_template: bool
 }
 
-priv struct RowData {
-    link_text: str
-    row_text: str
-    row_in_template: bool
-    row_start: u64
-    row_end: u64
+pub struct RowData {
+    pub link_text: str
+    pub row_text: str
+    pub row_in_template: bool
+    pub row_start: u64
+    pub row_end: u64
 }
 
-priv enum RowResult {
+pub enum RowResult {
     Found(RowData)
     Unknown
 }
 
-priv struct ScorePair {
-    score: str
-    out_of: str
+pub struct ScorePair {
+    pub score: str
+    pub out_of: str
 }
 
 priv fn find_opt(text: str, needle: str, from: u64) -> Option<u64> {
@@ -868,7 +868,7 @@ priv fn append_text(mut out: str, raw: str) {
     }
 }
 
-priv fn collapse_text(text: str) -> str {
+pub fn collapse_text(text: str) -> str {
     let out = ""
     let pending = false
     for c in text.chars() {
@@ -887,7 +887,7 @@ priv fn collapse_text(text: str) -> str {
     out
 }
 
-priv fn element_text(html: str, lower: str, start: u64, end: u64) -> str {
+pub fn element_text(html: str, lower: str, start: u64, end: u64) -> str {
     let out = ""
     let pending = ""
     let i = start
@@ -1043,7 +1043,7 @@ priv fn attrs_class_has(attrs: Vec<HtmlAttr>, wanted: str) -> bool {
     false
 }
 
-priv fn find_attempt_row(
+pub fn find_attempt_row(
     html: str,
     lower: str,
     course_id: u64,
@@ -1281,7 +1281,7 @@ priv fn href_matches(href: str, course_id: u64, quiz_id: u64, attempt_id: u64) -
         ou_count == 1 && ou_value == "${course_id}"
 }
 
-priv fn parse_attempt_number(text: str) -> Option<u64> {
+pub fn parse_attempt_number(text: str) -> Option<u64> {
     if !text.starts_with("Attempt ") {
         return .None
     }
@@ -1301,7 +1301,7 @@ priv fn parse_attempt_number(text: str) -> Option<u64> {
     .Some(value)
 }
 
-priv fn receipt_has_heading(html: str, lower: str) -> bool {
+pub fn receipt_has_heading(html: str, lower: str) -> bool {
     let template_depth: u64 = 0
     let i: u64 = 0
     while i < html.len() {
@@ -1360,7 +1360,7 @@ priv fn receipt_has_heading(html: str, lower: str) -> bool {
     false
 }
 
-priv fn row_grade_cell(
+pub fn row_grade_cell(
     html: str,
     lower: str,
     row_start: u64,
@@ -1431,7 +1431,7 @@ priv fn row_grade_cell(
     .None
 }
 
-priv fn parse_score_cell(cell: str) -> Option<ScorePair> {
+pub fn parse_score_cell(cell: str) -> Option<ScorePair> {
     let i: u64 = 0
     let first_start = i
     let digits: u64 = 0
@@ -1566,7 +1566,7 @@ priv fn valid_percent_prefix(cell: str, end: u64) -> bool {
     i == end
 }
 
-priv fn percent_value(cell: str) -> Option<str> {
+pub fn percent_value(cell: str) -> Option<str> {
     if !cell.ends_with(" %") {
         return .None
     }

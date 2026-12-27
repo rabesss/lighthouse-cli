@@ -199,6 +199,7 @@ priv fn attempt_leaf_help(action: str) -> str {
     if action == "start" { return lh.attempt.start_help() }
     if action == "status" { return lh.attempt.status_help() }
     if action == "answer" { return lh.attempt_answer.answer_help() }
+    if action == "submit" { return lh.attempt_submit.submit_help() }
     if action == "verify" { return lh.attempt_verify.verify_help() }
     let usage = "lh student attempt [OPTIONS] COMMAND [ARGS]..."
     if action == "page" { usage = "lh student attempt page COURSE_ID QUIZ_ID [--json]" }
@@ -3406,6 +3407,9 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         if args.len() >= 3 && args[2] == "images" {
             return lh.attempt_images.run(args, lh.transport.clone_config(cfg))
+        }
+        if args.len() >= 3 && args[2] == "submit" {
+            return lh.attempt_submit.run(args, lh.transport.clone_config(cfg))
         }
         if args.len() >= 4 && has_help_flag(args, 3) {
             let action = args[2]

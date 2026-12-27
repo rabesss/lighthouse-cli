@@ -186,7 +186,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  answer  Save answers on the current page, one request per changed answer, keeping the others.\n  next  Move to the next page, keeping this page's answers.\n  previous  Move back to the previous page where the quiz allows it.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  answer  Save answers on the current page, one request per changed answer, keeping the others.\n  next  Move to the next page, keeping this page's answers.\n  previous  Move back to the previous page where the quiz allows it.\n  images  Download the current page's question images.\n  submit  Submit the attempt from its last page, once, and verify the receipt.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -507,7 +507,7 @@ pub fn usage_failure(args: Vec<str>, from: u64, usage: str, path: str) -> u8 nee
     }
 }
 
-priv fn find_opt(text: str, needle: str, from: u64) -> Option<u64> {
+pub fn find_opt(text: str, needle: str, from: u64) -> Option<u64> {
     if from >= text.len() {
         return .None
     }
@@ -548,7 +548,7 @@ priv fn slice_equals(text: str, start: u64, expected: str) -> bool {
     part == expected
 }
 
-priv fn tag_end(html: str, start: u64) -> Option<u64> {
+pub fn tag_end(html: str, start: u64) -> Option<u64> {
     let q: u8 = 0
     let i = start
     while i < html.len() {
@@ -567,7 +567,7 @@ priv fn tag_end(html: str, start: u64) -> Option<u64> {
     .None
 }
 
-priv fn find_open_tag(lower: str, tag: str, from: u64) -> Option<u64> {
+pub fn find_open_tag(lower: str, tag: str, from: u64) -> Option<u64> {
     let needle = "<$tag"
     let at = from
     while at < lower.len() {
@@ -584,7 +584,7 @@ priv fn find_open_tag(lower: str, tag: str, from: u64) -> Option<u64> {
     .None
 }
 
-priv fn parse_tag_attrs(html: str, start: u64, end: u64) -> Vec<lh.html.Field> {
+pub fn parse_tag_attrs(html: str, start: u64, end: u64) -> Vec<lh.html.Field> {
     let attrs = Vec.new<lh.html.Field>()
     let i = start
     while i < end {
@@ -650,7 +650,7 @@ priv fn parse_tag_attrs(html: str, start: u64, end: u64) -> Vec<lh.html.Field> {
     attrs
 }
 
-priv fn attr_value(attrs: Vec<lh.html.Field>, want: str) -> Option<str> {
+pub fn attr_value(attrs: Vec<lh.html.Field>, want: str) -> Option<str> {
     for field in attrs {
         if field.name == want {
             return .Some(field.value.clone())
@@ -711,7 +711,7 @@ priv fn button_disabled(attrs: Vec<lh.html.Field>) -> bool {
     aria == "true"
 }
 
-priv fn mask_tag_block(html: str, tag: str) -> str {
+pub fn mask_tag_block(html: str, tag: str) -> str {
     let lower = std.text.ascii_lower_str(html)
     let open_needle = "<$tag"
     let close_needle = "</$tag"
@@ -743,7 +743,7 @@ priv fn mask_tag_block(html: str, tag: str) -> str {
     out
 }
 
-priv fn strip_tags(html: str) -> str {
+pub fn strip_tags(html: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < html.len() {
@@ -766,7 +766,7 @@ priv fn strip_tags(html: str) -> str {
     out
 }
 
-priv fn collapse_text(text: str) -> str {
+pub fn collapse_text(text: str) -> str {
     let out = ""
     let pending = false
     for c in text.chars() {
@@ -930,7 +930,7 @@ priv fn extract_protection(body: Vec<u8>) -> Option<Protection> {
     })
 }
 
-priv fn parse_hidden_fields(form_inner: str) -> Option<Vec<lh.html.Field>> {
+pub fn parse_hidden_fields(form_inner: str) -> Option<Vec<lh.html.Field>> {
     let lower = std.text.ascii_lower_str(form_inner.clone())
     let out = Vec.new<lh.html.Field>()
     let at: u64 = 0
@@ -3423,7 +3423,7 @@ priv fn find_label_for(html: str, lower: str, control_id: str, start: u64, end: 
     .None
 }
 
-priv fn button_disabled_deep(html: str, lower: str, button_pos: u64, button_open_end: u64) -> bool {
+pub fn button_disabled_deep(html: str, lower: str, button_pos: u64, button_open_end: u64) -> bool {
     let attrs = parse_tag_attrs(html.clone(), button_pos + 1 + 6, button_open_end)
     if button_disabled(attrs) || attrs_hidden(attrs) {
         return true
