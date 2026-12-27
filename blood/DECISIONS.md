@@ -523,3 +523,19 @@ both reference and native pass 1/1; coverage is 69 done / 90 not started / 159.
 Validation runs before gates and uses the fixed sanitized message; dry-run makes
 zero network requests and opens no session; real quiz creation remains
 fail-closed pending CREATE-02/CREATE-06.
+
+## DL-02 type filter and HTML topic extraction
+
+`--types` parses comma-separated tokens case-insensitively with trimming;
+valid values are `file` and `html`, falling back to `file` when none are valid.
+Unknown tokens are deduplicated and rendered as `Warning: ...` on stderr only:
+allowlisted identifiers produce `Unknown content type: <token>`, everything
+else the generic warning. HTML topics are fetched from the topic endpoint with
+the 16 MiB response cap and extracted with the bounded RichText rules (known
+keys, depth 16, scalar preference); invalid shapes become one per-topic
+`Command failed.` error and no course directory/manifest is created when
+nothing downloaded. Single-course JSON errors use the reference `{topic_id,
+error}` shape and exit 1 when any errors exist; destination directories and
+manifests are written lazily only for successful downloads. Both DL-01 and
+DL-02 pass the differential on fixture sha256
+`dfb7269a97e8cbdf91b6587ae5308a9324faf787debcea0efb96ee8336bef2ab`.

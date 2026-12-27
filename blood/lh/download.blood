@@ -104,6 +104,24 @@ struct PathOwner {
     topic_id: str
 }
 
+struct TypeSelection {
+    include_file: bool
+    include_html: bool
+    warnings: Vec<str>
+}
+
+struct RichResult {
+    ok: bool
+    has: bool
+    text: str
+}
+
+struct HtmlTopicData {
+    ok: bool
+    body: Vec<u8>
+    filename: str
+}
+
 struct CourseRun {
     org_id: u64
     mode: Mode
@@ -1661,6 +1679,256 @@ priv fn disposition_filename(disp: str, tid: u64) -> str {
     clean
 }
 
+priv fn safe_unknown_type(raw: str) -> bool {
+    let safe = lh.display.safe_display_text_str(raw.clone(), "".clone(), 64)
+    if safe.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < safe.len() {
+        let c = safe.byte(i)
+        if i == 0 {
+            if c < 'a' || c > 'z' {
+                return false
+            }
+        } else {
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !ok {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_type_selection(types: str) -> TypeSelection {
+    let include_file = false
+    let include_html = false
+    let unknowns = Vec.new<str>()
+    for token in types.split(",") {
+        let norm = std.text.lower(token.trim().clone())
+        if norm == "file" {
+            include_file = true
+            continue
+        }
+        if norm == "html" {
+            include_html = true
+            continue
+        }
+        let seen = false
+        let i: u64 = 0
+        while i < unknowns.len() {
+            let existing = unknowns.get(i) ?? "".clone()
+            if existing == norm {
+                seen = true
+                break
+            }
+            i += 1
+        }
+        if !seen {
+            unknowns.push(norm)
+        }
+    }
+    if !include_file && !include_html {
+        include_file = true
+    }
+    // Reference orders unknown tokens deterministically.
+    let i: u64 = 1
+    while i < unknowns.len() {
+        let item = unknowns.get(i) ?? "".clone()
+        let j = i
+        while j > 0 {
+            let prev = unknowns.get(j - 1) ?? "".clone()
+            if prev <= item {
+                break
+            }
+            unknowns.set(j, prev) ?? ()
+            j -= 1
+        }
+        unknowns.set(j, item) ?? ()
+        i += 1
+    }
+    let warnings = Vec.new<str>()
+    let wi: u64 = 0
+    while wi < unknowns.len() {
+        let token = unknowns.get(wi) ?? "".clone()
+        wi += 1
+        if safe_unknown_type(token.clone()) {
+            warnings.push("Unknown content type: ${token}")
+        } else {
+            warnings.push("Ignored unsupported content type.".clone())
+        }
+    }
+    TypeSelection {
+        include_file: include_file,
+        include_html: include_html,
+        warnings: warnings,
+    }
+}
+
+priv fn rich_extract(initial: std.json.Value) -> RichResult {
+    let current = initial.clone()
+    let depth: u64 = 0
+    let blank = ""
+    let has_blank = false
+    while true {
+        if current.as_str() is .Some(text) {
+            return RichResult { ok: true, has: true, text: text.clone() }
+        }
+        if current.is_null() {
+            return RichResult { ok: true, has: has_blank, text: blank.clone() }
+        }
+        if !current.is_object() || depth >= 16 {
+            return RichResult { ok: false, has: false, text: "".clone() }
+        }
+        let keys = match current.clone() {
+            .Object { keys, .. } => keys.clone(),
+            _ => return RichResult { ok: false, has: false, text: "".clone() },
+        }
+        if keys.len() > 0 {
+            let known = false
+            let ki: u64 = 0
+            while ki < keys.len() {
+                let key = keys.get(ki)
+                if key == "Html" || key == "html" || key == "HTML" || key == "Text" {
+                    known = true
+                }
+                ki += 1
+            }
+            if !known {
+                return RichResult { ok: false, has: false, text: "".clone() }
+            }
+        }
+        depth += 1
+        let html_present = false
+        let html_value = std.json.Value.Null
+        if current.get_view("Html") is .Some(v) {
+            html_present = true
+            html_value = v.to_owned()
+        } else if current.get_view("html") is .Some(v) {
+            html_present = true
+            html_value = v.to_owned()
+        } else if current.get_view("HTML") is .Some(v) {
+            html_present = true
+            html_value = v.to_owned()
+        }
+        let text_present = false
+        let text_value = std.json.Value.Null
+        if current.get_view("Text") is .Some(v) {
+            text_present = true
+            text_value = v.to_owned()
+        }
+        if html_present && !html_value.is_null() && !html_value.is_str() && !html_value.is_object() {
+            return RichResult { ok: false, has: false, text: "".clone() }
+        }
+        if text_present && !text_value.is_null() && !text_value.is_str() && !text_value.is_object() {
+            return RichResult { ok: false, has: false, text: "".clone() }
+        }
+        if html_present && html_value.as_str() is .Some(html_text) {
+            if !html_text.is_empty() {
+                return RichResult { ok: true, has: true, text: html_text.clone() }
+            }
+            blank = "".clone()
+            has_blank = true
+        }
+        if text_present && text_value.as_str() is .Some(text_text) {
+            if !text_text.is_empty() {
+                return RichResult { ok: true, has: true, text: text_text.clone() }
+            }
+            blank = "".clone()
+            has_blank = true
+        }
+        if html_present && html_value.is_object() {
+            current = html_value.clone()
+            continue
+        }
+        if text_present && text_value.is_object() {
+            current = text_value.clone()
+            continue
+        }
+        return RichResult { ok: true, has: has_blank, text: blank.clone() }
+    }
+    RichResult { ok: false, has: false, text: "".clone() }
+}
+
+priv fn fetch_topic_html(mut api: lh.api.Api, course_id: u64, tid: u64) -> HtmlTopicData needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let fail = HtmlTopicData { ok: false, body: Vec.new<u8>(), filename: "".clone() }
+    let raw_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}"
+    let raw = match lh.api.get_raw(mut api, raw_path, 16777216) {
+        .Ok(v) => v,
+        .Err(_) => return fail,
+    }
+    let text = std.text.from_utf8_slice(raw.body) ?? return fail
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return fail,
+    }
+    if !parsed.is_object() {
+        return fail
+    }
+    let shape_error = false
+    let content_has = false
+    let content = ""
+    if parsed.get_view("Body") is .Some(body) {
+        let body_result = rich_extract(body.clone())
+        if !body_result.ok {
+            shape_error = true
+        } else if body_result.has {
+            content_has = true
+            content = body_result.text.clone()
+        }
+    }
+    if !content_has || content.is_empty() {
+        let top_keys = ["Html", "html", "HTML"]
+        let ki: u64 = 0
+        while ki < top_keys.len() {
+            let key = top_keys[ki].clone()
+            ki += 1
+            if parsed.get_view(key.clone()) is .Some(value) {
+                let candidate = rich_extract(value.clone())
+                if !candidate.ok {
+                    shape_error = true
+                    continue
+                }
+                if candidate.has && !candidate.text.is_empty() {
+                    content_has = true
+                    content = candidate.text.clone()
+                    break
+                }
+                if !content_has && candidate.has {
+                    content_has = true
+                    content = candidate.text.clone()
+                }
+            }
+        }
+    }
+    if !content_has {
+        if shape_error {
+            return fail
+        }
+        content = ""
+    }
+    let title = if parsed.get_view("Title") is .Some(value) && value.as_str() is .Some(raw_title) && !raw_title.is_empty() {
+        raw_title.clone()
+    } else {
+        "topic_${tid}"
+    }
+    let fallback = "topic_${tid}"
+    let clean = lh.display.sanitize_filename(title.clone())
+    let sanitized = if clean.is_empty() { fallback.clone() } else { clean.clone() }
+    let named = if sanitized.ends_with(".html") { sanitized.clone() } else { "${sanitized}.html" }
+    let filename = lh.display.fit_filename(named, 255)
+    HtmlTopicData { ok: true, body: std.bytes.of_str(content), filename: filename }
+}
+
 priv fn run_error(json_output: bool, raw_message: str) -> u8 needs { std.sys.Stdio } {
     let msg = user_error(raw_message)
     if json_output {
@@ -1690,8 +1958,7 @@ priv fn run_success_json(course_id: u64, course_name: str, dest: str, manifest_p
     let errs = Vec.new<std.json.Value>()
     for err in errors {
         let o = std.json.object()
-        o.push("error_type", jstr(err.error_type.clone()))
-        o.push("message", jstr(err.message.clone()))
+        o.push("error", jstr(user_error(err.message.clone())))
         if err.topic_id is .Some(tid) {
             o.push("topic_id", jstr(tid))
         }
@@ -1762,8 +2029,24 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if !mods_val.is_array() {
         return run_error(opts.json_output, "Content response has an invalid shape.")
     }
+    let selection = parse_type_selection(opts.types.clone())
+    let warning_index: u64 = 0
+    while warning_index < selection.warnings.len() {
+        let warning = selection.warnings.get(warning_index) ?? "".clone()
+        warning_index += 1
+        emit_err("Warning: ${warning}")
+    }
+    let all_plans = Vec.new<DlTopicPlan>()
+    flatten_modules(mods_val, "", mut all_plans, 0)
     let plans = Vec.new<DlTopicPlan>()
-    flatten_modules(mods_val, "", mut plans, 0)
+    for plan in all_plans {
+        let topic_type = std.text.lower(plan.type_name.clone())
+        let include = (topic_type == "file" && selection.include_file) ||
+            (topic_type == "html" && selection.include_html)
+        if include {
+            plans.push(plan.clone())
+        }
+    }
     let raw_root = match opts.output_dir.clone() {
         .Some(v) => v,
         .None => {
@@ -1791,9 +2074,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if validate_course_destination(root.clone(), dest.clone()) is .Some(msg) {
         return run_error(opts.json_output, msg)
     }
-    if !make_dir_ok(dest.clone()) {
-        return run_error(opts.json_output, "Command failed.")
-    }
     let manifest = match load_manifest(manifest_path.clone()) {
         .Ok(v) => v,
         .Corrupt => return run_error(opts.json_output, "Command failed."),
@@ -1805,22 +2085,41 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     for plan in plans {
         index += 1
         let tid = plan.topic_id
-        let file_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}/file"
-        let raw = match lh.api.get_raw(mut api, file_path, raw_size_limit()) {
-            .Ok(v) => v,
-            .Err(msg) => {
+        let content = Vec.new<u8>()
+        let filename = ""
+        if std.text.lower(plan.type_name.clone()) == "html" {
+            let html = fetch_topic_html(mut api, course_id, tid)
+            if !html.ok {
                 errors.push(ErrRec {
-                    message: msg.clone(),
-                    error_type: error_code(msg),
+                    message: "Command failed.".clone(),
+                    error_type: "storage".clone(),
                     topic_id: .Some("${tid}"),
                     folder_id: .None,
                     file_id: .None,
                 })
                 continue
-            },
+            }
+            content = html.body.clone()
+            filename = html.filename.clone()
+        } else {
+            let file_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}/file"
+            let raw = match lh.api.get_raw(mut api, file_path, raw_size_limit()) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    errors.push(ErrRec {
+                        message: msg.clone(),
+                        error_type: error_code(msg),
+                        topic_id: .Some("${tid}"),
+                        folder_id: .None,
+                        file_id: .None,
+                    })
+                    continue
+                },
+            }
+            let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
+            filename = disposition_filename(disp, tid)
+            content = raw.body.clone()
         }
-        let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
-        let filename = disposition_filename(disp, tid)
         let rel_path = if plan.module_path.is_empty() {
             filename.clone()
         } else {
@@ -1861,7 +2160,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             continue
         }
         let full_path = "${pair.dir}/${filename}"
-        let content = raw.body.clone()
         if !atomic_write_file(full_path.clone(), content.clone()) {
             errors.push(ErrRec {
                 message: "Command failed.".clone(),
@@ -1896,14 +2194,18 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             emit_out("  [${index}/${total}] ${rel_path} (${kb} KB)\n")
         }
     }
-    if !save_manifest(manifest.clone(), manifest_path.clone()) {
-        return run_error(opts.json_output, "Command failed.")
+    if downloaded.len() > 0 {
+        if !save_manifest(manifest.clone(), manifest_path.clone()) {
+            return run_error(opts.json_output, "Command failed.")
+        }
     }
+    let failed = errors.len() > 0
+    let copied_errors = errors.clone()
     if opts.json_output {
-        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, errors)}\n")
+        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors)}\n")
     } else {
         let success = downloaded.len()
         emit_out("Done: ${success}/${total} files downloaded to ${dest}\n")
     }
-    0
+    if failed { 1 } else { 0 }
 }
