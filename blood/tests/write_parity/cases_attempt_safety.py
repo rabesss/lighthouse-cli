@@ -992,6 +992,79 @@ def att_02_attempt_start_malformed_frame(tc: Any) -> dict[str, Any]:
     }
 
 
+@case(
+    "ATT-02-attempt-start-malformed-page",
+    "a malformed attempt page leaves the sealed identity uncertain and does not replay the POST",
+    "ATT-02",
+)
+def att_02_attempt_start_malformed_page(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    observed_page: dict[str, Any] = {}
+
+    def _page(_request: Any) -> Reply:
+        _observe_at_post(tc, observed_page)
+        return text_reply(
+            "<html><body>not a learner page</body></html>",
+            content_type="text/html; charset=utf-8",
+        )
+
+    paths = _install_flow(tc, _summary_page(), overrides={"learner_page": _page})
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "malformed-page", ASSERT_PARITY)
+    _assert_start_error(
+        tc,
+        result,
+        "malformed-page",
+        classification=ASSERT_PARITY,
+        native_code="unknown_outcome",
+        native_message=START_UNKNOWN_MESSAGE,
+        reference_message=START_UNKNOWN_MESSAGE,
+    )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if sum(1 for request in result.requests if request.method == "POST") != 1:
+        raise AssertionError(f"{tagged}: start POST was replayed after malformed page")
+    _assert_cursor_sealed(
+        observed_page.get("cursor", {}),
+        IDENTITY_SEALED_NO_VIEW,
+        cookies,
+        f"{tagged}-page",
+    )
+    _assert_lock_busy(observed_page.get("lock", {}), f"{tagged}-page")
+    after = _assert_cursor_file(tc, cookies, IDENTITY_SEALED_NO_VIEW, f"{tagged}-after")
+    if after["raw"] != observed_page["cursor"]["raw"]:
+        raise AssertionError(f"{tagged}: learner cursor bytes changed after malformed page")
+    lock_after = _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(result, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": observed_page["cursor"]["state"],
+        "cursor_bytes_unchanged": True,
+        "lock_at_page": observed_page["lock"],
+        "lock_after": lock_after,
+        "exit": result.exit_code,
+    }
+
+
 def _wait_for(predicate: Any, timeout: float, label: str) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
