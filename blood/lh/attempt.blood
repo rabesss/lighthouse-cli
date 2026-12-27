@@ -2,34 +2,34 @@ namespace lh.attempt
 
 pub const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
 pub const NEEDS_YES_MESSAGE: str = "Operation cancelled. Use --yes for non-interactive quiz attempt changes."
-const NEEDS_OPT_IN_MESSAGE: str = "Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write."
+pub const NEEDS_OPT_IN_MESSAGE: str = "Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write."
 const MAX_ID: u64 = 999999999999999999
 const WHOAMI_PATH: str = "/d2l/api/lp/1.47/users/whoami"
 const SETTINGS_MESSAGE: str = "The quiz settings could not be read, so nothing was started."
 const TIMER_MESSAGE: str = "The attempt is open, but its time limit could not be read. Run attempt start to continue it and read the limit again."
-const TIME_UP_MESSAGE: str = "Time is up for this attempt, and the CLI sends nothing more to it: Brightspace submits it by itself. Run attempt verify to check the submission."
-const NOT_CURRENT_MESSAGE: str = "Brightspace did not return a supported current page of this attempt. If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
-const NOT_OPEN_MESSAGE: str = "No attempt of this quiz is open in the CLI. Run attempt start."
-const REOPEN_MESSAGE: str = "The last change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
-const SUBMITTED_MESSAGE: str = "This attempt has been submitted. Run attempt start for a new attempt."
-const SUBMIT_UNVERIFIED_MESSAGE: str = "The last submission could not be verified. Run attempt verify to check it, or attempt start to continue the attempt if it is still open."
+pub const TIME_UP_MESSAGE: str = "Time is up for this attempt, and the CLI sends nothing more to it: Brightspace submits it by itself. Run attempt verify to check the submission."
+pub const NOT_CURRENT_MESSAGE: str = "Brightspace did not return a supported current page of this attempt. If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
+pub const NOT_OPEN_MESSAGE: str = "No attempt of this quiz is open in the CLI. Run attempt start."
+pub const REOPEN_MESSAGE: str = "The last change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
+pub const SUBMITTED_MESSAGE: str = "This attempt has been submitted. Run attempt start for a new attempt."
+pub const SUBMIT_UNVERIFIED_MESSAGE: str = "The last submission could not be verified. Run attempt verify to check it, or attempt start to continue the attempt if it is still open."
 pub const SAVE_UNVERIFIED_MESSAGE: str = "The last answer save could not be verified. Run attempt page to read what Brightspace stored."
-const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
-const OLDER_CURSOR_MESSAGE: str = "This attempt was opened by an older CLI version. Run attempt start to continue it."
+pub const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
+pub const OLDER_CURSOR_MESSAGE: str = "This attempt was opened by an older CLI version. Run attempt start to continue it."
 const ANSWERS_MESSAGE: str = "Answers must be a JSON object mapping each question id to a choice id, a list of option ids, or a list of blank texts, e.g. {\"101\": \"o2\"}."
 const REFUSE_LEARNER_UNSUPPORTED: str = "This page has a question the CLI cannot answer yet, so its form cannot be sent. Answer this page and finish the attempt in Brightspace in a browser."
 const REFUSE_LEARNER_NOT_ON_PAGE: str = "That question is not on the current page."
 const REFUSE_NOT_A_CHOICE: str = "That choice is not an option for this question."
 const REFUSE_ANSWER_SHAPE: str = "Answer a single-choice question with one choice id, a multi-select question with a list of option ids and a fill-in-the-blank question with one text per blank."
 const REFUSE_BLANK_TEXT: str = "Each blank takes one line of printable text of at most 1000 characters."
-const REFUSE_LEARNER_LAST_PAGE: str = "This is the last page. Submit the quiz instead."
-const REFUSE_LEARNER_FIRST_PAGE: str = "There is no previous page: this is the first page, or the quiz does not allow moving back."
-const REFUSE_LEARNER_UNANSWERED: str = "This page has unanswered questions. Answer them, or explicitly allow leaving them unanswered."
-const REFUSE_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
-const REFUSE_PAGE_PROTECTION: str = "Form protection could not be read from the quiz page. Nothing was sent."
+pub const REFUSE_LEARNER_LAST_PAGE: str = "This is the last page. Submit the quiz instead."
+pub const REFUSE_LEARNER_FIRST_PAGE: str = "There is no previous page: this is the first page, or the quiz does not allow moving back."
+pub const REFUSE_LEARNER_UNANSWERED: str = "This page has unanswered questions. Answer them, or explicitly allow leaving them unanswered."
+pub const REFUSE_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
+pub const REFUSE_PAGE_PROTECTION: str = "Form protection could not be read from the quiz page. Nothing was sent."
 const SAVE_UNKNOWN_MESSAGE: str = "Answer save could not be verified. Read the page before retrying."
-const ADVANCE_UNKNOWN_MESSAGE: str = "Page change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
-const ACCOUNT_FORBIDDEN_MESSAGE: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
+pub const ADVANCE_UNKNOWN_MESSAGE: str = "Page change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
+pub const ACCOUNT_FORBIDDEN_MESSAGE: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
 const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
 const REFUSE_START_PASSWORD: str = "This quiz needs a password, which the CLI does not support."
 const REFUSE_START_ROLE: str = "Brightspace does not let an impersonated role take a quiz."
@@ -44,10 +44,10 @@ const OTHER_ATTEMPT_MESSAGE: str = "Brightspace has a different attempt in progr
 const START_UNKNOWN_MESSAGE: str = "Quiz start could not be verified. Read the quiz state before starting again."
 pub const BUSY_LOCK_MESSAGE: str = "Another operation is using this quiz attempt."
 pub const STORE_ERROR_MESSAGE: str = "Local sign-in data could not be read or written."
-const CHECKPOINT_UNREADABLE_MESSAGE: str = "The saved quiz attempt could not be read. No Brightspace request was sent. Keep the saved record and restore access to the original key before trying again."
-const CHECKPOINT_INVALID_MESSAGE: str = "The saved quiz attempt record is invalid. No Brightspace request was sent. Keep the saved record and check the attempt in Brightspace before taking further action."
+pub const CHECKPOINT_UNREADABLE_MESSAGE: str = "The saved quiz attempt could not be read. No Brightspace request was sent. Keep the saved record and restore access to the original key before trying again."
+pub const CHECKPOINT_INVALID_MESSAGE: str = "The saved quiz attempt record is invalid. No Brightspace request was sent. Keep the saved record and check the attempt in Brightspace before taking further action."
 const TIMER_UNKNOWN_NO_ID_MESSAGE: str = "The CLI could not confirm the attempt ID or time limit. Check the quiz in Brightspace. Do not start another attempt or discard the saved record while the result is uncertain."
-const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+pub const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 pub const SUMMARY_MAX_BYTES: u64 = 2097152
 const PAGE_TIMEOUT_MS: u64 = 30000
 const UNIX_EPOCH_TICKS: u64 = 621355968000000000
@@ -186,7 +186,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  next  Move to the next page, keeping this page's answers.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -221,7 +221,7 @@ priv fn emit_err_raw(text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv enum ConfirmStart {
+pub enum ConfirmStart {
     Confirmed
     Declined
 }
@@ -232,6 +232,32 @@ priv fn confirm_start(course_id: u64, quiz_id: u64) -> ConfirmStart needs {
     std.sys.Signals,
 } {
     let question = "Start or continue your attempt at quiz ${quiz_id} in course ${course_id}? A new attempt uses one of your allowed attempts and is graded. On a timed quiz its clock starts and keeps running."
+    while true {
+        emit_err_raw("${question} [y/N]: ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Declined,
+        }
+    }
+    .Declined
+}
+
+pub fn confirm_operation(operation: str, course_id: u64, quiz_id: u64) -> ConfirmStart needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Run attempt ${operation} for course ${course_id}, quiz ${quiz_id}?"
     while true {
         emit_err_raw("${question} [y/N]: ")
         let answer = lh.sso.prompt_line("".clone(), true)
@@ -5120,7 +5146,7 @@ priv fn start_success_data(
     .Some(out.finish())
 }
 
-priv fn attempt_error_code(message: str) -> str {
+pub fn attempt_error_code(message: str) -> str {
     let lowered = std.text.lower(message.clone())
     if lowered.starts_with("session expired.") || lowered.starts_with("no cookies found.") {
         return "session_expired"
@@ -5141,7 +5167,7 @@ priv fn attempt_error_code(message: str) -> str {
     "validation"
 }
 
-priv fn page_success_data(
+pub fn page_success_data(
     page_value: std.json.Value,
     timer: Option<LearnerTimer>,
 ) -> Option<std.json.Value> needs { std.sys.Clock } {
@@ -5638,7 +5664,9 @@ pub fn json_question_flag_name(model: std.json.Value, qid: u64) -> Option<str> {
         },
         .None => return .None,
     }
-    for item in flags {
+    let index: u64 = 0
+    while index < flags.len() {
+        let item = flags[index].clone()
         let id = match item.get_view("question_id") {
             .Some(v) => v.as_u64() ?? 0,
             .None => 0,
@@ -5649,6 +5677,7 @@ pub fn json_question_flag_name(model: std.json.Value, qid: u64) -> Option<str> {
                 .None => return .None,
             }
         }
+        index += 1
     }
     .None
 }
@@ -5689,8 +5718,14 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
         },
         .None => return .None,
     }
+    let question_items = Vec.new<std.json.Value>()
+    let question_index: u64 = 0
+    while question_index < model_questions.len() {
+        question_items.push(model_questions[question_index].clone())
+        question_index += 1
+    }
     let questions = Vec.new<SnapQuestion>()
-    for item in model_questions {
+    for item in question_items {
         let qid = match item.get_view("question_id") {
             .Some(v) => v.as_u64() ?? return .None,
             .None => return .None,
@@ -5727,11 +5762,14 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
         if item.get_view("choices") is .Some(choice_value) {
             match choice_value {
                 .List { items } => {
-                    for choice in items {
+                    let choice_index: u64 = 0
+                    while choice_index < items.len() {
+                        let choice = items[choice_index].clone()
                         match choice.get_view("choice_id") {
                             .Some(v) => choices.push(v.as_str()?.clone()),
                             .None => return .None,
                         }
+                        choice_index += 1
                     }
                 },
                 _ => return .None,
@@ -5743,7 +5781,9 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
             match item.get_view("blanks") {
                 .Some(blank_value) => match blank_value {
                     .List { items } => {
-                        for blank in items {
+                        let blank_index: u64 = 0
+                        while blank_index < items.len() {
+                            let blank = items[blank_index].clone()
                             match blank.get_view("blank_id") {
                                 .Some(v) => blank_ids.push(v.as_str()?.clone()),
                                 .None => return .None,
@@ -5752,6 +5792,7 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
                                 .Some(v) => current.push(v.as_str()?.clone()),
                                 .None => return .None,
                             }
+                            blank_index += 1
                         }
                     },
                     _ => return .None,
@@ -5762,8 +5803,11 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
             match item.get_view("selected_choice_ids") {
                 .Some(selected_value) => match selected_value {
                     .List { items } => {
-                        for selected in items {
+                        let selected_index: u64 = 0
+                        while selected_index < items.len() {
+                            let selected = items[selected_index].clone()
                             current.push(selected.as_str()?.clone())
+                            selected_index += 1
                         }
                     },
                     _ => return .None,
@@ -5815,8 +5859,8 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
         .None => false,
     }
     .Some(SnapPage {
-        model: model,
-        page_json: public_page,
+        model: model.clone(),
+        page_json: public_page.to_owned(),
         course_id: course_id,
         quiz_id: quiz_id,
         attempt_id: attempt_id,
@@ -6328,7 +6372,7 @@ pub struct HitGenerator {
 
 pub fn hit_generator(seed: str) -> HitGenerator {
     HitGenerator {
-        seed: seed,
+        seed: seed.clone(),
         last_tick: -1,
         counter: 1,
     }
@@ -6502,6 +6546,7 @@ pub fn snap_question_current(snap: SnapPage, qid: u64) -> Option<Vec<str>> {
     .Some(snap.questions[index].current.clone())
 }
 
+
 pub fn verify_patch_cursor(
     course_id: u64,
     quiz_id: u64,
@@ -6548,6 +6593,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if args.len() >= 3 && args[2] == "page" {
         return run_page(args, cfg)
+    }
+    if args.len() >= 3 && args[2] == "next" {
+        return lh.attempt_next.run_next(args, cfg)
     }
     if args.len() >= 3 && args[2] == "forget" {
         return lh.attempt_forget.run_forget(args)

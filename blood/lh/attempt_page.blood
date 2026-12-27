@@ -3660,7 +3660,7 @@ priv fn button_inner_text(html: str, lower: str, open_end: u64) -> Option<str> {
     let pair = matching_close(html.clone(), lower.clone(), "button".clone(), open_end) ?? return .None
     let inner = html[open_end + 1..pair.0].clone()
     let media = new_media()
-    .Some(render_clean_fragment(inner, false, false, false, 0, media))
+    .Some(render_clean_fragment(inner, false, false, false, 0, mut media))
 }
 
 priv fn fetch_flags_from_html(html: str) -> Vec<str> {
@@ -3987,7 +3987,9 @@ pub fn parse_write_model(
                 )
                 let flags_fields_ok = true
                 let page_ids_ok = true
-                for question in page_questions.clone() {
+                let question_index: u64 = 0
+                while question_index < page_questions.len() {
+                    let question = page_questions[question_index].clone()
                     let id = match question.get_view("question_id") {
                         .Some(v) => v.as_u64() ?? return .Refused,
                         .None => return .Refused,
@@ -4001,6 +4003,7 @@ pub fn parse_write_model(
                     if !found {
                         page_ids_ok = false
                     }
+                    question_index += 1
                 }
                 let seen_names = Vec.new<str>()
                 seen_names.push(count_name.clone())
@@ -4033,9 +4036,15 @@ pub fn parse_write_model(
     let next_handler_error = false
     let previous_handler_error = false
     if map_model is .Some(model) {
+        let button_items = Vec.new<std.json.Value>()
+        let button_index: u64 = 0
+        while button_index < buttons.len() {
+            button_items.push(buttons[button_index].clone())
+            button_index += 1
+        }
         for label in ["Next Page", "Previous Page"] {
             let mut_error = if label == "Next Page" { next_handler_error } else { previous_handler_error }
-            for button in buttons.clone() {
+            for button in button_items.clone() {
                 let text = match button.get_view("text") {
                     .Some(v) => v.as_str() ?? "",
                     .None => "",
@@ -4054,7 +4063,7 @@ pub fn parse_write_model(
                 let found = Vec.new<ControlEntryModel>()
                 for entry in model.entries.clone() {
                     if entry.control_id == id {
-                        found.push(entry)
+                        found.push(entry.clone())
                     }
                 }
                 if found.len() != 1 {
@@ -4180,7 +4189,9 @@ priv fn model_hidden_value(model: std.json.Value, wanted: str) -> Option<str> {
         },
         .None => return .None,
     }
-    for item in hidden {
+    let item_index: u64 = 0
+    while item_index < hidden.len() {
+        let item = hidden[item_index].clone()
         let name = match item.get_view("name") {
             .Some(value) => value.as_str() ?? "",
             .None => "",
@@ -4192,6 +4203,7 @@ priv fn model_hidden_value(model: std.json.Value, wanted: str) -> Option<str> {
             }
             return .Some(value.clone())
         }
+        item_index += 1
     }
     .None
 }
@@ -4259,7 +4271,13 @@ pub fn build_page_form_fields(
                 }
                 i += 1
             }
-            k
+            let out_keys = Vec.new<str>()
+            let ki: u64 = 0
+            while ki < k.len() {
+                out_keys.push(k[ki].clone())
+                ki += 1
+            }
+            out_keys
         },
         _ => return .Refused,
     }
@@ -4287,10 +4305,16 @@ pub fn build_page_form_fields(
     let pairs = Vec.new<lh.html.Field>()
     let used_names = Vec.new<str>()
     let answer_items = match answers_json {
-        .Object { keys, values } => (keys, values),
+        .Object { keys, values } => (keys.clone(), values.clone()),
         _ => return .Refused,
     }
-    for control in controls {
+    let control_items = Vec.new<std.json.Value>()
+    let control_index: u64 = 0
+    while control_index < controls.len() {
+        control_items.push(controls[control_index].clone())
+        control_index += 1
+    }
+    for control in control_items {
         let tag = match control.get_view("tag") {
             .Some(v) => v.as_str() ?? "",
             .None => "",
@@ -4369,10 +4393,13 @@ pub fn build_page_form_fields(
     if used_names.len() != answer_keys.len() {
         return .Refused
     }
-    for key in answer_keys.clone() {
+    let answer_key_index: u64 = 0
+    while answer_key_index < answer_keys.len() {
+        let key = answer_keys[answer_key_index].clone()
         if !vec_str_contains(used_names.clone(), key.clone()) {
             return .Refused
         }
+        answer_key_index += 1
     }
     let index_names = Vec.new<str>()
     let index_positions = Vec.new<u64>()
@@ -4417,13 +4444,15 @@ pub fn build_page_form_fields(
     }
     let reserved = Vec.new<str>()
     for name in required.clone() {
-        reserved.push(name)
+        reserved.push(name.clone())
     }
     for name in appended.clone() {
-        reserved.push(name)
+        reserved.push(name.clone())
     }
     reserved.push("QuizTabId".clone())
-    for key in override_keys.clone() {
+    let override_key_index: u64 = 0
+    while override_key_index < override_keys.len() {
+        let key = override_keys[override_key_index].clone()
         let missing = match vec_str_index(index_names.clone(), key.clone()) {
             .None => true,
             .Some(_) => false,
@@ -4432,6 +4461,7 @@ pub fn build_page_form_fields(
            vec_str_contains(answer_keys.clone(), key.clone()) {
             return .Refused
         }
+        override_key_index += 1
     }
     let d2l_referrer_pos = match vec_str_index(index_names.clone(), "d2l_referrer".clone()) {
         .Some(value) => value,
@@ -4441,22 +4471,26 @@ pub fn build_page_form_fields(
         return .Refused
     }
     let override_pairs = match overrides_json {
-        .Object { keys, values } => (keys, values),
+        .Object { values, .. } => values.clone(),
         _ => return .Refused,
     }
     let oi: u64 = 0
     while oi < override_keys.len() {
         let key = override_keys[oi].clone()
         let pos = vec_str_index(index_names.clone(), key.clone()) ?? return .Refused
-        pairs[pos].value = override_pairs.1[oi].as_str()?.clone()
+        let override_value = match override_pairs[oi].as_str() {
+            .Some(value) => value.clone(),
+            .None => return .Refused,
+        }
+        pairs[pos].value = override_value
         oi += 1
     }
     let set_values = Vec.new<lh.html.Field>()
-    set_values.push(lh.html.Field { name: "d2l_action".clone(), value: action })
-    set_values.push(lh.html.Field { name: "d2l_actionparam".clone(), value: action_param })
+    set_values.push(lh.html.Field { name: "d2l_action".clone(), value: action.clone() })
+    set_values.push(lh.html.Field { name: "d2l_actionparam".clone(), value: action_param.clone() })
     set_values.push(lh.html.Field { name: "d2l_controlMapPrev".clone(), value: prev_control_map.clone() })
-    set_values.push(lh.html.Field { name: "d2l_hitCode".clone(), value: hit_code })
-    set_values.push(lh.html.Field { name: "QuizTabId".clone(), value: tab_id })
+    set_values.push(lh.html.Field { name: "d2l_hitCode".clone(), value: hit_code.clone() })
+    set_values.push(lh.html.Field { name: "QuizTabId".clone(), value: tab_id.clone() })
     for item in set_values {
         let pos = vec_str_index(index_names.clone(), item.name.clone()) ?? return .Refused
         pairs[pos].value = item.value
@@ -4666,4 +4700,416 @@ pub fn parse_reload_marker(body: Vec<u8>, target: u64) -> bool {
     }
     calls[0] == "parent.infoFrame.DoReload(${target})" &&
         calls[1] == "parent.pageFrame.DoReload(${target},'','true')"
+}
+pub enum PagePlanResult {
+    Ok(std.json.Value)
+    FormRefused
+    LastPage
+    FirstPage
+}
+
+priv fn d2l_encode_value(value: str) -> Option<str> {
+    let out = ""
+    for c in value.chars() {
+        let cp: u32 = c
+        if (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) ||
+           cp == 0x2c || cp == 0x2e || cp == 0x5f || cp == 0x7e || cp == 0x2d {
+            match std.text.Char.check(cp) {
+                .Some(ch) => std.text.push_char(mut out, ch),
+                .None => return .None,
+            }
+        } else if cp == 0x7b {
+            out.push("%7B")
+        } else if cp == 0x7d {
+            out.push("%7D")
+        } else if cp == 0x22 {
+            out.push("%22")
+        } else if cp == 0x3a {
+            out.push("%3A")
+        } else if cp == 0x5b {
+            out.push("%5B")
+        } else if cp == 0x5d {
+            out.push("%5D")
+        } else if cp == 0x2b {
+            out.push("%2B")
+        } else if cp == 0x3d {
+            out.push("%3D")
+        } else if cp == 0x2f {
+            out.push("%2F")
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn page_state_change(from_change: Option<str>) -> str {
+    match from_change {
+        .Some(value) => {
+            if value == "0" {
+                "1".clone()
+            } else {
+                "0".clone()
+            }
+        },
+        .None => "0".clone(),
+    }
+}
+
+priv fn moved_page_path(
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+    target_page: u64,
+    show: str,
+    scopes: str,
+    page_id: u64,
+    state_change: str,
+) -> Option<str> {
+    let encoded_scopes = d2l_encode_value(scopes)?;
+    let encoded_show = d2l_encode_value(show)?;
+    .Some("/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou=${course_id}&isprv=&impcf=&pg=${target_page}&qi=${quiz_id}&ai=${attempt_id}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=${encoded_show}&cft=&d2l_body_type=3&d2l_stateScopes=${encoded_scopes}&d2l_stateGroups=&d2l_statePageId=${page_id}&d2l_change=${state_change}")
+}
+
+priv fn page_numeric_field(page: std.json.Value, key: str) -> Option<u64> {
+    match page.get_view(key) {
+        .Some(value) => value.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn page_bool_field(page: std.json.Value, key: str) -> Option<bool> {
+    match page.get_view(key) {
+        .Some(value) => value.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn model_str_list(model: std.json.Value, key: str) -> Option<Vec<str>> {
+    let items = match model.get_view(key) {
+        .Some(value) => match value {
+            .List { items } => items.clone(),
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let out = Vec.new<str>()
+    let index: u64 = 0
+    while index < items.len() {
+        let item = items[index].clone()
+        match item.as_str() {
+            .Some(text) => out.push(text.clone()),
+            .None => return .None,
+        }
+        index += 1
+    }
+    .Some(out)
+}
+
+priv fn parse_page_digits(text: str, max_len: u64) -> Option<(u64, u64)> {
+    if text.is_empty() || text.len() > max_len {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text.clone()) ?? return .None
+    .Some((value, text.len()))
+}
+
+priv fn parse_next_handler(
+    handler: str,
+    page_number: u64,
+    forward_known: bool,
+    forward_only: bool,
+    race_ok: bool,
+    race_true: bool,
+    course_id: u64,
+) -> Option<str> {
+    let prefix = "GoNextPage("
+    let suffix = ");;return false;"
+    if !handler.starts_with(prefix) || !handler.ends_with(suffix) {
+        return .None
+    }
+    if handler.len() <= prefix.len() + suffix.len() {
+        return .None
+    }
+    let inner = handler[prefix.len()..handler.len() - suffix.len()].clone()
+    let i: u64 = 0
+    let is_forward = false
+    if slice_eq(inner.clone(), i, "true") {
+        is_forward = true
+        i += 4
+    } else if slice_eq(inner.clone(), i, "false") {
+        i += 5
+    } else {
+        return .None
+    }
+    if !slice_eq(inner.clone(), i, ", ") {
+        return .None
+    }
+    i += 2
+    let curr_start = i
+    while i < inner.len() && inner.byte(i) >= '0' && inner.byte(i) <= '9' && i - curr_start < 6 {
+        i += 1
+    }
+    if i == curr_start || i >= inner.len() || inner.byte(i) != ',' {
+        return .None
+    }
+    let curr_text = inner[curr_start..i].clone()
+    let curr = parse_page_digits(curr_text, 6) ?? return .None
+    i += 1
+    let next_start = i
+    while i < inner.len() && inner.byte(i) >= '0' && inner.byte(i) <= '9' && i - next_start < 6 {
+        i += 1
+    }
+    if i == next_start || i >= inner.len() || inner.byte(i) != ',' {
+        return .None
+    }
+    let next_text = inner[next_start..i].clone()
+    let next = parse_page_digits(next_text, 6) ?? return .None
+    i += 1
+    let qb_start = i
+    if i >= inner.len() || i - qb_start > 9 || inner.byte(i) < '0' || inner.byte(i) > '9' {
+        return .None
+    }
+    if inner.byte(i) == '0' && i + 1 != inner.len() {
+        return .None
+    }
+    if inner.byte(i) != '0' && inner.byte(i) < '1' {
+        return .None
+    }
+    while i < inner.len() && inner.byte(i) >= '0' && inner.byte(i) <= '9' && i - qb_start <= 9 {
+        i += 1
+    }
+    if i != inner.len() || i - qb_start > 9 {
+        return .None
+    }
+    let qb = inner[qb_start..i].clone()
+    if curr.0 != page_number || next.0 != page_number + 1 {
+        return .None
+    }
+    if forward_known && is_forward != forward_only {
+        return .None
+    }
+    if !race_ok {
+        return .None
+    }
+    let query = if is_forward && !race_true {
+        "cfql=0&fromQB=undefined".clone()
+    } else {
+        let base = "cfql=0&fromQB=${qb}".clone()
+        if is_forward {
+            "${base}&isFONav=1"
+        } else {
+            base
+        }
+    }
+    .Some("/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?${query}&d2l_body_type=3&ou=${course_id}")
+}
+
+priv fn trim_optional_space(text: str) -> str {
+    if text.starts_with(" ") {
+        text[1..].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn parse_previous_handler(handler: str, page_number: u64, course_id: u64) -> Option<str> {
+    let prev_page = page_number - 1
+    let inline_expected = "var n=new D2L.NavInfo();n.action='Update';n.actionParam='2,${prev_page},${page_number}';n.target='saveFrame';n.navigation='\\/d2l\\/lms\\/quizzing\\/user\\/attempt\\/quiz_attempt_save_auto.d2l';Nav.Go(n, false, false);return false;"
+    if handler == inline_expected {
+        return .Some("/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?d2l_body_type=3&ou=${course_id}")
+    }
+    let prefix = "GoPreviousPage("
+    let suffix = ");;return false;"
+    if !handler.starts_with(prefix) || !handler.ends_with(suffix) ||
+       handler.len() <= prefix.len() + suffix.len() {
+        return .None
+    }
+    let inner = handler[prefix.len()..handler.len() - suffix.len()].clone()
+    let parts = inner.split(",")
+    if parts.len() != 3 {
+        return .None
+    }
+    let first = parse_page_digits(parts[0].clone(), 6) ?? return .None
+    let second_raw = trim_optional_space(parts[1].clone())
+    let third_raw = trim_optional_space(parts[2].clone())
+    let second = parse_page_digits(second_raw, 6) ?? return .None
+    if third_raw.is_empty() || third_raw.len() > 9 {
+        return .None
+    }
+    if third_raw.byte(0) == '0' && third_raw.len() != 1 {
+        return .None
+    }
+    if third_raw.byte(0) < '0' || third_raw.byte(0) > '9' {
+        return .None
+    }
+    let i: u64 = 0
+    while i < third_raw.len() {
+        let c = third_raw.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    if first.0 != page_number - 1 || second.0 != page_number {
+        return .None
+    }
+    .Some("/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?cfql=0&fromQB=${third_raw}&d2l_body_type=3&ou=${course_id}")
+}
+
+pub fn plan_page_change(
+    model: std.json.Value,
+    forward: bool,
+    forward_known: bool,
+    forward_only: bool,
+    origin: str,
+    view_page: u64,
+    view_show: str,
+    has_current_change: bool,
+    current_change: str,
+) -> PagePlanResult {
+    let public_page = match model.get_view("page") {
+        .Some(value) => value.clone(),
+        .None => return .FormRefused,
+    };
+    let course_id = match page_numeric_field(public_page.clone(), "course_id".clone()) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    };
+    let quiz_id = match page_numeric_field(public_page.clone(), "quiz_id".clone()) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    };
+    let attempt_id = match page_numeric_field(public_page.clone(), "attempt_id".clone()) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    };
+    let page_number = match page_numeric_field(public_page.clone(), "page".clone()) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    };
+    if page_number != view_page {
+        return .FormRefused
+    }
+    let has_next = match page_bool_field(public_page.clone(), "has_next_control".clone()) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    };
+    let has_previous = match page_bool_field(public_page.clone(), "has_previous_control".clone()) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    };
+    if forward {
+        if !has_next {
+            return .LastPage
+        }
+    } else {
+        if !has_previous || page_number <= 1 {
+            return .FirstPage
+        }
+    }
+    let scopes = match model.get_view("scopes") {
+        .Some(value) => value.as_str() ?? "",
+        .None => return .FormRefused,
+    };
+    if scopes.is_empty() {
+        return .FormRefused
+    }
+    let page_id = match model.get_view("page_id") {
+        .Some(value) => value.as_u64() ?? return .FormRefused,
+        .None => return .FormRefused,
+    }
+    let handler_error = match model.get_view(if forward { "next_handler_error".clone() } else { "previous_handler_error".clone() }) {
+        .Some(value) => value.as_bool() ?? true,
+        .None => true,
+    }
+    if handler_error {
+        return .FormRefused
+    }
+    let handlers = match model_str_list(model.clone(), if forward { "next_handlers".clone() } else { "previous_handlers".clone() }) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    }
+    let unique = Vec.new<str>()
+    for handler in handlers {
+        if !vec_str_contains(unique.clone(), handler.clone()) {
+            unique.push(handler.clone())
+        }
+    }
+    if unique.len() != 1 {
+        return .FormRefused
+    }
+    let handler = unique[0].clone()
+    let post_path = if forward {
+        let race_ok = match model.get_view("race_ok") {
+            .Some(value) => value.as_bool() ?? false,
+            .None => false,
+        }
+        let race_true = match model.get_view("race_true") {
+            .Some(value) => value.as_bool() ?? false,
+            .None => false,
+        }
+        match parse_next_handler(
+            handler,
+            page_number,
+            forward_known,
+            forward_only,
+            race_ok,
+            race_true,
+            course_id,
+        ) {
+            .Some(value) => value,
+            .None => return .FormRefused,
+        }
+    } else {
+        match parse_previous_handler(handler, page_number, course_id) {
+            .Some(value) => value,
+            .None => return .FormRefused,
+        }
+    }
+    let target = if forward { page_number + 1 } else { page_number - 1 }
+    let new_from_change: Option<str> = if has_current_change {
+        .Some(current_change.clone())
+    } else {
+        .None
+    }
+    let state_change = page_state_change(new_from_change.clone())
+    let path = match moved_page_path(
+        course_id,
+        quiz_id,
+        attempt_id,
+        target,
+        view_show,
+        scopes.clone(),
+        page_id,
+        state_change,
+    ) {
+        .Some(value) => value,
+        .None => return .FormRefused,
+    }
+    if origin.len() + path.len() >= 2000 {
+        return .FormRefused
+    }
+    let out = obj()
+    out.push("ok", boolv(true))
+    out.push("post_path", strv(post_path))
+    out.push("page", uintv(target))
+    out.push("scopes", strv(scopes))
+    out.push("page_id", uintv(page_id))
+    out.push("from_page", uintv(page_number))
+    out.push("from_change", match new_from_change {
+        .Some(value) => strv(value),
+        .None => .Null,
+    })
+    out.push("page_path", strv(path))
+    out.push("state_change", strv(state_change))
+    .Ok(out.finish())
 }

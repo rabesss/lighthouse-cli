@@ -3408,7 +3408,7 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         if args.len() >= 4 && has_help_flag(args, 3) {
             let action = args[2]
-            if action != "start" && action != "status" && action != "forget" && action != "page" {
+            if action != "start" && action != "status" && action != "forget" && action != "page" && action != "next" {
                 emit_out(attempt_leaf_help(action))
                 return 0
             }

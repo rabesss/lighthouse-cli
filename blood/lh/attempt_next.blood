@@ -1,0 +1,619 @@
+namespace lh.attempt_next
+
+pub fn next_help() -> str {
+    "Usage: lh student attempt next COURSE_ID QUIZ_ID [OPTIONS]\n\n  Move to the next page, keeping this page's answers.\n\n  On a forward-only quiz there is no way back.\n\nOptions:\n  --allow-unanswered              Leave this page's empty answers unanswered.\n  --yes                           Skip the interactive confirmation prompt.\n  --dry-run                       Print the plan without opening credentials or network.\n  --allow-real-graded-attempt     Required opt-in for a real graded attempt change.\n  --json                          Output this command's JSON result.\n  --help                          Show this message and exit.\n"
+}
+
+priv struct NextArgs {
+    course_id: u64
+    quiz_id: u64
+    allow_unanswered: bool
+    json_output: bool
+    yes: bool
+    dry_run: bool
+    allow_real: bool
+}
+
+priv enum NextParse {
+    Help
+    Usage
+    Ok(NextArgs)
+}
+
+priv fn parse_next_args(args: Vec<str>) -> NextParse {
+    let positionals = Vec.new<str>()
+    let allow_unanswered = false
+    let json_output = false
+    let yes = false
+    let dry_run = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i].clone()
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-unanswered" {
+            allow_unanswered = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-graded-attempt" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg)
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = match lh.attempt.parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let quiz_id = match lh.attempt.parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(NextArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        allow_unanswered: allow_unanswered,
+        json_output: json_output,
+        yes: yes,
+        dry_run: dry_run,
+        allow_real: allow_real,
+    })
+}
+
+pub fn plan_for_next(
+    model: std.json.Value,
+    cursor: lh.attempt.LearnerCursor,
+    origin: str,
+) -> lh.attempt_page.PagePlanResult {
+    let public_page = match model.get_view("page") {
+        .Some(value) => value.clone(),
+        .None => return .FormRefused,
+    };
+    let attempt_id = match public_page.get_view("attempt_id") {
+        .Some(value) => value.as_u64() ?? return .FormRefused,
+        .None => return .FormRefused,
+    };
+    if attempt_id != cursor.attempt_id {
+        return .FormRefused
+    }
+    let forward_known = false
+    let forward_only = false
+    match cursor.forward_only {
+        .Some(value) => {
+            forward_known = true
+            forward_only = value
+        },
+        .None => (),
+    }
+    let has_current_change = false
+    let current_change = ""
+    match cursor.page_state.clone() {
+        .Some(state) => {
+            has_current_change = true
+            current_change = lh.attempt.page_change_from(state.from_change.clone())
+        },
+        .None => (),
+    }
+    let view_show = if cursor.show_incorrect_only.is_empty() {
+        "true".clone()
+    } else {
+        cursor.show_incorrect_only.clone()
+    };
+    lh.attempt_page.plan_page_change(
+        model,
+        true,
+        forward_known,
+        forward_only,
+        origin,
+        cursor.page,
+        view_show,
+        has_current_change,
+        current_change,
+    )
+}
+
+pub enum AdvanceFinish {
+    Ok(std.json.Value)
+    Failure(str, str, bool)
+}
+
+priv struct PlannedPageState {
+    page: u64
+    scopes: str
+    page_id: u64
+    from_page: u64
+    from_change: Option<str>
+}
+
+priv fn planned_state_from_plan(plan: std.json.Value) -> Option<PlannedPageState> {
+    let target = match plan.get_view("page") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let scopes = match plan.get_view("scopes") {
+        .Some(v) => v.as_str()?.clone(),
+        .None => return .None,
+    }
+    let page_id = match plan.get_view("page_id") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let from_page = match plan.get_view("from_page") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let from_change: Option<str> = match plan.get_view("from_change") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.as_str()?.clone())
+            }
+        },
+        .None => .None,
+    }
+    .Some(PlannedPageState {
+        page: target,
+        scopes: scopes,
+        page_id: page_id,
+        from_page: from_page,
+        from_change: from_change,
+    })
+}
+
+priv fn planned_state_json(state: PlannedPageState) -> std.json.Value {
+    let out = lh.attempt.obj()
+    out.push("page", lh.attempt.uintv(state.page))
+    out.push("scopes", lh.attempt.strv(state.scopes))
+    out.push("page_id", lh.attempt.uintv(state.page_id))
+    out.push("from_page", lh.attempt.uintv(state.from_page))
+    match state.from_change {
+        .Some(value) => out.push("from_change", lh.attempt.strv(value)),
+        .None => out.push("from_change", .Null),
+    }
+    out.finish()
+}
+
+pub fn execute_page_change(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    cursor: lh.attempt.LearnerCursor,
+    snap: lh.attempt.SnapPage,
+    plan: std.json.Value,
+    token: str,
+    mut hit: lh.attempt.HitGenerator,
+    operation: str,
+) -> AdvanceFinish needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    if lh.attempt.timer_is_up(cursor.timer.clone()) {
+        return .Failure("validation".clone(), lh.attempt.TIME_UP_MESSAGE.clone(), false)
+    }
+    let target = match plan.get_view("page") {
+        .Some(v) => v.as_u64() ?? return .Failure("refused".clone(), lh.attempt.REFUSE_LEARNER_FORM.clone(), false),
+        .None => return .Failure("refused".clone(), lh.attempt.REFUSE_LEARNER_FORM.clone(), false),
+    };
+    let post_path = match plan.get_view("post_path") {
+        .Some(v) => match v.as_str() {
+            .Some(value) => value.clone(),
+            .None => return .Failure("refused".clone(), lh.attempt.REFUSE_LEARNER_FORM.clone(), false),
+        },
+        .None => return .Failure("refused".clone(), lh.attempt.REFUSE_LEARNER_FORM.clone(), false),
+    };
+    let planned = match planned_state_from_plan(plan.clone()) {
+        .Some(value) => value,
+        .None => return .Failure("refused".clone(), lh.attempt.REFUSE_LEARNER_FORM.clone(), false),
+    };
+    let new_state = planned_state_json(planned.clone());
+    let action_param = "2,${target},${cursor.page}".clone()
+    let hit_code = lh.attempt.next_hit_code(mut hit)
+    let fields = match lh.attempt.build_snap_form(
+        snap.clone(),
+        action_param.clone(),
+        cursor.tab_id.clone(),
+        hit_code,
+        token.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return .Failure("refused".clone(), lh.attempt.REFUSE_LEARNER_FORM.clone(), false),
+    }
+    if lh.attempt.timer_is_up(cursor.timer.clone()) {
+        return .Failure("validation".clone(), lh.attempt.TIME_UP_MESSAGE.clone(), false)
+    }
+    if lh.attempt.patch_learner_cursor(
+        course_id,
+        quiz_id,
+        lh.attempt.action_status_patch("uncertain".clone(), operation.clone()),
+    ) is .Failed {
+        return .Failure("storage".clone(), lh.attempt.STORE_ERROR_MESSAGE.clone(), false)
+    }
+    let paths = match lh.attempt.cursor_page_request_paths(course_id, quiz_id, cursor.clone()) {
+        .Some(value) => value,
+        .None => return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true),
+    }
+    let reply = match lh.attempt.post_page_reply(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        post_path,
+        fields,
+        paths.0.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true),
+    }
+    if !lh.attempt_page.parse_reload_marker(reply, target) {
+        return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true)
+    }
+    let show = if cursor.show_incorrect_only.is_empty() {
+        "true".clone()
+    } else {
+        cursor.show_incorrect_only.clone()
+    };
+    let state_value = lh.attempt.CursorPageState {
+        page: planned.page,
+        scopes: planned.scopes.clone(),
+        page_id: planned.page_id,
+        from_page: planned.from_page,
+        from_change: planned.from_change.clone(),
+    };
+    let target_change = lh.attempt.page_change_from(planned.from_change.clone());
+    let target_path = match lh.attempt.page_goself_route(
+        course_id,
+        quiz_id,
+        cursor.attempt_id,
+        target,
+        show,
+        state_value,
+        target_change,
+    ) {
+        .Some(value) => value,
+        .None => return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true),
+    }
+    let headers = lh.attempt.document_headers(paths.0.clone(), false)
+    let body = match lh.attempt.fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api,
+        target_path,
+        headers,
+    ) {
+        .Ok(value) => value,
+        _ => return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true),
+    }
+    let target_page = match lh.attempt_page.parse_learner_page_body(
+        body,
+        course_id,
+        quiz_id,
+        cursor.attempt_id,
+        target,
+    ) {
+        .Ok(value) => value,
+        .Invalid => return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true),
+    }
+    if lh.attempt.patch_learner_cursor(
+        course_id,
+        quiz_id,
+        lh.attempt.active_success_patch(.Some(target), .Some(new_state)),
+    ) is .Failed {
+        return .Failure("storage".clone(), lh.attempt.STORE_ERROR_MESSAGE.clone(), true)
+    }
+    .Ok(target_page)
+}
+
+pub fn run_next(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let parsed = match parse_next_args(args.clone()) {
+        .Help => {
+            lh.attempt.emit_out(next_help())
+            return 0
+        },
+        .Usage => return lh.attempt.usage_failure(
+            args,
+            3,
+            "lh student attempt next COURSE_ID QUIZ_ID [OPTIONS]",
+            "lh student attempt next",
+        ),
+        .Ok(value) => value,
+    }
+    if parsed.dry_run {
+        let doc = lh.attempt.obj()
+        doc.push("mode", lh.attempt.strv("learner"))
+        doc.push("operation", lh.attempt.strv("next"))
+        doc.push("course_id", lh.attempt.uintv(parsed.course_id))
+        doc.push("quiz_id", lh.attempt.uintv(parsed.quiz_id))
+        doc.push("dry_run", lh.attempt.boolv(true))
+        let options = lh.attempt.obj()
+        options.push("allow_unanswered", lh.attempt.boolv(parsed.allow_unanswered))
+        doc.push("options", options.finish())
+        let value = doc.finish()
+        if parsed.json_output {
+            lh.attempt.emit_out("${lh.attempt.ok_envelope(value)}\n")
+        } else {
+            lh.attempt.emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        return lh.attempt.attempt_failure(
+            "cancelled",
+            lh.attempt.NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(lh.attempt.cancelled_details()),
+        )
+    }
+    if !parsed.allow_real {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.NEEDS_OPT_IN_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if !parsed.yes {
+        match lh.attempt.confirm_operation("next".clone(), parsed.course_id, parsed.quiz_id) {
+            .Confirmed => (),
+            .Declined => {
+                return lh.attempt.attempt_failure(
+                    "cancelled",
+                    lh.attempt.NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(lh.attempt.cancelled_details()),
+                )
+            },
+        }
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return lh.attempt.attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.BUSY_LOCK_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer lh.attempt.release_attempt_lock(lock_fd)
+    let cursor = match lh.attempt.load_learner_cursor(parsed.course_id, parsed.quiz_id) {
+        .Absent => return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.NOT_OPEN_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Unreadable => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.CHECKPOINT_UNREADABLE_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Malformed => return lh.attempt.attempt_failure(
+            "validation",
+            lh.attempt.CHECKPOINT_INVALID_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Unsafe => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Ok(value) => value,
+    }
+    if cursor.status != "submitted" && lh.attempt.timer_is_up(cursor.timer.clone()) {
+        return lh.attempt.attempt_failure("validation", lh.attempt.TIME_UP_MESSAGE, parsed.json_output, .None)
+    }
+    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+        .Ok(value) => value,
+        .Err(message) => return lh.attempt.attempt_failure(
+            lh.attempt.attempt_error_code(message.clone()),
+            message,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let actor = match lh.attempt.page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+        .Ok(value) => value,
+        .Failure(code, message) => return lh.attempt.attempt_failure(code, message, parsed.json_output, .None),
+    }
+    if actor != cursor.actor_id {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.OTHER_ACCOUNT_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.status == "submitted" {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.SUBMITTED_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.status == "uncertain" {
+        if cursor.operation == "submit" {
+            return lh.attempt.attempt_failure(
+                "refused",
+                lh.attempt.SUBMIT_UNVERIFIED_MESSAGE,
+                parsed.json_output,
+                .None,
+            )
+        }
+        if cursor.operation == "answer" {
+            return lh.attempt.attempt_failure(
+                "refused",
+                lh.attempt.SAVE_UNVERIFIED_MESSAGE,
+                parsed.json_output,
+                .None,
+            )
+        }
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.REOPEN_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.view_kind != 2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.OLDER_CURSOR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let fetched = match lh.attempt.fetch_write_page(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        parsed.course_id,
+        parsed.quiz_id,
+        cursor.clone(),
+    ) {
+        .Ok(value) => value,
+        .Failure(code, message) => return lh.attempt.attempt_failure(code, message, parsed.json_output, .None),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let plan = match plan_for_next(fetched.snap.model.clone(), cursor.clone(), origin) {
+        .Ok(value) => value,
+        .LastPage => return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.REFUSE_LEARNER_LAST_PAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .FirstPage => return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.REFUSE_LEARNER_FIRST_PAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .FormRefused => return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.REFUSE_LEARNER_FORM,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if lh.attempt.snap_unanswered(fetched.snap.clone()) && !parsed.allow_unanswered {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.REFUSE_LEARNER_UNANSWERED,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let hit = lh.attempt.hit_generator(fetched.seed.clone())
+    match execute_page_change(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        parsed.course_id,
+        parsed.quiz_id,
+        cursor.clone(),
+        fetched.snap.clone(),
+        plan,
+        fetched.token.clone(),
+        mut hit,
+        "next".clone(),
+    ) {
+        .Ok(page_value) => {
+            let data = match lh.attempt.page_success_data(page_value, cursor.timer.clone()) {
+                .Some(value) => value,
+                .None => return lh.attempt.attempt_failure(
+                    "storage",
+                    lh.attempt.STORE_ERROR_MESSAGE,
+                    parsed.json_output,
+                    .None,
+                ),
+            }
+            if parsed.json_output {
+                lh.attempt.emit_out("${lh.attempt.ok_envelope(data)}\n")
+            } else {
+                lh.attempt.emit_out("${std.json.encode_pretty(data)}\n")
+            }
+            0
+        },
+        .Failure(code, message, _) => lh.attempt.attempt_failure(
+            code,
+            message,
+            parsed.json_output,
+            .None,
+        ),
+    }
+}
