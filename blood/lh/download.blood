@@ -173,6 +173,21 @@ struct Ctx {
     has_courses_error: bool
 }
 
+struct SemRecord {
+    id: u64
+    name: str
+}
+
+enum MultiResolve {
+    Ok(u64)
+    Err(str)
+}
+
+struct MultiCourseValue {
+    course_id: u64
+    value: std.json.Value
+}
+
 priv fn emit_out(text: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
@@ -1586,6 +1601,21 @@ struct DlTopicPlan {
     module_path: str
 }
 
+struct MultiCourseRun {
+    org_id: u64
+    course_name: str
+    dest: str
+    manifest_path: str
+    topic_count: u64
+    planned: Vec<DlTopicPlan>
+    downloaded: Vec<EntryRec>
+    errors: Vec<ErrRec>
+    manifest_total: u64
+    empty: bool
+    fatal: bool
+    fatal_message: str
+}
+
 priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopicPlan>, depth: u64) {
     if !value.is_array() || depth > 32 {
         return
@@ -1948,6 +1978,985 @@ priv fn fetch_topic_html(mut api: lh.api.Api, course_id: u64, tid: u64) -> HtmlT
     HtmlTopicData { ok: true, body: std.bytes.of_str(content), filename: filename }
 }
 
+priv fn synced_at_now() -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.sys.Clock.wall())
+    let dot = std.text.rfind(raw.clone(), ".") ?? raw.len()
+    if dot + 1 >= raw.len() {
+        return raw.clone()
+    }
+    let frac_len = raw.len() - dot - 1
+    if frac_len > 6 && dot + 7 <= raw.len() {
+        return "${raw[..dot + 7]}Z"
+    }
+    raw
+}
+
+priv fn scope_error(json_output: bool, raw_message: str) -> u8 needs { std.sys.Stdio } {
+    let msg = user_error(raw_message)
+    emit_err("Error: ${msg}")
+    if json_output {
+        emit_out("${fail_envelope_details(error_code(msg.clone()), msg, "{\"courses\":[],\"also_errors\":[]}")}\n")
+    }
+    1
+}
+
+priv fn filter_is_integer(raw: str) -> bool {
+    let text = raw.trim()
+    if text.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    if text.byte(0) == '+' || text.byte(0) == '-' {
+        i = 1
+    }
+    if i >= text.len() {
+        return false
+    }
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn filter_positive_id(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if !filter_is_integer(text.clone()) || text.starts_with("-") {
+        return .None
+    }
+    let digits = if text.starts_with("+") { "${text[1..]}" } else { text.clone() }
+    if digits.is_empty() {
+        return .None
+    }
+    let parsed = std.num.parse_u64(digits) ?? return .None
+    if parsed == 0 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn parse_semester_records(value: std.json.Value) -> Vec<SemRecord> {
+    let records = Vec.new<SemRecord>()
+    if !value.is_array() {
+        return records
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let item = value.at(i) ?? break
+        i += 1
+        if !item.is_object() {
+            continue
+        }
+        let id_opt: Option<u64> = if item.get_view("OrgUnitId") is .Some(v) {
+            lh.api.positive_id_value(v.clone())
+        } else {
+            .None
+        }
+        let id = id_opt ?? continue
+        let name = if item.get_view("Name") is .Some(v) {
+            if v.as_str() is .Some(raw) {
+                lh.display.safe_display_text_str(raw.clone(), "".clone(), 512)
+            } else {
+                "".clone()
+            }
+        } else {
+            "".clone()
+        }
+        records.push(SemRecord { id: id, name: name })
+    }
+    records
+}
+
+priv fn latest_semester(records: Vec<SemRecord>) -> Option<SemRecord> {
+    if records.len() == 0 {
+        return .None
+    }
+    let best = records[0].clone()
+    let i: u64 = 1
+    while i < records.len() {
+        let candidate = records[i].clone()
+        if candidate.id > best.id {
+            best = candidate
+        }
+        i += 1
+    }
+    .Some(best)
+}
+
+priv fn resolve_semester_record(filter: Option<str>, records: Vec<SemRecord>) -> Option<SemRecord> {
+    if records.len() == 0 {
+        return .None
+    }
+    let raw_filter = match filter {
+        .Some(raw) => raw,
+        .None => return latest_semester(records),
+    }
+    let wanted = filter_positive_id(raw_filter.clone())
+    if wanted is .Some(wid) {
+        for r in records.clone() {
+            if r.id == wid {
+                return .Some(r.clone())
+            }
+        }
+    }
+    let lower = std.text.lower(raw_filter.trim().clone())
+    for r in records.clone() {
+        if std.text.lower(r.name.trim().clone()) == lower {
+            return .Some(r.clone())
+        }
+    }
+    let found = false
+    let best = SemRecord { id: 0, name: "".clone() }
+    for r in records {
+        if std.text.lower(r.name.clone()).contains(lower.clone()) {
+            if !found || r.id > best.id {
+                best = r.clone()
+                found = true
+            }
+        }
+    }
+    if found {
+        return .Some(best)
+    }
+    .None
+}
+
+priv fn trusted_config_entries() -> Vec<lh.courseconf.Entry> needs { std.sys.Env, std.sys.Fs } {
+    let entries = lh.courseconf.load_entries()
+    let trusted = Vec.new<lh.courseconf.Entry>()
+    for entry in entries.clone() {
+        if !entry.semester.trim().is_empty() {
+            trusted.push(entry.clone())
+        }
+    }
+    trusted
+}
+
+priv fn config_label_matches(label: str, sem_name: str, target_opt: Option<str>) -> bool {
+    let normalized = std.text.lower(label.trim().clone())
+    if normalized.is_empty() {
+        return false
+    }
+    match target_opt {
+        .Some(target) => normalized == target,
+        .None => {
+            for segment in std.text.lower(sem_name.clone()).split("|") {
+                if segment.trim() == normalized {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn resolve_also_course(courses: Vec<lh.api.CourseHit>, identifier: str) -> MultiResolve {
+    let trimmed = identifier.trim()
+    if trimmed.is_empty() {
+        return .Err("Command failed. Run: lh course list")
+    }
+    let not_found = "Course not found. Run: lh course list"
+    if filter_is_integer(trimmed.clone()) {
+        let wanted = filter_positive_id(trimmed.clone())
+        if wanted is .Some(cid) {
+            for course in courses {
+                if course.id == cid {
+                    return .Ok(cid)
+                }
+            }
+        }
+        return .Err(not_found.clone())
+    }
+    let needle = std.text.lower(trimmed.clone())
+    let matches = Vec.new<lh.api.CourseHit>()
+    for course in courses {
+        let candidate = if !course.name.is_empty() { course.name.clone() } else { course.raw_name.clone() }
+        if std.text.lower(candidate).contains(needle.clone()) {
+            matches.push(course.clone())
+        }
+    }
+    if matches.len() == 1 {
+        return .Ok(matches[0].id)
+    }
+    if matches.len() > 1 {
+        return .Err("Ambiguous course match. Use a numeric OrgUnitId for an exact match.".clone())
+    }
+    .Err(not_found.clone())
+}
+
+priv fn course_name_for(courses: Vec<lh.api.CourseHit>, course_id: u64) -> str {
+    for course in courses {
+        if course.id == course_id {
+            let candidate = if !course.name.is_empty() { course.name.clone() } else { course.raw_name.clone() }
+            return lh.display.safe_display_text_str(candidate, "Course-${course_id}".clone(), 512)
+        }
+    }
+    "Course-${course_id}".clone()
+}
+
+priv fn run_multi_course(
+    mut api: lh.api.Api,
+    root: str,
+    course_id: u64,
+    course_name: str,
+    dry_run: bool,
+    force: bool,
+    types: str,
+) -> MultiCourseRun needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let toc_path = "/d2l/api/le/1.93/${course_id}/content/toc"
+    let toc = match lh.api.get_value(mut api, toc_path) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            return MultiCourseRun {
+                org_id: course_id,
+                course_name: "".clone(),
+                dest: root.clone(),
+                manifest_path: "".clone(),
+                topic_count: 0,
+                planned: Vec.new<DlTopicPlan>(),
+                downloaded: Vec.new<EntryRec>(),
+                errors: Vec.new<ErrRec>(),
+                manifest_total: 0,
+                empty: false,
+                fatal: true,
+                fatal_message: msg.clone(),
+            }
+        },
+    }
+    if !toc.is_object() {
+        return MultiCourseRun {
+            org_id: course_id,
+            course_name: "".clone(),
+            dest: root.clone(),
+            manifest_path: "".clone(),
+            topic_count: 0,
+            planned: Vec.new<DlTopicPlan>(),
+            downloaded: Vec.new<EntryRec>(),
+            errors: Vec.new<ErrRec>(),
+            manifest_total: 0,
+            empty: false,
+            fatal: true,
+            fatal_message: "Content response has an invalid shape.".clone(),
+        }
+    }
+    let mods_val = match toc.get_view("Modules") {
+        .Some(v) => v.clone(),
+        .None => {
+            return MultiCourseRun {
+                org_id: course_id,
+                course_name: "".clone(),
+                dest: root.clone(),
+                manifest_path: "".clone(),
+                topic_count: 0,
+                planned: Vec.new<DlTopicPlan>(),
+                downloaded: Vec.new<EntryRec>(),
+                errors: Vec.new<ErrRec>(),
+                manifest_total: 0,
+                empty: false,
+                fatal: true,
+                fatal_message: "Content response has an invalid shape.".clone(),
+            }
+        },
+    }
+    if !mods_val.is_array() {
+        return MultiCourseRun {
+            org_id: course_id,
+            course_name: "".clone(),
+            dest: root.clone(),
+            manifest_path: "".clone(),
+            topic_count: 0,
+            planned: Vec.new<DlTopicPlan>(),
+            downloaded: Vec.new<EntryRec>(),
+            errors: Vec.new<ErrRec>(),
+            manifest_total: 0,
+            empty: false,
+            fatal: true,
+            fatal_message: "Content response has an invalid shape.".clone(),
+        }
+    }
+    let selection = parse_type_selection(types.clone())
+    let warning_index: u64 = 0
+    while warning_index < selection.warnings.len() {
+        let warning = selection.warnings.get(warning_index) ?? "".clone()
+        warning_index += 1
+        emit_err("Warning: ${warning}")
+    }
+    let all_plans = Vec.new<DlTopicPlan>()
+    flatten_modules(mods_val, "", mut all_plans, 0)
+    let plans = Vec.new<DlTopicPlan>()
+    for plan in all_plans {
+        let topic_type = std.text.lower(plan.type_name.clone())
+        let include = (topic_type == "file" && selection.include_file) ||
+            (topic_type == "html" && selection.include_html)
+        if include {
+            plans.push(plan.clone())
+        }
+    }
+    let folder_suffix = "-${course_id}"
+    let folder_base = lh.display.sanitize_filename(course_name.clone())
+    let folder_budget = if folder_suffix.len() < 255 { 255 - folder_suffix.len() } else { 0 }
+    let folder_fitted = lh.display.fit_filename(folder_base, folder_budget)
+    let folder_name = "${folder_fitted}${folder_suffix}"
+    let dest = std.path.normalize("${root}/${folder_name}")
+    let manifest_path = "${dest}/.lh-manifest.json"
+    if validate_course_destination(root.clone(), dest.clone()) is .Some(msg) {
+        let errs = Vec.new<ErrRec>()
+        errs.push(ErrRec {
+            message: msg.clone(),
+            error_type: "path".clone(),
+            topic_id: .None,
+            folder_id: .None,
+            file_id: .None,
+        })
+        return MultiCourseRun {
+            org_id: course_id,
+            course_name: course_name.clone(),
+            dest: dest.clone(),
+            manifest_path: manifest_path.clone(),
+            topic_count: plans.len(),
+            planned: Vec.new<DlTopicPlan>(),
+            downloaded: Vec.new<EntryRec>(),
+            errors: errs,
+            manifest_total: 0,
+            empty: false,
+            fatal: false,
+            fatal_message: "".clone(),
+        }
+    }
+    if dry_run {
+        return MultiCourseRun {
+            org_id: course_id,
+            course_name: course_name.clone(),
+            dest: dest.clone(),
+            manifest_path: manifest_path.clone(),
+            topic_count: plans.len(),
+            planned: plans.clone(),
+            downloaded: Vec.new<EntryRec>(),
+            errors: Vec.new<ErrRec>(),
+            manifest_total: 0,
+            empty: false,
+            fatal: false,
+            fatal_message: "".clone(),
+        }
+    }
+    if plans.len() == 0 {
+        if force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
+            let fresh = Manifest { entries: Vec.new<MEntry>() }
+            if !save_manifest(fresh, manifest_path.clone()) {
+                let errs = Vec.new<ErrRec>()
+                errs.push(ErrRec {
+                    message: "Command failed.".clone(),
+                    error_type: "storage".clone(),
+                    topic_id: .None,
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                return MultiCourseRun {
+                    org_id: course_id,
+                    course_name: course_name.clone(),
+                    dest: dest.clone(),
+                    manifest_path: manifest_path.clone(),
+                    topic_count: 0,
+                    planned: Vec.new<DlTopicPlan>(),
+                    downloaded: Vec.new<EntryRec>(),
+                    errors: errs,
+                    manifest_total: 0,
+                    empty: true,
+                    fatal: false,
+                    fatal_message: "".clone(),
+                }
+            }
+        }
+        return MultiCourseRun {
+            org_id: course_id,
+            course_name: course_name.clone(),
+            dest: dest.clone(),
+            manifest_path: manifest_path.clone(),
+            topic_count: 0,
+            planned: Vec.new<DlTopicPlan>(),
+            downloaded: Vec.new<EntryRec>(),
+            errors: Vec.new<ErrRec>(),
+            manifest_total: 0,
+            empty: true,
+            fatal: false,
+            fatal_message: "".clone(),
+        }
+    }
+    let manifest = if force {
+        Manifest { entries: Vec.new<MEntry>() }
+    } else {
+        match load_manifest(manifest_path.clone()) {
+            .Ok(v) => v,
+            .Corrupt => {
+                let errs = Vec.new<ErrRec>()
+                errs.push(ErrRec {
+                    message: "Command failed.".clone(),
+                    error_type: "storage".clone(),
+                    topic_id: .None,
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                return MultiCourseRun {
+                    org_id: course_id,
+                    course_name: course_name.clone(),
+                    dest: dest.clone(),
+                    manifest_path: manifest_path.clone(),
+                    topic_count: plans.len(),
+                    planned: Vec.new<DlTopicPlan>(),
+                    downloaded: Vec.new<EntryRec>(),
+                    errors: errs,
+                    manifest_total: 0,
+                    empty: false,
+                    fatal: false,
+                    fatal_message: "".clone(),
+                }
+            },
+        }
+    }
+    let downloaded = Vec.new<EntryRec>()
+    let errors = Vec.new<ErrRec>()
+    let total = plans.len()
+    let index: u64 = 0
+    for plan in plans.clone() {
+        index += 1
+        let tid = plan.topic_id
+        let content = Vec.new<u8>()
+        let filename = ""
+        if std.text.lower(plan.type_name.clone()) == "html" {
+            let html = fetch_topic_html(mut api, course_id, tid)
+            if !html.ok {
+                errors.push(ErrRec {
+                    message: "Command failed.".clone(),
+                    error_type: "storage".clone(),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            }
+            content = html.body.clone()
+            filename = html.filename.clone()
+        } else {
+            let file_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}/file"
+            let raw = match lh.api.get_raw(mut api, file_path, raw_size_limit()) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    errors.push(ErrRec {
+                        message: msg.clone(),
+                        error_type: error_code(msg),
+                        topic_id: .Some("${tid}"),
+                        folder_id: .None,
+                        file_id: .None,
+                    })
+                    continue
+                },
+            }
+            let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
+            filename = disposition_filename(disp, tid)
+            content = raw.body.clone()
+        }
+        let rel_path = if plan.module_path.is_empty() {
+            filename.clone()
+        } else {
+            "${plan.module_path}/${filename}"
+        }
+        if unsafe_path_text(filename.clone()) || unsafe_path_text(rel_path.clone()) {
+            errors.push(ErrRec {
+                message: "Topic path contains unsafe text.".clone(),
+                error_type: "validation".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let warnings = Vec.new<str>()
+        let pair = match topic_directory(dest.clone(), rel_path.clone(), mut warnings, false) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                errors.push(ErrRec {
+                    message: msg.clone(),
+                    error_type: error_code(msg),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        if !make_dir_ok(pair.dir.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let full_path = "${pair.dir}/${filename}"
+        if !atomic_write_file(full_path.clone(), content.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        if !manifest_add_topic(mut manifest, "${tid}", content.clone(), filename.clone(), plan.last_modified.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let digest = sha256_hex(content.clone())
+        downloaded.push(EntryRec {
+            topic_id: "${tid}",
+            filename: filename.clone(),
+            path: rel_path.clone(),
+            size: content.len(),
+            sha256: digest,
+            kind: "file".clone(),
+        })
+    }
+    if downloaded.len() > 0 {
+        if !save_manifest(manifest.clone(), manifest_path.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .None,
+                folder_id: .None,
+                file_id: .None,
+            })
+        }
+    }
+    MultiCourseRun {
+        org_id: course_id,
+        course_name: course_name.clone(),
+        dest: dest.clone(),
+        manifest_path: manifest_path.clone(),
+        topic_count: total,
+        planned: Vec.new<DlTopicPlan>(),
+        downloaded: downloaded.clone(),
+        errors: errors.clone(),
+        manifest_total: manifest.entries.len(),
+        empty: false,
+        fatal: false,
+        fatal_message: "".clone(),
+    }
+}
+
+priv fn pipeline_entry_value(entry: EntryRec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("topic_id", jstr(entry.topic_id.clone()))
+    o.push("filename", jstr(entry.filename.clone()))
+    o.push("path", jstr(entry.path.clone()))
+    let kb = std.f64.round_ties_even((entry.size.to_f64() / 1024.0) * 10.0) / 10.0
+    o.push("size_kb", std.json.Value.from_f64(kb))
+    o.push("sha256", jstr(entry.sha256.clone()))
+    let dot_at = std.text.rfind(entry.filename.clone(), ".") ?? entry.filename.len()
+    if dot_at > 0 && dot_at + 1 < entry.filename.len() {
+        o.push("extension", jstr(std.text.lower("${entry.filename[dot_at..]}")))
+    }
+    o.finish()
+}
+
+priv fn safe_error_values(errors: Vec<ErrRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for err in errors {
+        let o = std.json.object()
+        if err.topic_id is .Some(tid) {
+            o.push("topic_id", jstr(tid))
+        }
+        if err.folder_id is .Some(fid) {
+            o.push("folder_id", jint(fid))
+        }
+        if err.file_id is .Some(fid) {
+            o.push("file_id", jint(fid))
+        }
+        if err.error_type == "path" || err.error_type == "manifest_corrupt" ||
+           err.error_type == "assignment_list" || err.error_type == "assignment_data" ||
+           err.error_type == "assignment_not_found" || err.error_type == "topic_data" {
+            o.push("type", jstr(err.error_type.clone()))
+        }
+        o.push("error", jstr(user_error(err.message.clone())))
+        values.push(o.finish())
+    }
+    values
+}
+
+priv fn multi_planned_values(plans: Vec<DlTopicPlan>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for plan in plans {
+        let rel = if plan.module_path.is_empty() {
+            plan.path_name.clone()
+        } else {
+            "${plan.module_path}/${plan.path_name}"
+        }
+        let o = std.json.object()
+        o.push("topic_id", jint(plan.topic_id))
+        o.push("title", jstr(plan.title.clone()))
+        o.push("path", jstr(rel))
+        values.push(o.finish())
+    }
+    values
+}
+
+priv fn duplicate_values(downloaded: Vec<EntryRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    let i: u64 = 0
+    while i < downloaded.len() {
+        let current = downloaded[i].clone()
+        let matched = false
+        let j: u64 = 0
+        while j < downloaded.len() {
+            if i != j && downloaded[j].sha256 == current.sha256 {
+                matched = true
+                break
+            }
+            j += 1
+        }
+        if matched {
+            let o = std.json.object()
+            o.push("topic_id", jstr(current.topic_id.clone()))
+            o.push("filename", jstr(current.filename.clone()))
+            o.push("sha256", jstr(current.sha256.clone()))
+            values.push(o.finish())
+        }
+        i += 1
+    }
+    values
+}
+
+priv fn duplicate_count(downloaded: Vec<EntryRec>) -> u64 {
+    duplicate_values(downloaded).len()
+}
+
+priv fn multi_course_json(run: MultiCourseRun, sem_name: str, root: str, dry_run: bool, is_sync: bool) -> std.json.Value {
+    let course = std.json.object()
+    course.push("course_id", jint(run.org_id))
+    if run.fatal {
+        course.push("course_name", jstr("".clone()))
+        course.push("semester", jstr(sem_name.clone()))
+        course.push("root", jstr(root.clone()))
+        course.push("manifest_total", jint(0))
+        course.push("downloaded", jlist(Vec.new<std.json.Value>()))
+        course.push("skipped", jlist(Vec.new<std.json.Value>()))
+        course.push("updated", jlist(Vec.new<std.json.Value>()))
+        if is_sync {
+            course.push("orphaned", jlist(Vec.new<std.json.Value>()))
+        }
+        course.push("duplicates", jlist(Vec.new<std.json.Value>()))
+        let err = std.json.object()
+        err.push("error", jstr(user_error(run.fatal_message.clone())))
+        let errs = Vec.new<std.json.Value>()
+        errs.push(err.finish())
+        course.push("errors", jlist(errs))
+        course.push("assignments_downloaded", jlist(Vec.new<std.json.Value>()))
+        if is_sync {
+            course.push("assignments_skipped", jlist(Vec.new<std.json.Value>()))
+            course.push("assignments_updated", jlist(Vec.new<std.json.Value>()))
+        }
+        course.push("assignment_errors", jlist(Vec.new<std.json.Value>()))
+        return course.finish()
+    }
+    course.push("course_name", jstr(run.course_name.clone()))
+    course.push("semester", jstr(sem_name.clone()))
+    course.push("root", jstr(run.dest.clone()))
+    if dry_run {
+        course.push("manifest_total", jint(0))
+        course.push("planned", jlist(multi_planned_values(run.planned.clone())))
+        course.push("downloaded", jlist(Vec.new<std.json.Value>()))
+        course.push("skipped", jlist(Vec.new<std.json.Value>()))
+        course.push("updated", jlist(Vec.new<std.json.Value>()))
+        course.push("duplicates", jlist(Vec.new<std.json.Value>()))
+        course.push("errors", jlist(safe_error_values(run.errors.clone())))
+        return course.finish()
+    }
+    course.push("manifest_total", jint(run.manifest_total))
+    let downloaded = Vec.new<std.json.Value>()
+    for entry in run.downloaded.clone() {
+        downloaded.push(pipeline_entry_value(entry))
+    }
+    course.push("downloaded", jlist(downloaded))
+    course.push("skipped", jlist(Vec.new<std.json.Value>()))
+    course.push("updated", jlist(Vec.new<std.json.Value>()))
+    if is_sync {
+        course.push("orphaned", jlist(Vec.new<std.json.Value>()))
+    }
+    course.push("duplicates", jlist(duplicate_values(run.downloaded.clone())))
+    course.push("errors", jlist(safe_error_values(run.errors.clone())))
+    course.push("assignments_downloaded", jlist(Vec.new<std.json.Value>()))
+    if is_sync {
+        course.push("assignments_skipped", jlist(Vec.new<std.json.Value>()))
+        course.push("assignments_updated", jlist(Vec.new<std.json.Value>()))
+    }
+    course.push("assignment_errors", jlist(Vec.new<std.json.Value>()))
+    course.finish()
+}
+
+priv fn render_multi_human(run: MultiCourseRun, dry_run: bool, include_assignments: bool, is_sync: bool) -> bool needs { std.sys.Stdio } {
+    if run.fatal {
+        emit_err("Error: ${user_error(run.fatal_message.clone())}")
+        return true
+    }
+    let failed = run.errors.len() > 0
+    if dry_run {
+        emit_out("Would download ${run.topic_count} files to ${run.dest}/\n\n")
+        let lines = ""
+        for plan in run.planned.clone() {
+            lines.push("  [${plan.topic_id}] ${plan.title}\n")
+        }
+        emit_out(lines)
+        for err in run.errors.clone() {
+            emit_err("  FAILED: ${user_error(err.message.clone())}")
+        }
+        if include_assignments {
+            emit_out("\n  (Assignment downloads not shown in dry-run)\n")
+        }
+        return failed
+    }
+    if run.empty {
+        emit_out("No downloadable files found.\n")
+        return failed
+    }
+    let index: u64 = 0
+    for entry in run.downloaded.clone() {
+        index += 1
+        let kb = entry.size / 1024
+        emit_out("  [${index}/${run.topic_count}] ${entry.path} (${kb} KB)\n")
+    }
+    for err in run.errors.clone() {
+        if err.topic_id is .Some(tid) {
+            emit_err("  FAILED topic ${tid}: ${user_error(err.message.clone())}")
+        } else {
+            emit_err("  FAILED: ${user_error(err.message.clone())}")
+        }
+    }
+    if !is_sync {
+        emit_out("\nDone: ${run.downloaded.len()}/${run.topic_count} files downloaded to ${run.dest}\n")
+    }
+    failed
+}
+
+priv fn sort_course_values(values: Vec<MultiCourseValue>) -> Vec<MultiCourseValue> {
+    let remaining = values.clone()
+    let sorted = Vec.new<MultiCourseValue>()
+    while remaining.len() > 0 {
+        let best = 0
+        let j: u64 = 1
+        while j < remaining.len() {
+            if remaining[j].course_id < remaining[best].course_id {
+                best = j
+            }
+            j += 1
+        }
+        sorted.push(remaining[best].clone())
+        let next = Vec.new<MultiCourseValue>()
+        let k: u64 = 0
+        while k < remaining.len() {
+            if k != best {
+                next.push(remaining[k].clone())
+            }
+            k += 1
+        }
+        remaining = next
+    }
+    sorted
+}
+
+priv fn run_multi_scope(
+    mut api: lh.api.Api,
+    root: str,
+    json_output: bool,
+    dry_run: bool,
+    force: bool,
+    types: str,
+    include_assignments: bool,
+    semester_filter: Option<str>,
+    also: Vec<str>,
+    is_sync: bool,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let trusted = trusted_config_entries()
+    if trusted.len() == 0 {
+        return scope_error(
+            json_output,
+            "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lighthouse config courses",
+        )
+    }
+    let sem_value = match lh.api.get_value(mut api, lh.api.SEMESTERS_PATH) {
+        .Ok(v) => v,
+        .Err(msg) => return scope_error(json_output, msg),
+    }
+    let courses = match lh.api.enrolled_courses(mut api) {
+        .Ok(v) => v,
+        .Err(msg) => return scope_error(json_output, msg),
+    }
+    if !sem_value.is_array() || sem_value.len() == 0 {
+        return scope_error(json_output, "No semesters found.")
+    }
+    let records = parse_semester_records(sem_value.clone())
+    let resolved_opt = resolve_semester_record(semester_filter.clone(), records)
+    let semester = match resolved_opt {
+        .Some(s) => s,
+        .None => {
+            match semester_filter.clone() {
+                .Some(raw) => {
+                    if raw.is_empty() {
+                        return scope_error(json_output, "No semesters found.")
+                    }
+                },
+                .None => (),
+            }
+            return scope_error(json_output, "No semester matching.")
+        },
+    }
+    let target_lower: Option<str> = match semester_filter.clone() {
+        .Some(raw) => {
+            if raw.is_empty() || filter_is_integer(raw.clone()) {
+                .None
+            } else {
+                .Some(std.text.lower(raw.trim().clone()))
+            }
+        },
+        .None => .None,
+    }
+    let semester_ids = Vec.new<u64>()
+    for course in courses.clone() {
+        let label = lh.courseconf.semester_for(trusted.clone(), course.id)
+        if config_label_matches(label, semester.name.clone(), target_lower.clone()) {
+            semester_ids.push(course.id)
+        }
+    }
+    let also_errors = Vec.new<str>()
+    let combined = Vec.new<u64>()
+    for cid in semester_ids.clone() {
+        if !combined.contains(cid) {
+            combined.push(cid)
+        }
+    }
+    for identifier in also.clone() {
+        match resolve_also_course(courses.clone(), identifier.clone()) {
+            .Ok(cid) => {
+                if !combined.contains(cid) {
+                    combined.push(cid)
+                }
+            },
+            .Err(msg) => also_errors.push(msg.clone()),
+        }
+    }
+    if combined.len() == 0 {
+        if is_sync {
+            return scope_error(json_output, "No courses to sync.")
+        }
+        return scope_error(json_output, "No courses to download.")
+    }
+    let sem_name = if semester.name.is_empty() { "Unknown Semester".clone() } else { semester.name.clone() }
+    if !json_output {
+        if is_sync {
+            emit_out("Syncing courses from ${sem_name}...\n\n")
+        } else {
+            emit_out("Downloading courses from ${sem_name}...\n\n")
+        }
+    }
+    let course_values = Vec.new<MultiCourseValue>()
+    let failed = false
+    let count_downloaded: u64 = 0
+    let count_errors: u64 = 0
+    let count_duplicates: u64 = 0
+    for cid in combined.clone() {
+        let cname = course_name_for(courses.clone(), cid)
+        let run = run_multi_course(
+            mut api,
+            root.clone(),
+            cid,
+            cname,
+            dry_run,
+            force,
+            types.clone(),
+        )
+        if run.fatal {
+            count_errors += 1
+            failed = true
+        } else {
+            count_downloaded += run.downloaded.len()
+            count_errors += run.errors.len()
+            count_duplicates += duplicate_count(run.downloaded.clone())
+            if run.errors.len() > 0 {
+                failed = true
+            }
+        }
+        if json_output {
+            let value = multi_course_json(run.clone(), sem_name.clone(), root.clone(), dry_run, is_sync)
+            course_values.push(MultiCourseValue { course_id: cid, value: value })
+        } else {
+            if render_multi_human(run.clone(), dry_run, include_assignments, is_sync) {
+                failed = true
+            }
+        }
+    }
+    let rc = if failed { 1 } else { 0 }
+    if json_output {
+        let sorted = sort_course_values(course_values)
+        let courses_json = Vec.new<std.json.Value>()
+        for item in sorted {
+            courses_json.push(item.value.clone())
+        }
+        let also_json = Vec.new<std.json.Value>()
+        for msg in also_errors.clone() {
+            also_json.push(jstr(user_error(msg.clone())))
+        }
+        let summary = std.json.object()
+        summary.push("courses_checked", jint(combined.len()))
+        summary.push("downloaded", jint(count_downloaded))
+        summary.push("skipped", jint(0))
+        summary.push("updated", jint(0))
+        summary.push("duplicates", jint(count_duplicates))
+        summary.push("errors", jint(count_errors))
+        summary.push("assignments_downloaded", jint(0))
+        summary.push("assignment_errors", jint(0))
+        let env = std.json.object()
+        let sem_obj = std.json.object()
+        sem_obj.push("id", jint(semester.id))
+        sem_obj.push("name", jstr(sem_name.clone()))
+        env.push("semester", sem_obj.finish())
+        env.push("synced_at", jstr(synced_at_now()))
+        env.push("summary", summary.finish())
+        env.push("courses", jlist(courses_json))
+        env.push("also_errors", jlist(also_json))
+        emit_out("${ok_envelope(std.json.encode(env.finish()))}\n")
+        return rc
+    }
+    for msg in also_errors {
+        emit_err("  Error: ${user_error(msg.clone())}")
+    }
+    if !is_sync {
+        emit_out("\nDownload complete.\n")
+    }
+    rc
+}
+
 priv fn run_error(json_output: bool, raw_message: str) -> u8 needs { std.sys.Stdio } {
     let msg = user_error(raw_message)
     if json_output {
@@ -2043,6 +3052,20 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(v) => v,
         .Err(msg) => return run_error(opts.json_output, msg),
+    }
+    if opts.course is .None {
+        return run_multi_scope(
+            mut api,
+            root.clone(),
+            opts.json_output,
+            opts.dry_run,
+            opts.force,
+            opts.types.clone(),
+            opts.include_assignments,
+            opts.semester.clone(),
+            opts.also.clone(),
+            is_sync,
+        )
     }
     let identifier = match opts.course.clone() {
         .Some(v) => v,
