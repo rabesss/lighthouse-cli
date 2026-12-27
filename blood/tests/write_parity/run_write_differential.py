@@ -75,6 +75,12 @@ from write_parity import (  # noqa: E402
     cases_attempt_timed,
     cases_attempt_unlimited_paging,
     cases_attempt_verify,
+    cases_attempt_workflow_answer,
+    cases_attempt_workflow_next,
+    cases_attempt_workflow_previous,
+    cases_attempt_workflow_single_session,
+    cases_attempt_workflow_submit,
+    cases_attempt_workflow_verify,
     cases_preview,
     cases_submit,
 )
@@ -104,6 +110,12 @@ def _all_cases() -> list[Case]:
         cases_attempt_page,
         cases_attempt_parser,
         cases_attempt_verify,
+        cases_attempt_workflow_answer,
+        cases_attempt_workflow_next,
+        cases_attempt_workflow_previous,
+        cases_attempt_workflow_single_session,
+        cases_attempt_workflow_submit,
+        cases_attempt_workflow_verify,
         cases_preview,
     ):
         for item in module.CASES:
