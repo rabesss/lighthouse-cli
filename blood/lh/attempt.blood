@@ -186,7 +186,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  next  Move to the next page, keeping this page's answers.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  next  Move to the next page, keeping this page's answers.\n  previous  Move back to the previous page where the quiz allows it.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -6596,6 +6596,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if args.len() >= 3 && args[2] == "next" {
         return lh.attempt_next.run_next(args, cfg)
+    }
+    if args.len() >= 3 && args[2] == "previous" {
+        return lh.attempt_previous.run_previous(args, cfg)
     }
     if args.len() >= 3 && args[2] == "forget" {
         return lh.attempt_forget.run_forget(args)

@@ -1,4 +1,4 @@
-"""Differential cases for learner attempt page changes (ATT-05 next)."""
+"""Differential cases for learner attempt page changes (ATT-05 next, ATT-06 previous)."""
 from __future__ import annotations
 
 import copy
@@ -68,6 +68,9 @@ PREVIOUS_BUTTON = (
     '<button type="button" class="d2l-button" id="z_y" style="float:left;">Previous Page</button>'
 )
 REFUSE_LEARNER_LAST_PAGE = "This is the last page. Submit the quiz instead."
+REFUSE_LEARNER_FIRST_PAGE = (
+    "There is no previous page: this is the first page, or the quiz does not allow moving back."
+)
 REFUSE_LEARNER_UNANSWERED = (
     "This page has unanswered questions. Answer them, or explicitly allow leaving them unanswered."
 )
@@ -80,6 +83,11 @@ ADVANCE_UNKNOWN_MESSAGE = (
     "Page change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
 )
 NEXT_POST = SAVE_PATH + "?cfql=0&fromQB=0&d2l_body_type=3&ou=10"
+INLINE_PREVIOUS = (
+    "var n=new D2L.NavInfo();n.action='Update';n.actionParam='2,{},{}';n.target='saveFrame';"
+    r"n.navigation='\/d2l\/lms\/quizzing\/user\/attempt\/quiz_attempt_save_auto.d2l';"
+    "Nav.Go(n, false, false);return false;"
+)
 RACE_SCRIPT_FALSE = (
     "<script>function GoNextPage(isFO, currPg, newPg, isPreviewFromQB) {\r\n"
     "\tconst isForwardOnlyDialogRaceConditionFlagEnabled = 'False' === 'True';\r\n}</script>"
@@ -153,6 +161,7 @@ def _nav_body(
     state: str | None = None,
     page_id: int | None = 4242,
     next_handler: str | None = None,
+    previous_handler: str | None = None,
     controls: dict[str, list[object]] | None = None,
     control_map: str | None = None,
     after: str = "",
@@ -161,7 +170,7 @@ def _nav_body(
     cm0: dict[str, object] = {"hd_savedquestions": ["z_c", "Hidden", [], {}, 0, 1]}
     cm0.update({f"hdn_resp_{qid}": [f"z_r{qid}", "Hidden", [], {}, 0, 1] for qid in marks})
     if 'id="z_y"' in extra:
-        script = f"GoPreviousPage({page - 1}, {page}, 0);;return false;"
+        script = previous_handler or f"GoPreviousPage({page - 1}, {page}, 0);;return false;"
         cm0["btn_previous"] = ["z_y", "Button", [script], {}, 0, 0]
     cm0.update(controls or {})
     cm1: dict[str, object] = {"lblatom": {"ctl_2": ["z_l", "RichText", [], {}, 0, 0]}}
@@ -314,6 +323,11 @@ def _page_state(page: int, from_page: int, from_change: str | None) -> dict[str,
         "from_page": from_page,
         "from_change": from_change,
     }
+
+
+def _set_page_two(state: dict[str, Any]) -> None:
+    state["page"] = 2
+    state["page_state"] = _page_state(2, 1, None)
 
 
 def _reset_cursor(tc: Any, path: Any, baseline: dict[str, Any]) -> None:
@@ -974,3 +988,525 @@ def att_05_attempt_next_time_up(tc: Any) -> dict[str, Any]:
         raise AssertionError(f"{tag}: time-up changed the cursor")
     assert_no_secrets_in_result(result, secrets, tag)
     return {"requests": 0}
+
+
+@case(
+    "ATT-06-attempt-previous-page-change",
+    "attempt previous retreats one page using the current goself URL, sends browser fields, verifies reload and commits page one",
+    "ATT-06",
+)
+def att_06_attempt_previous_page_change(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    _rewrite_cursor(tc, path, _set_page_two)
+    baseline = _decrypt_cursor(tc, path)
+    current = _nav_body(SECOND, page=2, extra=LEARNER_BUTTONS + PREVIOUS_BUTTON)
+    target = _nav_body(ANSWERED, page=1, extra=LEARNER_BUTTONS + NEXT_BUTTON)
+    _install_nav_routes(tc, current, target, target_page=1)
+    result = tc.run(_nav_args(tc, "previous"))
+    tag = _assertion_label(tc, "previous-success", ASSERT_PARITY)
+    data = parse_success(tc, result, tag)
+    if result.stderr != "":
+        raise AssertionError(f"{tag}: unexpected stderr: {result.stderr[:400]!r}")
+    _assert_page_success(tc, data, tag, page=1, has_next=True, has_previous=False)
+    expected_requests = [
+        ("GET", WHOAMI_PATH),
+        ("GET", _goself_route(2, "0")),
+        ("POST", NEXT_POST),
+        ("GET", _goself_route(1, "1")),
+    ]
+    assert_requests(result, expected_requests, tag, cookies=cookies)
+    _assert_current_get_headers(tc, result, tag, _page_route(1, 30))
+    _assert_post_headers(tc, result, tag, _goself_route(2, "0"))
+    post = result.requests[2]
+    fields = _checked_fields(_multipart_fields(post))
+    values = dict(fields)
+    if values.get("d2l_action") != "Update":
+        raise AssertionError(f"{tag}: wrong action {values.get('d2l_action')!r}")
+    if values.get("d2l_actionparam") != "2,1,2":
+        raise AssertionError(f"{tag}: wrong previous actionparam {values.get('d2l_actionparam')!r}")
+    if values.get("pg") != "2":
+        raise AssertionError(f"{tag}: wrong pg {values.get('pg')!r}")
+    if values.get("tAtom201_300") != "o1":
+        raise AssertionError(f"{tag}: wrong radio value {values.get('tAtom201_300')!r}")
+    if values.get("tAtom203_300_601") != "" or values.get("tAtom203_300_602") != "":
+        raise AssertionError(f"{tag}: blank values were not sent as they stand")
+    if values.get("z_c") != "0" or values.get("z_r101") != "0":
+        raise AssertionError(f"{tag}: saved flags changed unexpectedly")
+    if values.get("QuizTabId") != TAB_ID or values.get("d2l_referrer") != "SESSION_SENTINEL":
+        raise AssertionError(f"{tag}: tab or protection field mismatch")
+    if any(name.startswith("tAtom202_") for name in values):
+        raise AssertionError(f"{tag}: unchecked checkbox unexpectedly posted")
+    if fields[-4:] != [
+        ("d2l_multiedit", '{"Controls":[]}'),
+        ("d2l_stateScopes", POSTED_SCOPES),
+        ("d2l_stateGroups", ""),
+        ("d2l_statePageId", "4242"),
+    ]:
+        raise AssertionError(f"{tag}: appended previous fields mismatch: {fields[-4:]!r}")
+    for target_path in (NEXT_POST, _goself_route(1, "1")):
+        _assert_one_ou(tag, target_path)
+    _assert_cursor_state(
+        tc,
+        path,
+        tag,
+        {
+            **baseline,
+            "status": "active",
+            "operation": None,
+            "page": 1,
+            "page_state": _page_state(1, 2, "0"),
+        },
+    )
+    assert_no_secrets_in_result(result, secrets, tag)
+    return {"requests": len(result.requests), "page": 1}
+
+
+@case(
+    "ATT-06-attempt-previous-dry-run-help-cancel-guard",
+    "attempt previous help, dry-run JSON/human, non-TTY cancellation and native graded opt-in send no requests",
+    "ATT-06",
+)
+def att_06_attempt_previous_dry_run_help_cancel_guard(tc: Any) -> dict[str, Any]:
+    empty_config = tc.config
+    before_state = sorted(p.name for p in empty_config.iterdir()) if empty_config.exists() else []
+
+    expected_doc = {
+        "mode": "learner",
+        "operation": "previous",
+        "course_id": 10,
+        "quiz_id": 20,
+        "dry_run": True,
+        "options": {},
+    }
+    dry = tc.run(_nav_args(tc, "previous", dry_run=True, yes=False, json_output=True))
+    tag = _assertion_label(tc, "previous-dry-run-json", ASSERT_PARITY)
+    data = parse_success(tc, dry, tag)
+    if data != expected_doc:
+        raise AssertionError(f"{tag}: dry-run mismatch: {data!r}")
+    if dry.stderr != "":
+        raise AssertionError(f"{tag}: unexpected stderr: {dry.stderr[:400]!r}")
+    if dry.requests:
+        raise AssertionError(f"{tag}: dry-run made requests")
+    assert_no_secrets_in_result(dry, {}, tag)
+
+    dry_human = tc.run(
+        _nav_args(tc, "previous", dry_run=True, yes=False, json_output=False)
+    )
+    tag = _assertion_label(tc, "previous-dry-run-human", ASSERT_PARITY)
+    expect_exit(dry_human, 0, tag)
+    if dry_human.stderr != "":
+        raise AssertionError(f"{tag}: unexpected stderr: {dry_human.stderr[:400]!r}")
+    human_doc = parse_json_document(dry_human.stdout)
+    if human_doc != expected_doc:
+        raise AssertionError(f"{tag}: human dry-run mismatch: {human_doc!r}")
+    if dry_human.requests:
+        raise AssertionError(f"{tag}: dry-run made requests")
+
+    help_result = tc.run(["student", "attempt", "previous", "--help"])
+    tag = _assertion_label(tc, "previous-help", ASSERT_PARITY)
+    expect_exit(help_result, 0, tag)
+    if help_result.stderr != "":
+        raise AssertionError(f"{tag}: help wrote stderr: {help_result.stderr[:300]!r}")
+    for token in ("Usage:", "--yes", "--dry-run", "--json", "--help"):
+        if token not in help_result.stdout:
+            raise AssertionError(f"{tag}: help lacks {token!r}")
+    if "--allow-unanswered" in help_result.stdout:
+        raise AssertionError(f"{tag}: previous help unexpectedly lists --allow-unanswered")
+    if tc.is_native and "--allow-real-graded-attempt" not in help_result.stdout:
+        raise AssertionError(f"{tag}: native help lacks graded opt-in")
+    if not tc.is_native and "--allow-real-graded-attempt" in help_result.stdout:
+        raise AssertionError(f"{tag}: reference help unexpectedly lists native opt-in")
+    if help_result.requests:
+        raise AssertionError(f"{tag}: help made requests")
+
+    for json_mode in (True, False):
+        label = f"previous-cancel-{'json' if json_mode else 'human'}"
+        cancelled = tc.run(
+            _nav_args(
+                tc,
+                "previous",
+                yes=False,
+                json_output=json_mode,
+                allow_real=False,
+            )
+        )
+        tag = _assertion_label(tc, label, ASSERT_PARITY)
+        expect_exit(cancelled, 1, tag)
+        if json_mode:
+            doc = parse_json_document(cancelled.stdout)
+            expected = (
+                {
+                    "ok": False,
+                    "error": {"code": "cancelled", "message": NEEDS_YES_MESSAGE},
+                    "details": {"cancelled": True},
+                }
+                if tc.is_native
+                else {"cancelled": True}
+            )
+            if doc != expected:
+                raise AssertionError(f"{tag}: cancel document mismatch: {doc!r} != {expected!r}")
+        elif cancelled.stdout != "":
+            raise AssertionError(f"{tag}: expected empty human stdout: {cancelled.stdout[:300]!r}")
+        if cancelled.stderr != NEEDS_YES_MESSAGE + "\n":
+            raise AssertionError(f"{tag}: stderr mismatch: {cancelled.stderr[:400]!r}")
+        if cancelled.requests:
+            raise AssertionError(f"{tag}: cancel made requests")
+        assert_no_secrets_in_result(cancelled, {}, tag)
+
+    if tc.is_native:
+        label = "native-previous-missing-opt-in"
+        refused = tc.run(
+            _nav_args(
+                tc,
+                "previous",
+                yes=True,
+                json_output=True,
+                allow_real=False,
+            )
+        )
+        tag = _assertion_label(tc, label, ASSERT_PARITY)
+        expect_exit(refused, 1, tag)
+        doc = parse_json_document(refused.stdout)
+        expected = {
+            "ok": False,
+            "error": {"code": "refused", "message": NEEDS_OPT_IN_MESSAGE},
+        }
+        if doc != expected:
+            raise AssertionError(f"{tag}: refusal mismatch: {doc!r} != {expected!r}")
+        if refused.stderr != NEEDS_OPT_IN_MESSAGE + "\n":
+            raise AssertionError(f"{tag}: stderr mismatch: {refused.stderr[:400]!r}")
+        if refused.requests:
+            raise AssertionError(f"{tag}: missing opt-in made requests")
+
+    after_state = sorted(p.name for p in empty_config.iterdir()) if empty_config.exists() else []
+    if after_state != before_state:
+        raise AssertionError(f"offline previous commands changed config: {after_state!r} != {before_state!r}")
+    return {"dry_run": True, "help": True, "cancelled": True, "options": {}}
+
+
+@case(
+    "ATT-06-attempt-previous-empty-answers",
+    "attempt previous sends an all-empty page as it stands and commits the previous page without an unanswered refusal",
+    "ATT-06",
+)
+def att_06_attempt_previous_empty_answers(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    _rewrite_cursor(tc, path, _set_page_two)
+    baseline = _decrypt_cursor(tc, path)
+    current = _nav_body(_questions(page=2), page=2, extra=LEARNER_BUTTONS + PREVIOUS_BUTTON)
+    target = _nav_body(_questions(), page=1, extra=LEARNER_BUTTONS + NEXT_BUTTON)
+    _install_nav_routes(tc, current, target, target_page=1)
+    result = tc.run(_nav_args(tc, "previous"))
+    tag = _assertion_label(tc, "previous-empty-answers", ASSERT_PARITY)
+    data = parse_success(tc, result, tag)
+    if result.stderr != "":
+        raise AssertionError(f"{tag}: unexpected stderr: {result.stderr[:400]!r}")
+    _assert_page_success(tc, data, tag, page=1, has_next=True, has_previous=False)
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", _goself_route(2, "0")),
+            ("POST", NEXT_POST),
+            ("GET", _goself_route(1, "1")),
+        ],
+        tag,
+        cookies=cookies,
+    )
+    post = result.requests[2]
+    fields = _checked_fields(_multipart_fields(post))
+    values = dict(fields)
+    if values.get("d2l_action") != "Update" or values.get("d2l_actionparam") != "2,1,2":
+        raise AssertionError(f"{tag}: wrong previous action fields")
+    if values.get("tAtom203_300_601") != "" or values.get("tAtom203_300_602") != "":
+        raise AssertionError(f"{tag}: empty blank values were not sent as they stand")
+    if any(name.startswith("tAtom201_") or name.startswith("tAtom202_") for name in values):
+        raise AssertionError(f"{tag}: unchecked choices were unexpectedly posted")
+    if values.get("z_c") != "0" or values.get("z_r101") != "0":
+        raise AssertionError(f"{tag}: saved flags changed unexpectedly")
+    _assert_one_ou(tag, NEXT_POST)
+    _assert_cursor_state(
+        tc,
+        path,
+        tag,
+        {
+            **baseline,
+            "status": "active",
+            "operation": None,
+            "page": 1,
+            "page_state": _page_state(1, 2, "0"),
+        },
+    )
+    assert_no_secrets_in_result(result, secrets, tag)
+    return {"empty_answers_sent": True, "page": 1}
+
+
+@case(
+    "ATT-06-attempt-previous-inline-handler",
+    "attempt previous accepts the inline NavInfo handler and omits cfql/fromQB from the save URL",
+    "ATT-06",
+)
+def att_06_attempt_previous_inline_handler(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    _rewrite_cursor(tc, path, _set_page_two)
+    baseline = _decrypt_cursor(tc, path)
+    handler = INLINE_PREVIOUS.format(1, 2)
+    current = _nav_body(
+        SECOND,
+        page=2,
+        extra=LEARNER_BUTTONS + PREVIOUS_BUTTON,
+        previous_handler=handler,
+    )
+    target = _nav_body(ANSWERED, page=1, extra=LEARNER_BUTTONS + NEXT_BUTTON)
+    _install_nav_routes(tc, current, target, target_page=1)
+    result = tc.run(_nav_args(tc, "previous"))
+    tag = _assertion_label(tc, "previous-inline", ASSERT_PARITY)
+    data = parse_success(tc, result, tag)
+    _assert_page_success(tc, data, tag, page=1, has_next=True, has_previous=False)
+    post_path = SAVE_PATH + "?d2l_body_type=3&ou=10"
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", _goself_route(2, "0")),
+            ("POST", post_path),
+            ("GET", _goself_route(1, "1")),
+        ],
+        tag,
+        cookies=cookies,
+    )
+    _assert_one_ou(tag, post_path)
+    _assert_cursor_state(
+        tc,
+        path,
+        tag,
+        {
+            **baseline,
+            "status": "active",
+            "operation": None,
+            "page": 1,
+            "page_state": _page_state(1, 2, "0"),
+        },
+    )
+    assert_no_secrets_in_result(result, secrets, tag)
+    return {"inline": True, "single_ou": True}
+
+
+@case(
+    "ATT-06-attempt-previous-refusals",
+    "attempt previous refuses first page, forward-only quizzes before page read, malformed handlers, missing protection and expired timers",
+    "ATT-06",
+)
+def att_06_attempt_previous_refusals(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    baseline = _decrypt_cursor(tc, path)
+
+    # Page one has no previous page: whoami and the page read happen, then no POST.
+    page_one = _nav_body(ANSWERED, page=1, extra=LEARNER_BUTTONS + PREVIOUS_BUTTON)
+    _install_nav_routes(tc, page_one, _nav_body(SECOND, page=2), target_page=2)
+    result = tc.run(_nav_args(tc, "previous"))
+    tag = _assertion_label(tc, "previous-first-page", ASSERT_PARITY)
+    _assert_refusal(tc, result, tag, REFUSE_LEARNER_FIRST_PAGE)
+    assert_requests(
+        result,
+        [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+        tag,
+        cookies=cookies,
+    )
+    if _decrypt_cursor(tc, path) != baseline:
+        raise AssertionError(f"{tag}: first-page refusal changed the cursor")
+    assert_no_secrets_in_result(result, secrets, tag)
+
+    # Forward-only quizzes refuse before reading the page at all.
+    def _forward_only(state: dict[str, Any]) -> None:
+        _set_page_two(state)
+        state["forward_only"] = True
+
+    _rewrite_cursor(tc, path, _forward_only)
+    folded_baseline = _decrypt_cursor(tc, path)
+    current = _nav_body(SECOND, page=2, extra=LEARNER_BUTTONS + PREVIOUS_BUTTON)
+    _install_nav_routes(tc, current, _nav_body(ANSWERED, page=1), target_page=1)
+    result = tc.run(_nav_args(tc, "previous"))
+    tag = _assertion_label(tc, "previous-forward-only", ASSERT_PARITY)
+    _assert_refusal(tc, result, tag, REFUSE_LEARNER_FIRST_PAGE)
+    assert_requests(result, [("GET", WHOAMI_PATH)], tag, cookies=cookies)
+    if _decrypt_cursor(tc, path) != folded_baseline:
+        raise AssertionError(f"{tag}: forward-only refusal changed the cursor")
+    assert_no_secrets_in_result(result, secrets, tag)
+
+    # Reset to an ordinary page-two cursor for the remaining refusals.
+    _reset_cursor(tc, path, baseline)
+    _rewrite_cursor(tc, path, _set_page_two)
+    page_two = _decrypt_cursor(tc, path)
+
+    def _page_two_refusal(label: str, body: bytes, message: str) -> None:
+        _install_nav_routes(tc, body, _nav_body(ANSWERED, page=1), target_page=1)
+        result = tc.run(_nav_args(tc, "previous"))
+        tag = _assertion_label(tc, label, ASSERT_PARITY)
+        _assert_refusal(tc, result, tag, message)
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", _goself_route(2, "0"))],
+            tag,
+            cookies=cookies,
+        )
+        if _decrypt_cursor(tc, path) != page_two:
+            raise AssertionError(f"{tag}: refusal changed the cursor")
+        assert_no_secrets_in_result(result, secrets, tag)
+
+    _page_two_refusal(
+        "previous-no-control",
+        _nav_body(SECOND, page=2, extra=LEARNER_BUTTONS + NEXT_BUTTON),
+        REFUSE_LEARNER_FIRST_PAGE,
+    )
+    _page_two_refusal(
+        "previous-wrong-pages",
+        _nav_body(
+            SECOND,
+            page=2,
+            extra=LEARNER_BUTTONS + PREVIOUS_BUTTON,
+            previous_handler="GoPreviousPage(2, 3, 0);;return false;",
+        ),
+        REFUSE_LEARNER_FORM,
+    )
+    _page_two_refusal(
+        "previous-extra-script",
+        _nav_body(
+            SECOND,
+            page=2,
+            extra=LEARNER_BUTTONS + PREVIOUS_BUTTON,
+            previous_handler="GoPreviousPage(1, 2, 0);;return false;steal();",
+        ),
+        REFUSE_LEARNER_FORM,
+    )
+    _page_two_refusal(
+        "previous-inline-wrong-slashes",
+        _nav_body(
+            SECOND,
+            page=2,
+            extra=LEARNER_BUTTONS + PREVIOUS_BUTTON,
+            previous_handler=(
+                "var n=new D2L.NavInfo();n.action='Update';n.actionParam='2,1,2';n.target='saveFrame';"
+                "n.navigation='/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l';"
+                "Nav.Go(n, false, false);return false;"
+            ),
+        ),
+        REFUSE_LEARNER_FORM,
+    )
+    _page_two_refusal(
+        "previous-missing-protection",
+        _nav_body(
+            SECOND,
+            page=2,
+            extra=LEARNER_BUTTONS + PREVIOUS_BUTTON,
+            protected=False,
+        ),
+        REFUSE_PAGE_PROTECTION,
+    )
+
+    # An expired timer refuses before any network request.
+    _reset_cursor(tc, path, baseline)
+
+    def _expire(state: dict[str, Any]) -> None:
+        state["timer"] = {
+            "limit_seconds": 240,
+            "ends_at": time.time() - 10,
+            "clock_offset": 0.0,
+            "auto_submit": True,
+        }
+
+    _rewrite_cursor(tc, path, _expire)
+    expired_raw = path.read_bytes()
+    _install_nav_routes(tc, current, _nav_body(ANSWERED, page=1), target_page=1)
+    result = tc.run(_nav_args(tc, "previous"))
+    tag = _assertion_label(tc, "previous-time-up", ASSERT_PARITY)
+    _assert_start_error(
+        tc,
+        result,
+        tag,
+        classification=ASSERT_PARITY,
+        native_code="validation",
+        native_message=TIME_UP_MESSAGE,
+        reference_message=TIME_UP_MESSAGE,
+    )
+    if result.requests:
+        raise AssertionError(f"{tag}: time-up previous made requests")
+    if path.read_bytes() != expired_raw:
+        raise AssertionError(f"{tag}: time-up previous changed the cursor")
+    assert_no_secrets_in_result(result, secrets, tag)
+    return {"refusals": 8, "posted": 0}
+
+
+@case(
+    "ATT-06-attempt-previous-unknown-outcome",
+    "attempt previous reports an unverified retreat once, leaves the cursor uncertain and never retries",
+    "ATT-06",
+)
+def att_06_attempt_previous_unknown_outcome(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    _rewrite_cursor(tc, path, _set_page_two)
+    baseline = _decrypt_cursor(tc, path)
+    current = _nav_body(SECOND, page=2, extra=LEARNER_BUTTONS + PREVIOUS_BUTTON)
+    good_target = _nav_body(ANSWERED, page=1, extra=LEARNER_BUTTONS + NEXT_BUTTON)
+
+    def _unknown(
+        label: str,
+        *,
+        post_reply: Any = None,
+        target_body: bytes | None = good_target,
+        target_reply: Any = None,
+        target_gets: int,
+    ) -> None:
+        _reset_cursor(tc, path, baseline)
+        _install_nav_routes(
+            tc,
+            current,
+            target_body,
+            target_page=1,
+            post_reply=post_reply,
+            target_reply=target_reply,
+        )
+        result = tc.run(_nav_args(tc, "previous"))
+        tag = _assertion_label(tc, label, ASSERT_PARITY)
+        _assert_start_error(
+            tc,
+            result,
+            tag,
+            classification=ASSERT_PARITY,
+            native_code="unknown_outcome",
+            native_message=ADVANCE_UNKNOWN_MESSAGE,
+            reference_message=ADVANCE_UNKNOWN_MESSAGE,
+        )
+        expected = [("GET", WHOAMI_PATH), ("GET", _goself_route(2, "0")), ("POST", NEXT_POST)]
+        if target_gets:
+            expected.append(("GET", _goself_route(1, "1")))
+        assert_requests(result, expected, tag, cookies=cookies)
+        _assert_cursor_state(
+            tc,
+            path,
+            tag,
+            {**baseline, "status": "uncertain", "operation": "previous"},
+        )
+        assert_no_secrets_in_result(result, secrets, tag)
+
+    _unknown(
+        "previous-post-server-error",
+        post_reply=text_reply(_reload_reply(1).decode("utf-8"), status=500, content_type="text/html; charset=utf-8"),
+        target_gets=0,
+    )
+    _unknown(
+        "previous-post-wrong-marker",
+        post_reply=text_reply(_saved_reply().decode("utf-8"), content_type="text/html; charset=utf-8"),
+        target_gets=0,
+    )
+    _unknown(
+        "previous-readback-invalid-page",
+        target_body=current,
+        target_gets=1,
+    )
+    _unknown(
+        "previous-readback-http-error",
+        target_reply=text_reply("unavailable", status=500, content_type="text/html; charset=utf-8"),
+        target_gets=1,
+    )
+    return {"unknown_cases": 4, "posts": 4}
