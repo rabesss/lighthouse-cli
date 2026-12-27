@@ -1947,7 +1947,12 @@ priv fn reserve_topic_path(
     .Err("Command failed.".clone())
 }
 
-priv fn multi_synced_entry(dest: str, plan: DlTopicPlan, manifest: Manifest) -> Option<EntryRec> needs {
+priv fn multi_synced_entry(
+    dest: str,
+    plan: DlTopicPlan,
+    manifest: Manifest,
+    owners: Vec<PathOwner>,
+) -> Option<EntryRec> needs {
     std.sys.Env,
     std.sys.Fs,
     lh.native.Native,
@@ -1984,6 +1989,14 @@ priv fn multi_synced_entry(dest: str, plan: DlTopicPlan, manifest: Manifest) -> 
         .Err(_) => return .None,
     }
     let candidate = std.path.normalize("${pair.dir}/${filename}")
+    match path_owner_get(owners, candidate.clone()) {
+        .Some(owner) => {
+            if owner != tid {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
     if relative_under(pair.course_root.clone(), candidate.clone()) is .None {
         return .None
     }
@@ -3418,7 +3431,7 @@ priv fn run_multi_course(
             "${plan.module_path}/${plan.path_name}"
         }
         if is_sync {
-            match multi_synced_entry(dest.clone(), plan.clone(), manifest.clone()) {
+            match multi_synced_entry(dest.clone(), plan.clone(), manifest.clone(), path_owners.clone()) {
                 .Some(entry) => {
                     skipped.push(entry);
                     continue
@@ -4840,7 +4853,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             "${plan.module_path}/${plan.path_name}"
         }
         if is_sync {
-            if multi_synced_entry(dest.clone(), plan.clone(), manifest.clone()) is .Some(entry) {
+            if multi_synced_entry(dest.clone(), plan.clone(), manifest.clone(), path_owners.clone()) is .Some(entry) {
                 skipped.push(entry);
                 continue
             }
