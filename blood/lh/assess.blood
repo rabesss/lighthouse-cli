@@ -6,6 +6,45 @@ const CREATE_QUIZ_OPERATION: str = "create-quiz"
 const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
 const NEEDS_YES_MESSAGE: str = "Creation cancelled. Use --yes for non-interactive creation."
 const NEEDS_OPT_IN_MESSAGE: str = "Refusing to create a quiz without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write."
+const WRITE_UNKNOWN_MESSAGE: str = "Write outcome unknown. Inspect the assessment before retrying."
+const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+const NETWORK_ERROR_MESSAGE: str = "Network error. Check your connection and try again."
+const UNEXPECTED_REDIRECT_MESSAGE: str = "The server returned an unexpected redirect."
+const CSRF_HOME_PATH: str = "/d2l/home"
+const CSRF_MAX_BYTES: u64 = 2097152
+const WRITE_MAX_RESPONSE_BYTES: u64 = 16777216
+const WRITE_TIMEOUT_MS: u64 = 30000
+
+priv struct WriteFailure {
+    code: str
+    message: str
+}
+
+priv enum CsrfOutcome {
+    Ok(str)
+    Err(WriteFailure)
+}
+
+priv enum PostOutcome {
+    Ok(std.json.Value)
+    Err(WriteFailure)
+}
+
+priv enum SessionLoad {
+    Ok(lh.store.CookieSet)
+    Failed
+}
+
+priv enum ConfirmOutcome {
+    Confirmed
+    Declined
+    Aborted
+}
+
+priv struct CsrfMatch {
+    token: str
+    end: u64
+}
 
 pub enum QuizPayload {
     Ok(std.json.Value)
@@ -401,7 +440,451 @@ priv fn ok_envelope(value: std.json.Value) -> str {
     std.json.encode(doc.finish())
 }
 
-pub fn run_quiz_create(args: Vec<str>) -> u8 needs { std.sys.Stdio, lh.native.Native } {
+priv fn course_failure_details(course_id: u64) -> std.json.Value {
+    let details = obj()
+    details.push("course_id", uintv(course_id))
+    details.push("data", .Null)
+    details.finish()
+}
+
+priv fn write_failure(code: str, message: str) -> WriteFailure {
+    WriteFailure { code: code.clone(), message: message.clone() }
+}
+
+priv fn decode_utf8_lossy(body: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(body)
+}
+
+priv fn is_regex_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 || c == 11
+}
+
+priv fn skip_regex_space(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && is_regex_space(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn csrf_token_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '=' || c == '-'
+}
+
+priv fn slice_equals(text: str, start: u64, expected: str) -> bool {
+    let width = expected.len()
+    if start > text.len() || text.len() - start < width {
+        return false
+    }
+    let part = text[start..start + width].clone()
+    part == expected
+}
+
+priv fn parse_csrf_match_at(text: str, start: u64) -> Option<CsrfMatch> {
+    let n = text.len()
+    if !slice_equals(text.clone(), start, "localStorage") {
+        return .None
+    }
+    let mut_pos: u64 = start + 12
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != '.' {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if !slice_equals(text.clone(), mut_pos, "setItem") {
+        return .None
+    }
+    mut_pos += 7
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != '(' {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n {
+        return .None
+    }
+    let q1 = text.byte(mut_pos)
+    if q1 != '\'' && q1 != '"' {
+        return .None
+    }
+    mut_pos += 1
+    if !slice_equals(text.clone(), mut_pos, "XSRF.Token") {
+        return .None
+    }
+    mut_pos += 10
+    if mut_pos >= n || text.byte(mut_pos) != q1 {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != ',' {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n {
+        return .None
+    }
+    let q2 = text.byte(mut_pos)
+    if q2 != '\'' && q2 != '"' {
+        return .None
+    }
+    mut_pos += 1
+    let token_start = mut_pos
+    while mut_pos < n && csrf_token_char(text.byte(mut_pos)) &&
+          mut_pos - token_start <= 4096 {
+        mut_pos += 1
+    }
+    let token_len = mut_pos - token_start
+    if token_len == 0 || token_len > 4096 {
+        return .None
+    }
+    if mut_pos >= n || text.byte(mut_pos) != q2 {
+        return .None
+    }
+    let token_end = mut_pos
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != ')' {
+        return .None
+    }
+    .Some(CsrfMatch {
+        token: text[token_start..token_end].clone(),
+        end: mut_pos + 1,
+    })
+}
+
+priv fn csrf_from_homepage_text(text: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(text.clone())
+    let tokens = Vec.new<str>()
+    let no_pos = text.len() + 1
+    let i: u64 = 0
+    while i < text.len() {
+        let script_pos = std.text.find_from(lower.clone(), "<script", i) ?? no_pos
+        let comment_pos = std.text.find_from(lower.clone(), "<!--", i) ?? no_pos
+        if comment_pos < no_pos && comment_pos < script_pos {
+            let cend = std.text.find_from(lower.clone(), "-->", comment_pos + 4) ?? no_pos
+            if cend >= no_pos {
+                break
+            }
+            i = cend + 3
+            continue
+        }
+        if script_pos >= no_pos {
+            break
+        }
+        let open_start = script_pos
+        let name_end = open_start + 7
+        if name_end >= text.len() {
+            break
+        }
+        let boundary = text.byte(name_end)
+        if !(boundary == '>' || is_regex_space(boundary) || boundary == '/') {
+            i = name_end
+            continue
+        }
+        let open_end = std.text.find_from(text.clone(), ">", name_end) ?? no_pos
+        if open_end >= no_pos {
+            break
+        }
+        let content_start = open_end + 1
+        let close_pos = std.text.find_from(lower.clone(), "</script", content_start) ?? no_pos
+        let content_end = if close_pos < no_pos { close_pos } else { text.len() }
+        let script = text[content_start..content_end].clone()
+        let j: u64 = 0
+        while j < script.len() {
+            let at = std.text.find_from(script.clone(), "localStorage", j) ?? no_pos
+            if at >= no_pos {
+                break
+            }
+            match parse_csrf_match_at(script.clone(), at) {
+                .Some(found) => {
+                    let seen = false
+                    let k: u64 = 0
+                    while k < tokens.len() {
+                        if tokens[k] == found.token {
+                            seen = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !seen {
+                        tokens.push(found.token.clone())
+                    }
+                    j = found.end
+                },
+                .None => {
+                    j = at + 1
+                },
+            }
+        }
+        if close_pos >= no_pos {
+            break
+        }
+        let gt = std.text.find_from(text.clone(), ">", close_pos + 8) ?? no_pos
+        if gt >= no_pos {
+            break
+        }
+        i = gt + 1
+    }
+    if tokens.len() != 1 {
+        return .None
+    }
+    .Some(tokens[0].clone())
+}
+
+priv fn login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    if parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+       (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l") {
+        return true
+    }
+    false
+}
+
+priv fn http_status_message(status: u64) -> str {
+    if status == 400 { return "Bad Request (HTTP 400)." }
+    if status == 402 { return "Payment Required (HTTP 402)." }
+    if status == 403 { return "Permission denied (HTTP 403)." }
+    if status == 404 { return "Not found (HTTP 404)." }
+    if status == 405 { return "Method Not Allowed (HTTP 405)." }
+    if status == 406 { return "Not Acceptable (HTTP 406)." }
+    if status == 407 { return "Proxy Authentication Required (HTTP 407)." }
+    if status == 408 { return "Request Timeout (HTTP 408)." }
+    if status == 409 { return "Conflict (HTTP 409)." }
+    if status == 410 { return "Gone (HTTP 410)." }
+    if status == 411 { return "Length Required (HTTP 411)." }
+    if status == 412 { return "Precondition Failed (HTTP 412)." }
+    if status == 413 { return "Request Entity Too Large (HTTP 413)." }
+    if status == 414 { return "Request-URI Too Long (HTTP 414)." }
+    if status == 415 { return "Unsupported Media Type (HTTP 415)." }
+    if status == 416 { return "Requested Range Not Satisfiable (HTTP 416)." }
+    if status == 417 { return "Expectation Failed (HTTP 417)." }
+    if status == 421 { return "Misdirected Request (HTTP 421)." }
+    if status == 422 { return "Unprocessable Entity (HTTP 422)." }
+    if status == 423 { return "Locked (HTTP 423)." }
+    if status == 424 { return "Failed Dependency (HTTP 424)." }
+    if status == 425 { return "Too Early (HTTP 425)." }
+    if status == 426 { return "Upgrade Required (HTTP 426)." }
+    if status == 428 { return "Precondition Required (HTTP 428)." }
+    if status == 429 { return "Rate limited (HTTP 429)." }
+    if status == 431 { return "Request Header Fields Too Large (HTTP 431)." }
+    if status == 451 { return "Unavailable For Legal Reasons (HTTP 451)." }
+    if status >= 500 { return "Remote server error (HTTP ${status})." }
+    "HTTP error (HTTP ${status})."
+}
+
+priv fn status_failure_code(status: u64) -> str {
+    if status == 403 { return "permission" }
+    if status == 404 { return "not_found" }
+    if status >= 500 || status == 429 {
+        return "network"
+    }
+    "refused"
+}
+
+priv fn load_session_for_write() -> SessionLoad needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    match lh.store.load_session_status(origin) {
+        .Ok(secret) => .Ok(secret.cookies),
+        .LegacyIgnored => {
+            emit_err("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")
+            .Failed
+        },
+        .Locked | .Corrupt | .Unsafe => {
+            emit_err("Warning: ignoring unreadable stored cookies.")
+            .Failed
+        },
+        .Missing => .Failed,
+    }
+}
+
+priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let response = lh.transport.http_get_binary(
+        lh.transport.clone_config(cfg),
+        origin,
+        CSRF_HOME_PATH.clone(),
+        cookie,
+        WRITE_TIMEOUT_MS,
+        CSRF_MAX_BYTES,
+    )
+    match response {
+        .Err(err) => {
+            let message = match err {
+                .BodyTooLarge => "Binary download exceeds the configured size limit.".clone(),
+                _ => NETWORK_ERROR_MESSAGE.clone(),
+            }
+            return .Err(write_failure("network".clone(), message))
+        },
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 401 || status == 403 {
+                if status == 401 {
+                    return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
+                }
+                return .Err(write_failure("permission".clone(), http_status_message(status)))
+            }
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                let location = lh.api.header_value(resp.headers.clone(), "Location")
+                if login_redirect(location) {
+                    return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
+                }
+                return .Err(write_failure("network".clone(), UNEXPECTED_REDIRECT_MESSAGE.clone()))
+            }
+            if status < 200 || status >= 300 {
+                return .Err(write_failure(
+                    status_failure_code(status).clone(),
+                    http_status_message(status),
+                ))
+            }
+            let text = decode_utf8_lossy(resp.body)
+            match csrf_from_homepage_text(text) {
+                .Some(token) => .Ok(token),
+                .None => .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone())),
+            }
+        },
+    }
+}
+
+priv fn post_quiz_create(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    payload: std.json.Value,
+) -> PostOutcome needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let path = "/d2l/api/le/1.93/${course_id}/quizzes/"
+    let body_text = std.json.encode(payload)
+    let body = std.bytes.of_str(body_text)
+    let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        origin,
+        path,
+        cookie,
+        headers,
+        body,
+        WRITE_TIMEOUT_MS,
+        WRITE_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(_) => .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 204 || status == 401 || status == 429 || status >= 500 ||
+               (status >= 300 && status < 400) {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            if status < 200 || status >= 300 {
+                return .Err(write_failure(
+                    status_failure_code(status).clone(),
+                    http_status_message(status),
+                ))
+            }
+            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if !parsed.is_object() {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            let quiz_id = match parsed.get_view("QuizId") {
+                .Some(value) => value,
+                .None => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if lh.api.positive_id_value(quiz_id) is .None {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+priv fn emit_err_raw(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn confirm_quiz_create(course_id: u64) -> ConfirmOutcome needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Create a hidden quiz in course ${course_id}? [y/N]:"
+    while true {
+        emit_err_raw(question.clone())
+        emit_out(" ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Aborted,
+        }
+    }
+    .Declined
+}
+
+pub fn run_quiz_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
     let parsed = match parse_args(args.clone()) {
         .Help => {
             emit_out(quiz_create_help())
@@ -422,19 +905,19 @@ pub fn run_quiz_create(args: Vec<str>) -> u8 needs { std.sys.Stdio, lh.native.Na
             )
         },
     }
-    let projected = match lh.role.project(payload) {
-        .Ok(value) => value,
-        .Err(message) => {
-            let details = data_null_details()
-            return assessment_failure(
-                "validation",
-                message,
-                parsed.json_output,
-                .Some(details),
-            )
-        },
-    }
     if parsed.dry_run {
+        let projected = match lh.role.project(payload) {
+            .Ok(value) => value,
+            .Err(message) => {
+                let details = data_null_details()
+                return assessment_failure(
+                    "validation",
+                    message,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+        }
         let doc = obj()
         doc.push("course_id", uintv(parsed.course_id))
         doc.push("dry_run", boolv(true))
@@ -460,10 +943,87 @@ pub fn run_quiz_create(args: Vec<str>) -> u8 needs { std.sys.Stdio, lh.native.Na
     if !parsed.allow_real {
         return assessment_failure("refused", NEEDS_OPT_IN_MESSAGE, parsed.json_output, .None)
     }
-    assessment_failure(
-        "refused",
-        "Real assessment creation is not available yet.",
-        parsed.json_output,
-        .None,
-    )
+    if !parsed.yes {
+        match confirm_quiz_create(parsed.course_id) {
+            .Confirmed => (),
+            .Declined => {
+                let details = cancelled_details()
+                return assessment_failure(
+                    "cancelled",
+                    NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+            .Aborted => {
+                emit_err("Aborted!")
+                return 1
+            },
+        }
+    }
+    let cookies = match load_session_for_write() {
+        .Ok(value) => value,
+        .Failed => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "session_expired",
+                SESSION_EXPIRED_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let cookie = lh.store.cookie_header(cookies)
+    let csrf_token = match fetch_csrf_token(lh.transport.clone_config(cfg.clone()), cookie.clone()) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let created = match post_quiz_create(
+        lh.transport.clone_config(cfg),
+        cookie,
+        csrf_token,
+        parsed.course_id,
+        payload,
+    ) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let projected = match lh.role.project(created) {
+        .Ok(value) => value,
+        .Err(_) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "storage",
+                "Command failed.",
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let doc = obj()
+    doc.push("course_id", uintv(parsed.course_id))
+    doc.push("data", projected)
+    let value = doc.finish()
+    if parsed.json_output {
+        emit_out("${ok_envelope(value)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
 }

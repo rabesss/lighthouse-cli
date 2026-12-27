@@ -8,9 +8,21 @@ from auth_parity.harness import parse_json_document
 from read_parity.support import expect_exit, stderr_error_line
 from write_parity.support import (
     USAGE_MESSAGE,
+    DropConnection,
+    TtyAction,
+    assert_no_secrets_in_config,
+    assert_no_secrets_in_result,
+    assert_requests,
     canonical_message,
     case_registry,
+    install_routes,
+    json_reply,
+    mute_fixture_errors,
     parse_success,
+    run_scripted_tty,
+    seed_cookies,
+    stderr_error_line,
+    text_reply,
     tree_state,
 )
 
@@ -486,3 +498,927 @@ def create_01_quiz_create_dry_run(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("CREATE-01 failed: " + " | ".join(failures))
     return {"scenarios": 16}
+
+
+# ---------------------------------------------------------------------------
+# CREATE-02 — real quiz creation, CSRF bootstrap, no-replay, unknown outcome
+# ---------------------------------------------------------------------------
+
+CREATE02_COURSE = 22985
+CSRF_HOME = "/d2l/home"
+QUIZ_ENDPOINT = f"/d2l/api/le/1.93/{CREATE02_COURSE}/quizzes/"
+CSRF_TOKEN = "synthetic-csrf-Token_AbC123._~+/=-"
+CREATE_NEEDS_YES = (
+    "Creation cancelled. Use --yes for non-interactive creation."
+)
+CREATE_NEEDS_OPT_IN = (
+    "Refusing to create a quiz without --allow-real-assessment-create. "
+    "Pass --allow-real-assessment-create to confirm this remote write."
+)
+WRITE_UNKNOWN = "Write outcome unknown. Inspect the assessment before retrying."
+SESSION_EXPIRED = "Session expired. Run: lh auth login"
+NETWORK_ERROR = "Network error. Check your connection and try again."
+HIDDEN_RESPONSE_MARKER = "CREATE02_HIDDEN_VALUE"
+QUIZ_RESPONSE = {
+    "QuizId": 501,
+    "Name": "Practice Quiz",
+    "IsActive": False,
+    "PagingTypeId": 0,
+    "PreventMovingBackwards": False,
+    "Shuffle": False,
+    "SubmissionTimeLimit": {"IsEnforced": False, "TimeLimitValue": 120},
+    "UnknownSecret": HIDDEN_RESPONSE_MARKER,
+}
+PROJECTED_QUIZ = {
+    "QuizId": 501,
+    "Name": "Practice Quiz",
+    "IsActive": False,
+    "PagingTypeId": 0,
+    "PreventMovingBackwards": False,
+    "Shuffle": False,
+    "SubmissionTimeLimit": {"IsEnforced": False, "TimeLimitValue": 120},
+}
+
+
+def _csrf_homepage(token: str = CSRF_TOKEN) -> Any:
+    html = (
+        "<!doctype html><html><head>"
+        "<!-- <script>localStorage.setItem('XSRF.Token', 'comment-token');</script> -->"
+        f"<script>localStorage.setItem('XSRF.Token', '{token}');</script>"
+        "</head><body>"
+        "<div>localStorage.setItem('XSRF.Token', 'div-token');</div>"
+        "</body></html>"
+    )
+    return text_reply(html, content_type="text/html; charset=utf-8")
+
+
+def _expected_quiz_payload(
+    *, name: str = "Practice Quiz", attempts: int = 1, one_way: bool = False
+) -> dict[str, Any]:
+    rich = {"Text": {"Content": "", "Type": "Text"}, "IsDisplayed": False}
+    return {
+        "Name": name,
+        "IsActive": False,
+        "SortOrder": 0,
+        "AutoExportToGrades": False,
+        "GradeItemId": None,
+        "IsAutoSetGraded": False,
+        "Instructions": rich,
+        "Description": rich,
+        "StartDate": None,
+        "EndDate": None,
+        "DueDate": None,
+        "DisplayInCalendar": False,
+        "NumberOfAttemptsAllowed": attempts,
+        "LateSubmissionInfo": {
+            "LateSubmissionOption": 0,
+            "LateLimitMinutes": None,
+        },
+        "SubmissionTimeLimit": {
+            "IsEnforced": False,
+            "ShowClock": False,
+            "TimeLimitValue": 120,
+        },
+        "SubmissionGracePeriod": 0,
+        "Password": None,
+        "Header": rich,
+        "Footer": rich,
+        "AllowHints": False,
+        "DisableRightClick": False,
+        "DisablePagerAndAlerts": False,
+        "NotificationEmail": None,
+        "CalcTypeId": 1,
+        "RestrictIPAddressRange": None,
+        "CategoryId": None,
+        "PreventMovingBackwards": one_way,
+        "Shuffle": False,
+        "AllowOnlyUsersWithSpecialAccess": False,
+        "IsRetakeIncorrectOnly": False,
+        "PagingTypeId": 1 if one_way else 0,
+        "IsSynchronous": False,
+        "DeductionPercentage": None,
+        "HideQuestionPoints": False,
+        "IsSingleSession": False,
+    }
+
+
+def _quiz_routes(
+    *,
+    home: Any = None,
+    post: Any = None,
+) -> dict[tuple[str, str], Any]:
+    return {
+        ("GET", CSRF_HOME): home if home is not None else _csrf_homepage(),
+        ("POST", QUIZ_ENDPOINT): post
+        if post is not None
+        else json_reply(QUIZ_RESPONSE),
+    }
+
+
+def _assert_created_post(
+    tc: Any,
+    result: Any,
+    cookies: dict[str, str],
+    label: str,
+    *,
+    expected_payload: dict[str, Any],
+) -> None:
+    assert_requests(
+        result,
+        [("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+        label,
+        cookies=cookies,
+    )
+    post = result.requests[1]
+    request_headers = getattr(post, "headers", {})
+    content_type = request_headers.get("content-type", "")
+    if content_type != "application/json":
+        raise AssertionError(
+            f"{label}: unexpected POST Content-Type {content_type!r}"
+        )
+    csrf_header = request_headers.get("x-csrf-token", "")
+    if csrf_header != CSRF_TOKEN:
+        raise AssertionError(
+            f"{label}: POST carried wrong/missing X-Csrf-Token header: {csrf_header!r}"
+        )
+    content_length = request_headers.get("content-length", "")
+    if content_length != str(len(post.body)):
+        raise AssertionError(
+            f"{label}: POST Content-Length {content_length!r} != body length {len(post.body)}"
+        )
+    try:
+        body = json.loads(post.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AssertionError(f"{label}: POST body is not JSON: {exc}") from None
+    if body != expected_payload:
+        raise AssertionError(
+            f"{label}: quiz payload mismatch: {body!r} != {expected_payload!r}"
+        )
+    if list(body) != list(expected_payload):
+        raise AssertionError(
+            f"{label}: quiz payload key order mismatch: {list(body)!r}"
+        )
+
+
+def _assert_plain_failure(
+    tc: Any,
+    result: Any,
+    label: str,
+    expected_message: str,
+    *,
+    native_code: str,
+    native_details: Any,
+    reference_doc: Any,
+    exit_code: int = 1,
+) -> None:
+    expect_exit(result, exit_code, label)
+    actual_err = canonical_message(stderr_error_line(result))
+    wanted_err = canonical_message(expected_message)
+    if actual_err != wanted_err:
+        raise AssertionError(
+            f"{label}: stderr message mismatch: {actual_err!r} != {wanted_err!r}"
+        )
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        if native_details is None:
+            expected_keys = {"ok", "error"}
+        else:
+            expected_keys = {"ok", "error", "details"}
+        if not isinstance(doc, dict) or set(doc) != expected_keys:
+            raise AssertionError(
+                f"{label}: native failure keys mismatch: {sorted(doc) if isinstance(doc, dict) else doc!r}"
+            )
+        if doc.get("ok") is not False:
+            raise AssertionError(f"{label}: native ok must be false: {doc!r}")
+        error = doc.get("error")
+        if not isinstance(error, dict) or set(error) != {"code", "message"}:
+            raise AssertionError(f"{label}: native error object mismatch: {error!r}")
+        if error.get("code") != native_code:
+            raise AssertionError(
+                f"{label}: native code mismatch: {error!r} != {native_code!r}"
+            )
+        if error.get("message") != expected_message:
+            raise AssertionError(
+                f"{label}: native message mismatch: {error!r} != {expected_message!r}"
+            )
+        if native_details is not None and doc.get("details") != native_details:
+            raise AssertionError(
+                f"{label}: native details mismatch: {doc.get('details')!r} != {native_details!r}"
+            )
+    else:
+        if not isinstance(doc, dict) or set(doc) != set(reference_doc):
+            raise AssertionError(
+                f"{label}: reference document mismatch: {doc!r} != {reference_doc!r}"
+            )
+        for key, expected_value in reference_doc.items():
+            actual_value = doc.get(key)
+            if key == "error" and isinstance(actual_value, str):
+                actual_value = canonical_message(actual_value)
+                expected_value = canonical_message(expected_value)
+            if actual_value != expected_value:
+                raise AssertionError(
+                    f"{label}: reference document mismatch: {doc!r} != {reference_doc!r}"
+                )
+
+
+def _assert_no_leaks(
+    result: Any,
+    secrets: dict[str, str],
+    label: str,
+    *,
+    forbidden: tuple[str, ...] = (),
+) -> None:
+    assert_no_secrets_in_result(result, secrets, label)
+    for marker in (CSRF_TOKEN, HIDDEN_RESPONSE_MARKER, *forbidden):
+        if marker in result.stdout or marker in result.stderr:
+            raise AssertionError(f"{label}: output leaked {marker!r}")
+
+
+@case(
+    "CREATE-02-quiz-create-real-write",
+    "quiz create confirmation, opt-in, CSRF bootstrap, single POST, projection, unknown outcomes and 4xx refusals",
+    "CREATE-02",
+)
+def create_02_quiz_create_real_write(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _assert_config_unchanged(label: str) -> None:
+        after = tree_state(tc.config)
+        if after != config_before:
+            raise AssertionError(f"{label}: config/session tree changed")
+
+    def _cancel_non_tty() -> None:
+        for json_mode in (True, False):
+            label = f"non-TTY cancel {'json' if json_mode else 'human'}"
+            install_routes(tc, _quiz_routes())
+            result = tc.run(
+                _quiz_create_argv(
+                    tc,
+                    str(CREATE02_COURSE),
+                    name="Practice Quiz",
+                    json_output=json_mode,
+                    allow_real_native=True,
+                )
+            )
+            if json_mode:
+                _assert_plain_failure(
+                    tc,
+                    result,
+                    label,
+                    CREATE_NEEDS_YES,
+                    native_code="cancelled",
+                    native_details={"cancelled": True},
+                    reference_doc={"cancelled": True},
+                )
+                _assert_no_leaks(result, secrets, label)
+            else:
+                expect_exit(result, 1, label)
+                if result.stdout != "":
+                    raise AssertionError(f"{label}: expected empty stdout")
+                if canonical_message(stderr_error_line(result)) != CREATE_NEEDS_YES:
+                    raise AssertionError(
+                        f"{label}: stderr mismatch: {result.stderr[:300]!r}"
+                    )
+            if result.requests:
+                raise AssertionError(
+                    f"{label}: cancel contacted fixture: {len(result.requests)} requests"
+                )
+            _assert_config_unchanged(label)
+
+    def _opt_in_gate() -> None:
+        if tc.is_native:
+            for label, extra_env in (
+                ("missing opt-in", None),
+                (
+                    "env opt-in bypass",
+                    {
+                        "LH_ALLOW_REAL_ASSESSMENT_CREATE": "1",
+                        "LIGHTHOUSE_ALLOW_REAL_ASSESSMENT_CREATE": "1",
+                        "LH_ALLOW_REAL_ASSESSMENT_CREATION": "1",
+                    },
+                ),
+            ):
+                install_routes(tc, _quiz_routes())
+                result = tc.run(
+                    _quiz_create_argv(
+                        tc,
+                        str(CREATE02_COURSE),
+                        name="Practice Quiz",
+                        json_output=True,
+                        yes=True,
+                    ),
+                    extra_env=extra_env,
+                )
+                _assert_plain_failure(
+                    tc,
+                    result,
+                    label,
+                    CREATE_NEEDS_OPT_IN,
+                    native_code="refused",
+                    native_details=None,
+                    reference_doc={},
+                )
+                if result.requests:
+                    raise AssertionError(f"{label}: gate contacted fixture")
+                _assert_no_leaks(result, secrets, label)
+                _assert_config_unchanged(label)
+
+            # TTY without --yes and without opt-in refuses before prompting.
+            install_routes(tc, _quiz_routes())
+            result = run_scripted_tty(
+                tc,
+                _quiz_create_argv(
+                    tc,
+                    str(CREATE02_COURSE),
+                    name="Practice Quiz",
+                    json_output=True,
+                ),
+                timeout=10.0,
+            )
+            _assert_plain_failure(
+                tc,
+                result,
+                "tty missing opt-in",
+                CREATE_NEEDS_OPT_IN,
+                native_code="refused",
+                native_details=None,
+                reference_doc={},
+            )
+            if "Create a hidden quiz" in result.stderr:
+                raise AssertionError("tty missing opt-in unexpectedly prompted")
+            if result.requests:
+                raise AssertionError("tty missing opt-in contacted fixture")
+        else:
+            label = "reference rejects unknown opt-in flag"
+            install_routes(tc, _quiz_routes())
+            result = tc.run(
+                _quiz_create_argv(
+                    tc,
+                    str(CREATE02_COURSE),
+                    name="Practice Quiz",
+                    json_output=True,
+                    yes=True,
+                    extra=("--allow-real-assessment-create",),
+                )
+            )
+            expect_exit(result, 1, label)
+            doc = parse_json_document(result.stdout)
+            if doc != {"error": USAGE_MESSAGE}:
+                raise AssertionError(f"{label}: unexpected usage document: {doc!r}")
+            if USAGE_MESSAGE not in result.stderr:
+                raise AssertionError(f"{label}: missing sanitized usage error")
+            if "Usage:" not in result.stderr:
+                raise AssertionError(f"{label}: missing usage line")
+            if result.requests:
+                raise AssertionError(f"{label}: usage failure contacted fixture")
+            _assert_no_leaks(result, secrets, label)
+            _assert_config_unchanged(label)
+
+    def _real_create_json() -> None:
+        label = "real create json"
+        install_routes(tc, _quiz_routes())
+        result = tc.run(
+            _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                yes=True,
+                allow_real_native=True,
+            )
+        )
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:400]!r}"
+            )
+        data = parse_success(tc, result, label)
+        expected_doc = {"course_id": CREATE02_COURSE, "data": PROJECTED_QUIZ}
+        if data != expected_doc:
+            raise AssertionError(
+                f"{label}: success document mismatch: {data!r} != {expected_doc!r}"
+            )
+        _assert_created_post(
+            tc,
+            result,
+            cookies,
+            label,
+            expected_payload=_expected_quiz_payload(),
+        )
+        _assert_no_leaks(result, secrets, label)
+        _assert_config_unchanged(label)
+
+    def _real_create_human() -> None:
+        label = "real create human one-way"
+        install_routes(tc, _quiz_routes())
+        result = tc.run(
+            _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                layout="one-way",
+                attempts="2",
+                yes=True,
+                allow_real_native=True,
+            )
+        )
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:400]!r}"
+            )
+        expected_doc = {"course_id": CREATE02_COURSE, "data": PROJECTED_QUIZ}
+        try:
+            actual = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"{label}: human output is not JSON: {exc}") from None
+        if actual != expected_doc:
+            raise AssertionError(
+                f"{label}: human document mismatch: {actual!r} != {expected_doc!r}"
+            )
+        pretty = json.dumps(expected_doc, indent=2, ensure_ascii=False) + "\n"
+        if result.stdout != pretty:
+            raise AssertionError(
+                f"{label}: human pretty bytes mismatch: {result.stdout!r} != {pretty!r}"
+            )
+        _assert_created_post(
+            tc,
+            result,
+            cookies,
+            label,
+            expected_payload=_expected_quiz_payload(attempts=2, one_way=True),
+        )
+        _assert_no_leaks(result, secrets, label)
+        _assert_config_unchanged(label)
+
+    def _duplicate_identical_csrf() -> None:
+        label = "duplicate identical csrf tokens"
+        html = (
+            "<html><head>"
+            f"<script>localStorage.setItem('XSRF.Token', '{CSRF_TOKEN}');</script>"
+            f"<script>localStorage.setItem('XSRF.Token', '{CSRF_TOKEN}');</script>"
+            "</head></html>"
+        )
+        install_routes(
+            tc,
+            _quiz_routes(
+                home=text_reply(html, content_type="text/html; charset=utf-8")
+            ),
+        )
+        result = tc.run(
+            _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                yes=True,
+                allow_real_native=True,
+            )
+        )
+        expect_exit(result, 0, label)
+        data = parse_success(tc, result, label)
+        if data != {"course_id": CREATE02_COURSE, "data": PROJECTED_QUIZ}:
+            raise AssertionError(f"{label}: success document mismatch: {data!r}")
+        _assert_created_post(
+            tc,
+            result,
+            cookies,
+            label,
+            expected_payload=_expected_quiz_payload(),
+        )
+        _assert_no_leaks(result, secrets, label)
+
+    def _post_outcome_cases() -> None:
+        cases: list[tuple[str, Any, str, str, Any]] = [
+            (
+                "204 unknown",
+                text_reply("", status=204),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "missing quiz id",
+                json_reply({"Name": "Practice Quiz"}),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "zero quiz id",
+                json_reply({"QuizId": 0}),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "non-object response",
+                json_reply([{"QuizId": 501}]),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "401 after dispatch",
+                json_reply({"Message": "signed out"}, status=401),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "429 no replay",
+                json_reply({"Message": "slow down"}, status=429),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "502 no replay",
+                json_reply({"Message": "bad gateway"}, status=502),
+                WRITE_UNKNOWN,
+                "unknown_outcome",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "403 permission",
+                json_reply({"Message": "FORBIDDEN_BODY_MARKER"}, status=403),
+                "Permission denied (HTTP 403).",
+                "permission",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+            (
+                "422 refusal",
+                json_reply({"Message": "UNPROCESSABLE_BODY_MARKER"}, status=422),
+                "Unprocessable Entity (HTTP 422).",
+                "refused",
+                {"course_id": CREATE02_COURSE, "data": None},
+            ),
+        ]
+        for label, reply, message, code, details in cases:
+            install_routes(tc, _quiz_routes(post=reply))
+            result = tc.run(
+                _quiz_create_argv(
+                    tc,
+                    str(CREATE02_COURSE),
+                    name="Practice Quiz",
+                    json_output=True,
+                    yes=True,
+                    allow_real_native=True,
+                )
+            )
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code=code,
+                native_details=details,
+                reference_doc={
+                    "course_id": CREATE02_COURSE,
+                    "data": None,
+                    "error": message,
+                },
+            )
+            assert_requests(
+                result,
+                [("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+                label,
+                cookies=cookies,
+            )
+            _assert_no_leaks(
+                result,
+                secrets,
+                label,
+                forbidden=("FORBIDDEN_BODY_MARKER", "UNPROCESSABLE_BODY_MARKER"),
+            )
+
+    def _dropped_post() -> None:
+        label = "dropped POST"
+
+        def _drop(_request: Any) -> Any:
+            raise DropConnection("synthetic dropped POST connection")
+
+        install_routes(tc, _quiz_routes(post=_drop))
+        with mute_fixture_errors(tc.fixture):
+            result = tc.run(
+                _quiz_create_argv(
+                    tc,
+                    str(CREATE02_COURSE),
+                    name="Practice Quiz",
+                    json_output=True,
+                    yes=True,
+                    allow_real_native=True,
+                ),
+                timeout=60.0,
+            )
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            WRITE_UNKNOWN,
+            native_code="unknown_outcome",
+            native_details={"course_id": CREATE02_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE02_COURSE,
+                "data": None,
+                "error": WRITE_UNKNOWN,
+            },
+        )
+        assert_requests(
+            result,
+            [("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+            label,
+            cookies=cookies,
+        )
+        _assert_no_leaks(
+            result, secrets, label, forbidden=("synthetic dropped",)
+        )
+
+    def _csrf_bootstrap_failures() -> None:
+        scenarios: list[tuple[str, Any, str, Any]] = [
+            (
+                "csrf no script token",
+                text_reply(
+                    "<html><body><div>localStorage.setItem('XSRF.Token', 'div-only')</div></body></html>",
+                    content_type="text/html; charset=utf-8",
+                ),
+                NETWORK_ERROR,
+                "network",
+            ),
+            (
+                "csrf two distinct tokens",
+                text_reply(
+                    "<html><script>localStorage.setItem('XSRF.Token', 'one')</script>"
+                    "<script>localStorage.setItem('XSRF.Token', 'two')</script></html>",
+                    content_type="text/html; charset=utf-8",
+                ),
+                NETWORK_ERROR,
+                "network",
+            ),
+            (
+                "csrf homepage 404",
+                json_reply({"Message": "homepage missing"}, status=404),
+                "Not found (HTTP 404).",
+                "not_found",
+            ),
+        ]
+        for label, home_reply, message, code in scenarios:
+            install_routes(tc, _quiz_routes(home=home_reply))
+            result = tc.run(
+                _quiz_create_argv(
+                    tc,
+                    str(CREATE02_COURSE),
+                    name="Practice Quiz",
+                    json_output=True,
+                    yes=True,
+                    allow_real_native=True,
+                )
+            )
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code=code,
+                native_details={"course_id": CREATE02_COURSE, "data": None},
+                reference_doc={
+                    "course_id": CREATE02_COURSE,
+                    "data": None,
+                    "error": message,
+                },
+            )
+            assert_requests(
+                result,
+                [("GET", CSRF_HOME)],
+                label,
+                cookies=cookies,
+            )
+            _assert_no_leaks(
+                result, secrets, label, forbidden=("homepage missing",)
+            )
+
+    def _missing_session() -> None:
+        label = "missing session"
+        empty_config = tc.root / "missing-session-config"
+        empty_config.mkdir(mode=0o700, exist_ok=True)
+        empty_config.chmod(0o700)
+        install_routes(tc, _quiz_routes())
+        env_key = "LH_CONFIG_DIR" if tc.is_native else "LIGHTHOUSE_CONFIG_DIR"
+        result = tc.run(
+            _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                yes=True,
+                allow_real_native=True,
+            ),
+            extra_env={env_key: str(empty_config)},
+        )
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            SESSION_EXPIRED,
+            native_code="session_expired",
+            native_details={"course_id": CREATE02_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE02_COURSE,
+                "data": None,
+                "error": SESSION_EXPIRED,
+            },
+        )
+        if result.requests:
+            raise AssertionError(f"{label}: missing session contacted fixture")
+        if list(empty_config.iterdir()):
+            raise AssertionError(f"{label}: missing session wrote config files")
+        _assert_no_leaks(result, secrets, label)
+
+    def _interactive() -> None:
+        prompt = f"Create a hidden quiz in course {CREATE02_COURSE}? [y/N]:"
+
+        def _accept() -> None:
+            label = "interactive accept"
+            install_routes(tc, _quiz_routes())
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[TtyAction(prompt, "y\n", stream="stderr")],
+                timeout=15.0,
+            )
+            expect_exit(result, 0, label)
+            if prompt not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing stderr prompt: {result.stderr[:400]!r}"
+                )
+            if "Create a hidden quiz" in result.stdout:
+                raise AssertionError(f"{label}: prompt unexpectedly leaked to stdout")
+            data = parse_success(tc, result, label)
+            if data != {"course_id": CREATE02_COURSE, "data": PROJECTED_QUIZ}:
+                raise AssertionError(f"{label}: success document mismatch: {data!r}")
+            _assert_created_post(
+                tc,
+                result,
+                cookies,
+                label,
+                expected_payload=_expected_quiz_payload(),
+            )
+            _assert_no_leaks(result, secrets, label)
+
+        def _invalid_then_yes() -> None:
+            label = "interactive invalid then yes"
+            install_routes(tc, _quiz_routes())
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[
+                    TtyAction(prompt, "maybe\n", stream="stderr", occurrence=0),
+                    TtyAction(prompt, " YES \n", stream="stderr", occurrence=1),
+                ],
+                timeout=15.0,
+            )
+            expect_exit(result, 0, label)
+            if result.stderr.count(prompt) < 2:
+                raise AssertionError(
+                    f"{label}: prompt was not repeated: {result.stderr[:500]!r}"
+                )
+            if "Error: invalid input" not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing invalid-input message: {result.stderr[:500]!r}"
+                )
+            data = parse_success(tc, result, label)
+            if data != {"course_id": CREATE02_COURSE, "data": PROJECTED_QUIZ}:
+                raise AssertionError(f"{label}: success document mismatch: {data!r}")
+            _assert_created_post(
+                tc,
+                result,
+                cookies,
+                label,
+                expected_payload=_expected_quiz_payload(),
+            )
+            _assert_no_leaks(result, secrets, label)
+
+        def _decline() -> None:
+            label = "interactive decline"
+            install_routes(tc, _quiz_routes())
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[TtyAction(prompt, "\n", stream="stderr")],
+                timeout=15.0,
+            )
+            expect_exit(result, 1, label)
+            if prompt not in result.stderr or CREATE_NEEDS_YES not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing prompt/cancel stderr: {result.stderr[:500]!r}"
+                )
+            doc = parse_json_document(result.stdout)
+            if tc.is_native:
+                if set(doc) != {"ok", "error", "details"}:
+                    raise AssertionError(
+                        f"{label}: native cancel keys mismatch: {doc!r}"
+                    )
+                if doc.get("ok") is not False:
+                    raise AssertionError(f"{label}: native ok must be false")
+                error = doc.get("error")
+                if (
+                    not isinstance(error, dict)
+                    or error.get("code") != "cancelled"
+                    or error.get("message") != CREATE_NEEDS_YES
+                ):
+                    raise AssertionError(f"{label}: native cancel error mismatch: {error!r}")
+                if doc.get("details") != {"cancelled": True}:
+                    raise AssertionError(
+                        f"{label}: native cancel details mismatch: {doc.get('details')!r}"
+                    )
+            elif doc != {"cancelled": True}:
+                raise AssertionError(f"{label}: reference cancel doc mismatch: {doc!r}")
+            if result.requests:
+                raise AssertionError(f"{label}: declined confirmation sent requests")
+            _assert_no_leaks(result, secrets, label)
+
+        def _eof_aborts() -> None:
+            label = "interactive EOF"
+            install_routes(tc, _quiz_routes())
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE02_COURSE),
+                name="Practice Quiz",
+                json_output=True,
+                allow_real_native=True,
+            )
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=[TtyAction(prompt, b"\x04", stream="stderr")],
+                timeout=15.0,
+            )
+            expect_exit(result, 1, label)
+            if "Aborted!" not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing Aborted! stderr: {result.stderr[:400]!r}"
+                )
+            if result.stdout.strip() != "":
+                raise AssertionError(
+                    f"{label}: unexpected stdout on abort: {result.stdout[:400]!r}"
+                )
+            if result.requests:
+                raise AssertionError(f"{label}: EOF sent requests")
+            _assert_no_leaks(result, secrets, label)
+
+        for label, fn in (
+            ("accept", _accept),
+            ("invalid-then-yes", _invalid_then_yes),
+            ("decline", _decline),
+            ("eof", _eof_aborts),
+        ):
+            _check(f"interactive-{label}", fn)
+
+    _check("non-tty-cancel", _cancel_non_tty)
+    _check("opt-in-gate", _opt_in_gate)
+    _check("real-create-json", _real_create_json)
+    _check("real-create-human", _real_create_human)
+    _check("csrf-duplicate-identical", _duplicate_identical_csrf)
+    _check("post-outcomes", _post_outcome_cases)
+    _check("dropped-post", _dropped_post)
+    _check("csrf-failures", _csrf_bootstrap_failures)
+    _check("missing-session", _missing_session)
+    _check("interactive", _interactive)
+
+    assert_no_secrets_in_config(tc, secrets)
+    _assert_config_unchanged("final")
+    if failures:
+        raise AssertionError("CREATE-02 failed: " + " | ".join(failures))
+    return {
+        "scenarios": 20,
+        "checks": 4,
+    }

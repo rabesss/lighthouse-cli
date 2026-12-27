@@ -3225,6 +3225,7 @@ priv fn run_classlist(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
 
 priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
+    std.sys.Poll, std.sys.Signals,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
         emit_out(role_group_help("instructor".clone()))
@@ -3235,7 +3236,7 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         if args.len() >= 3 {
             let leaf = args[2]
             if leaf == "create" {
-                return lh.assess.run_quiz_create(args)
+                return lh.assess.run_quiz_create(args, lh.transport.clone_config(cfg.clone()))
             }
             if leaf == "questions" {
                 return run_role_leaf(args, 3, cfg, 2, "instructor_questions".clone(), "lh instructor quiz questions COURSE QUIZ [OPTIONS]".clone(), "lh instructor quiz questions".clone())
