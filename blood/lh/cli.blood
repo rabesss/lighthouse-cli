@@ -2898,7 +2898,7 @@ priv fn quiz_human(value: std.json.Value, quiz_id: u64) -> u8 needs { std.sys.St
 
 priv fn role_group_help(group: str) -> str {
     if group == "instructor" {
-        return "Usage: lh instructor [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  List assignment submissions.\n  quiz        List quiz questions and attempts.\n"
+        return "Usage: lh instructor [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  List assignment submissions.\n  quiz        Create quizzes, list quiz questions and attempts.\n"
     }
     if group == "student" {
         return "Usage: lh student [OPTIONS] COMMAND [ARGS]...\n\n  Student assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Show your assignment submission history.\n"
@@ -2916,7 +2916,7 @@ priv fn role_group_help(group: str) -> str {
         return "Usage: lh discussion [OPTIONS] COMMAND [ARGS]...\n\n  Read course discussion forums, topics and posts.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  forums  List forums.\n  post    Show one post.\n  posts   List topic posts.\n  topics  List forum topics.\n"
     }
     if group == "instructor quiz" {
-        return "Usage: lh instructor quiz [OPTIONS] COMMAND [ARGS]...\n\n  Instructor quiz question and attempt records.\n\nCommands:\n  attempts   List quiz attempts.\n  questions  List quiz questions.\n"
+        return "Usage: lh instructor quiz [OPTIONS] COMMAND [ARGS]...\n\n  Instructor quiz creation, question and attempt records.\n\nCommands:\n  attempts   List quiz attempts.\n  create     Create a hidden quiz shell.\n  questions  List quiz questions.\n"
     }
     if group == "instructor assignment" {
         return "Usage: lh instructor assignment [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assignment submission records.\n\nCommands:\n  submissions  List assignment submissions.\n"
@@ -3234,6 +3234,9 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if sub == "quiz" {
         if args.len() >= 3 {
             let leaf = args[2]
+            if leaf == "create" {
+                return lh.assess.run_quiz_create(args)
+            }
             if leaf == "questions" {
                 return run_role_leaf(args, 3, cfg, 2, "instructor_questions".clone(), "lh instructor quiz questions COURSE QUIZ [OPTIONS]".clone(), "lh instructor quiz questions".clone())
             }

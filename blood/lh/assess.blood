@@ -1,0 +1,469 @@
+namespace lh.assess
+
+pub const INVALID_SETTINGS_MESSAGE: str = "Invalid assessment settings. Check the name, layout and input lengths."
+
+const CREATE_QUIZ_OPERATION: str = "create-quiz"
+const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
+const NEEDS_YES_MESSAGE: str = "Creation cancelled. Use --yes for non-interactive creation."
+const NEEDS_OPT_IN_MESSAGE: str = "Refusing to create a quiz without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write."
+
+pub enum QuizPayload {
+    Ok(std.json.Value)
+    InvalidSettings
+}
+
+priv struct Args {
+    course_id: u64
+    name: str
+    layout: str
+    attempts: u64
+    json_output: bool
+    dry_run: bool
+    yes: bool
+    allow_real: bool
+}
+
+priv enum ParseOutcome {
+    Help
+    Usage
+    Ok(Args)
+}
+
+pub fn quiz_create_help() -> str {
+    "Usage: lh instructor quiz create COURSE [OPTIONS]\n\n  Create a hidden quiz shell, with no questions or gradebook link.\n\n  Add questions through Brightspace; the public quiz API supports reading\n  question definitions but not creating them. one-way means one question per\n  page and no backward navigation. all means all questions together.\n\n  This remote write requires --allow-real-assessment-create. --dry-run\n  validates the settings and prints the payload without credentials or\n  network requests.\n\nOptions:\n  --name NAME                     Quiz name (required).\n  --layout [all|one-way]          Question layout (default: all).\n  --attempts INTEGER RANGE        Allowed attempts (default: 1; 1<=x<=10).\n  --yes                           Skip the interactive confirmation prompt.\n  --dry-run                       Validate and print the payload without writing.\n  --allow-real-assessment-create  Required opt-in for a real remote creation.\n  --json                          Output this command's JSON result.\n  --help                          Show this message and exit.\n"
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn strv(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn boolv(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn uintv(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn rich_text_value() -> std.json.Value {
+    let inner = obj()
+    inner.push("Content", strv(""))
+    inner.push("Type", strv("Text"))
+    let wrapper = obj()
+    wrapper.push("Text", inner.finish())
+    wrapper.push("IsDisplayed", boolv(false))
+    wrapper.finish()
+}
+
+priv fn late_submission_value() -> std.json.Value {
+    let value = obj()
+    value.push("LateSubmissionOption", uintv(0))
+    value.push("LateLimitMinutes", .Null)
+    value.finish()
+}
+
+priv fn time_limit_value() -> std.json.Value {
+    let value = obj()
+    value.push("IsEnforced", boolv(false))
+    value.push("ShowClock", boolv(false))
+    value.push("TimeLimitValue", uintv(120))
+    value.finish()
+}
+
+pub fn quiz_payload(name: str, layout: str, attempts: u64) -> QuizPayload {
+    if name.trim().is_empty() || std.text.char_count(name.clone()) > 256 {
+        return .InvalidSettings
+    }
+    if layout != "all" && layout != "one-way" {
+        return .InvalidSettings
+    }
+    if attempts < 1 || attempts > 10 {
+        return .InvalidSettings
+    }
+    let one_way = layout == "one-way"
+    let paging: u64 = if one_way { 1 } else { 0 }
+    let payload = obj()
+    payload.push("Name", strv(name))
+    payload.push("IsActive", boolv(false))
+    payload.push("SortOrder", uintv(0))
+    payload.push("AutoExportToGrades", boolv(false))
+    payload.push("GradeItemId", .Null)
+    payload.push("IsAutoSetGraded", boolv(false))
+    payload.push("Instructions", rich_text_value())
+    payload.push("Description", rich_text_value())
+    payload.push("StartDate", .Null)
+    payload.push("EndDate", .Null)
+    payload.push("DueDate", .Null)
+    payload.push("DisplayInCalendar", boolv(false))
+    payload.push("NumberOfAttemptsAllowed", uintv(attempts))
+    payload.push("LateSubmissionInfo", late_submission_value())
+    payload.push("SubmissionTimeLimit", time_limit_value())
+    payload.push("SubmissionGracePeriod", uintv(0))
+    payload.push("Password", .Null)
+    payload.push("Header", rich_text_value())
+    payload.push("Footer", rich_text_value())
+    payload.push("AllowHints", boolv(false))
+    payload.push("DisableRightClick", boolv(false))
+    payload.push("DisablePagerAndAlerts", boolv(false))
+    payload.push("NotificationEmail", .Null)
+    payload.push("CalcTypeId", uintv(1))
+    payload.push("RestrictIPAddressRange", .Null)
+    payload.push("CategoryId", .Null)
+    payload.push("PreventMovingBackwards", boolv(one_way))
+    payload.push("Shuffle", boolv(false))
+    payload.push("AllowOnlyUsersWithSpecialAccess", boolv(false))
+    payload.push("IsRetakeIncorrectOnly", boolv(false))
+    payload.push("PagingTypeId", uintv(paging))
+    payload.push("IsSynchronous", boolv(false))
+    payload.push("DeductionPercentage", .Null)
+    payload.push("HideQuestionPoints", boolv(false))
+    payload.push("IsSingleSession", boolv(false))
+    .Ok(payload.finish())
+}
+
+priv fn parse_positive_id(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value == 0 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn parse_attempts(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value < 1 || value > 10 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn parse_args(args: Vec<str>) -> ParseOutcome {
+    let positionals = Vec.new<str>()
+    let name_given = false
+    let name = ""
+    let layout_given = false
+    let layout = ""
+    let attempts_given = false
+    let attempts_raw = ""
+    let json_output = false
+    let dry_run = false
+    let yes = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-assessment-create" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg == "--name" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            name_given = true
+            name = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--name=") {
+            name_given = true
+            name = arg[7..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--layout" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            layout_given = true
+            layout = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--layout=") {
+            layout_given = true
+            layout = arg[9..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--attempts" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            attempts_given = true
+            attempts_raw = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--attempts=") {
+            attempts_given = true
+            attempts_raw = arg[11..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if !name_given || positionals.len() != 1 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let resolved_layout = if layout_given { layout.clone() } else { "all".clone() }
+    if resolved_layout != "all" && resolved_layout != "one-way" {
+        return .Usage
+    }
+    let resolved_attempts = if attempts_given {
+        match parse_attempts(attempts_raw.clone()) {
+            .Some(value) => value,
+            .None => return .Usage,
+        }
+    } else {
+        1
+    }
+    .Ok(Args {
+        course_id: course_id,
+        name: name.clone(),
+        layout: resolved_layout.clone(),
+        attempts: resolved_attempts,
+        json_output: json_output,
+        dry_run: dry_run,
+        yes: yes,
+        allow_real: allow_real,
+    })
+}
+
+priv fn args_request_json(args: Vec<str>) -> bool {
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fail_envelope(code: str, message: str) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    std.json.encode(doc.finish())
+}
+
+priv fn fail_envelope_details(code: str, message: str, details: std.json.Value) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    doc.push("details", details)
+    std.json.encode(doc.finish())
+}
+
+priv fn usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: lh instructor quiz create COURSE [OPTIONS]\nTry 'lh instructor quiz create --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if args_request_json(args) {
+        emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
+        return 1
+    }
+    2
+}
+
+priv fn data_null_details() -> std.json.Value {
+    let details = obj()
+    details.push("data", .Null)
+    details.finish()
+}
+
+priv fn cancelled_details() -> std.json.Value {
+    let details = obj()
+    details.push("cancelled", boolv(true))
+    details.finish()
+}
+
+priv fn assessment_failure(
+    code: str,
+    message: str,
+    json_output: bool,
+    details: Option<std.json.Value>,
+) -> u8 needs { std.sys.Stdio } {
+    emit_err(message)
+    if json_output {
+        match details {
+            .Some(value) => emit_out("${fail_envelope_details(code, message, value)}\n"),
+            .None => emit_out("${fail_envelope(code, message)}\n"),
+        }
+    }
+    1
+}
+
+priv fn ok_envelope(value: std.json.Value) -> str {
+    let doc = obj()
+    doc.push("ok", boolv(true))
+    doc.push("data", value)
+    std.json.encode(doc.finish())
+}
+
+pub fn run_quiz_create(args: Vec<str>) -> u8 needs { std.sys.Stdio, lh.native.Native } {
+    let parsed = match parse_args(args.clone()) {
+        .Help => {
+            emit_out(quiz_create_help())
+            return 0
+        },
+        .Usage => return usage_failure(args),
+        .Ok(value) => value,
+    }
+    let payload = match quiz_payload(parsed.name.clone(), parsed.layout.clone(), parsed.attempts) {
+        .Ok(value) => value,
+        .InvalidSettings => {
+            let details = data_null_details()
+            return assessment_failure(
+                "validation",
+                INVALID_SETTINGS_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let projected = match lh.role.project(payload) {
+        .Ok(value) => value,
+        .Err(message) => {
+            let details = data_null_details()
+            return assessment_failure(
+                "validation",
+                message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    if parsed.dry_run {
+        let doc = obj()
+        doc.push("course_id", uintv(parsed.course_id))
+        doc.push("dry_run", boolv(true))
+        doc.push("operation", strv(CREATE_QUIZ_OPERATION))
+        doc.push("data", projected)
+        let value = doc.finish()
+        if parsed.json_output {
+            emit_out("${ok_envelope(value)}\n")
+        } else {
+            emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        let details = cancelled_details()
+        return assessment_failure(
+            "cancelled",
+            NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(details),
+        )
+    }
+    if !parsed.allow_real {
+        return assessment_failure("refused", NEEDS_OPT_IN_MESSAGE, parsed.json_output, .None)
+    }
+    assessment_failure(
+        "refused",
+        "Real assessment creation is not available yet.",
+        parsed.json_output,
+        .None,
+    )
+}

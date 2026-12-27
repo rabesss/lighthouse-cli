@@ -512,3 +512,14 @@ design in the shared CLI suite because that case omits the opt-in flag; root
 has no upload-size cap while native refuses above 16,777,216 minus multipart
 overhead before POST; lookup 429 reference retries 1..4 GETs while native is
 one-shot; POST is never retried on either side.
+
+## CREATE-01 quiz-create dry-run checkpoint
+
+Integrated `blood/lh/assess.blood` and scoped `lh instructor quiz create`
+dispatch/help updates with the new `CREATE-01-quiz-create-dry-run` write case.
+On fixture sha256
+`9758035f152c874cb978bb76c6631ebb61e1605c165389c32305ad11e3cf343a`,
+both reference and native pass 1/1; coverage is 69 done / 90 not started / 159.
+Validation runs before gates and uses the fixed sanitized message; dry-run makes
+zero network requests and opens no session; real quiz creation remains
+fail-closed pending CREATE-02/CREATE-06.
