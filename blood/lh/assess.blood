@@ -3,9 +3,11 @@ namespace lh.assess
 pub const INVALID_SETTINGS_MESSAGE: str = "Invalid assessment settings. Check the name, layout and input lengths."
 
 const CREATE_QUIZ_OPERATION: str = "create-quiz"
+const CREATE_ASSIGNMENT_OPERATION: str = "create-assignment"
 const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
 const NEEDS_YES_MESSAGE: str = "Creation cancelled. Use --yes for non-interactive creation."
 const NEEDS_OPT_IN_MESSAGE: str = "Refusing to create a quiz without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write."
+const NEEDS_ASSIGNMENT_OPT_IN_MESSAGE: str = "Refusing to create an assignment without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write."
 const WRITE_UNKNOWN_MESSAGE: str = "Write outcome unknown. Inspect the assessment before retrying."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 const NETWORK_ERROR_MESSAGE: str = "Network error. Check your connection and try again."
@@ -51,6 +53,11 @@ pub enum QuizPayload {
     InvalidSettings
 }
 
+pub enum AssignmentPayload {
+    Ok(std.json.Value)
+    InvalidSettings
+}
+
 priv struct Args {
     course_id: u64
     name: str
@@ -66,6 +73,23 @@ priv enum ParseOutcome {
     Help
     Usage
     Ok(Args)
+}
+
+priv struct AssignmentArgs {
+    course_id: u64
+    name: str
+    instructions: str
+    submission_type: str
+    json_output: bool
+    dry_run: bool
+    yes: bool
+    allow_real: bool
+}
+
+priv enum AssignmentParseOutcome {
+    Help
+    Usage
+    Ok(AssignmentArgs)
 }
 
 pub fn quiz_create_help() -> str {
@@ -173,6 +197,37 @@ pub fn quiz_payload(name: str, layout: str, attempts: u64) -> QuizPayload {
     payload.push("DeductionPercentage", .Null)
     payload.push("HideQuestionPoints", boolv(false))
     payload.push("IsSingleSession", boolv(false))
+    .Ok(payload.finish())
+}
+
+pub fn assignment_payload(name: str, instructions: str, submission_type: str) -> AssignmentPayload {
+    if name.trim().is_empty() || std.text.char_count(name.clone()) > 256 ||
+       std.text.char_count(instructions.clone()) > 65536 {
+        return .InvalidSettings
+    }
+    if submission_type != "file" && submission_type != "text" {
+        return .InvalidSettings
+    }
+    let custom = obj()
+    custom.push("Content", strv(instructions.clone()))
+    custom.push("Type", strv("Text"))
+    let payload = obj()
+    payload.push("Name", strv(name.clone()))
+    payload.push("CategoryId", .Null)
+    payload.push("CustomInstructions", custom.finish())
+    payload.push("Availability", .Null)
+    payload.push("GroupTypeId", .Null)
+    payload.push("DueDate", .Null)
+    payload.push("DisplayInCalendar", boolv(false))
+    payload.push("NotificationEmail", .Null)
+    payload.push("IsHidden", boolv(true))
+    payload.push("Assessment", .Null)
+    payload.push("IsAnonymous", boolv(false))
+    payload.push("DropboxType", uintv(2))
+    payload.push("SubmissionType", uintv(if submission_type == "file" { 0 } else { 1 }))
+    payload.push("CompletionType", uintv(0))
+    payload.push("GradeItemId", .Null)
+    payload.push("AllowOnlyUsersWithSpecialAccess", boolv(false))
     .Ok(payload.finish())
 }
 
@@ -1026,4 +1081,211 @@ pub fn run_quiz_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         emit_out("${std.json.encode_pretty(value)}\n")
     }
     0
+}
+
+pub fn assignment_create_help() -> str {
+    "Usage: lh instructor assignment create COURSE [OPTIONS]\n\n  Create a hidden individual assignment, with no gradebook link.\n\n  The new assignment is hidden, individual and ungraded.\n\n  This remote write requires --allow-real-assessment-create. --dry-run\n  validates the settings and prints the payload without credentials or\n  network requests.\n\nOptions:\n  --name NAME                     Assignment name (required).\n  --instructions TEXT             Assignment instructions (default: empty).\n  --submission-type [file|text]   Submission type (default: file).\n  --yes                           Skip the interactive confirmation prompt.\n  --dry-run                       Validate and print the payload without writing.\n  --allow-real-assessment-create  Required opt-in for a real remote creation.\n  --json                          Output this command's JSON result.\n  --help                          Show this message and exit.\n"
+}
+
+priv fn parse_assignment_args(args: Vec<str>) -> AssignmentParseOutcome {
+    let positionals = Vec.new<str>()
+    let name_given = false
+    let name = ""
+    let instructions = ""
+    let submission_given = false
+    let submission_type = ""
+    let json_output = false
+    let dry_run = false
+    let yes = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-assessment-create" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg == "--name" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            name_given = true
+            name = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--name=") {
+            name_given = true
+            name = arg[7..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--instructions" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            instructions = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--instructions=") {
+            instructions = arg[15..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--submission-type" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            submission_given = true
+            submission_type = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--submission-type=") {
+            submission_given = true
+            submission_type = arg[18..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if !name_given || positionals.len() != 1 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let resolved_submission = if submission_given { submission_type.clone() } else { "file".clone() }
+    if resolved_submission != "file" && resolved_submission != "text" {
+        return .Usage
+    }
+    .Ok(AssignmentArgs {
+        course_id: course_id,
+        name: name.clone(),
+        instructions: instructions.clone(),
+        submission_type: resolved_submission.clone(),
+        json_output: json_output,
+        dry_run: dry_run,
+        yes: yes,
+        allow_real: allow_real,
+    })
+}
+
+priv fn assignment_usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: lh instructor assignment create COURSE [OPTIONS]\nTry 'lh instructor assignment create --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if args_request_json(args) {
+        emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
+        return 1
+    }
+    2
+}
+
+pub fn run_assignment_create(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+} {
+    let parsed = match parse_assignment_args(args.clone()) {
+        .Help => {
+            emit_out(assignment_create_help())
+            return 0
+        },
+        .Usage => return assignment_usage_failure(args),
+        .Ok(value) => value,
+    }
+    let payload = match assignment_payload(
+        parsed.name.clone(),
+        parsed.instructions.clone(),
+        parsed.submission_type.clone(),
+    ) {
+        .Ok(value) => value,
+        .InvalidSettings => {
+            let details = data_null_details()
+            return assessment_failure(
+                "validation",
+                INVALID_SETTINGS_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    if parsed.dry_run {
+        let projected = match lh.role.project(payload) {
+            .Ok(value) => value,
+            .Err(message) => {
+                let details = data_null_details()
+                return assessment_failure(
+                    "validation",
+                    message,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+        }
+        let doc = obj()
+        doc.push("course_id", uintv(parsed.course_id))
+        doc.push("dry_run", boolv(true))
+        doc.push("operation", strv(CREATE_ASSIGNMENT_OPERATION))
+        doc.push("data", projected)
+        let value = doc.finish()
+        if parsed.json_output {
+            emit_out("${ok_envelope(value)}\n")
+        } else {
+            emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        let details = cancelled_details()
+        return assessment_failure(
+            "cancelled",
+            NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(details),
+        )
+    }
+    if !parsed.allow_real {
+        return assessment_failure(
+            "refused",
+            NEEDS_ASSIGNMENT_OPT_IN_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    assessment_failure(
+        "refused",
+        "Real assessment creation is not available yet.",
+        parsed.json_output,
+        .None,
+    )
 }

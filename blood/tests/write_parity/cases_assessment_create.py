@@ -1422,3 +1422,590 @@ def create_02_quiz_create_real_write(tc: Any) -> dict[str, Any]:
         "scenarios": 20,
         "checks": 4,
     }
+
+
+# ---------------------------------------------------------------------------
+# CREATE-03 — assignment create validation and dry-run projection
+# ---------------------------------------------------------------------------
+
+CREATE03_COURSE = 22985
+ASSIGNMENT_PROJECTED_KEYS = [
+    "Name",
+    "CategoryId",
+    "CustomInstructions",
+    "Availability",
+    "DueDate",
+    "IsHidden",
+    "Assessment",
+    "IsAnonymous",
+    "DropboxType",
+    "SubmissionType",
+    "CompletionType",
+    "GradeItemId",
+    "AllowOnlyUsersWithSpecialAccess",
+]
+
+
+def _assignment_create_argv(
+    tc: Any,
+    course: str,
+    *,
+    name: str | None = None,
+    instructions: str | None = None,
+    submission_type: str | None = None,
+    dry_run: bool = False,
+    json_output: bool = False,
+    yes: bool = False,
+    allow_real_native: bool = False,
+    equals: bool = False,
+    extra: tuple[str, ...] = (),
+) -> list[str]:
+    argv = (
+        ["instructor", "assignment", "create"]
+        if tc.is_native
+        else ["instructor", "assignment-create"]
+    )
+    argv.append(course)
+    if name is not None:
+        argv.extend([f"--name={name}"] if equals else ["--name", name])
+    if instructions is not None:
+        argv.extend(
+            [f"--instructions={instructions}"]
+            if equals
+            else ["--instructions", instructions]
+        )
+    if submission_type is not None:
+        argv.extend(
+            [f"--submission-type={submission_type}"]
+            if equals
+            else ["--submission-type", submission_type]
+        )
+    if yes:
+        argv.append("--yes")
+    if dry_run:
+        argv.append("--dry-run")
+    if tc.is_native and allow_real_native:
+        argv.append("--allow-real-assessment-create")
+    if json_output:
+        argv.append("--json")
+    argv.extend(extra)
+    return argv
+
+
+def _compact_display(value: str) -> str:
+    candidate = value.strip()
+    if (
+        not candidate
+        or len(candidate) > 65536
+        or not candidate.isprintable()
+        or candidate.startswith(("{", "["))
+    ):
+        return ""
+    return " ".join(candidate.split())
+
+
+def _expected_assignment_dry_run(
+    *,
+    course_id: int = CREATE03_COURSE,
+    name: str = "Practice",
+    instructions: str = "",
+    submission_type: str = "file",
+) -> dict[str, Any]:
+    return {
+        "course_id": course_id,
+        "dry_run": True,
+        "operation": "create-assignment",
+        "data": {
+            "Name": _compact_display(name),
+            "CategoryId": None,
+            "CustomInstructions": {
+                "Content": _compact_display(instructions),
+                "Type": "Text",
+            },
+            "Availability": None,
+            "DueDate": None,
+            "IsHidden": True,
+            "Assessment": None,
+            "IsAnonymous": False,
+            "DropboxType": 2,
+            "SubmissionType": 0 if submission_type == "file" else 1,
+            "CompletionType": 0,
+            "GradeItemId": None,
+            "AllowOnlyUsersWithSpecialAccess": False,
+        },
+    }
+
+
+@case(
+    "CREATE-03-assignment-create-dry-run",
+    "assignment create validation, dry-run projected hidden assignment and no side effects",
+    "CREATE-03",
+)
+def create_03_assignment_create_dry_run(tc: Any) -> dict[str, Any]:
+    failures: list[str] = []
+    config_before = tree_state(tc.config)
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _assert_clean(result: Any, label: str) -> None:
+        if result.requests:
+            raise AssertionError(
+                f"{label}: unexpected network requests: {len(result.requests)}"
+            )
+        after = tree_state(tc.config)
+        if after != config_before:
+            raise AssertionError(
+                f"{label}: config tree changed: {sorted(after)!r}"
+            )
+
+    def _assert_no_stderr(result: Any, label: str) -> None:
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:500]!r}"
+            )
+
+    def _assert_order(data: dict[str, Any], label: str) -> None:
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise AssertionError(f"{label}: dry-run data is not an object: {payload!r}")
+        if list(payload) != ASSIGNMENT_PROJECTED_KEYS:
+            raise AssertionError(
+                f"{label}: projected key order mismatch: {list(payload)!r}"
+            )
+
+    def _dry_run_json(
+        label: str,
+        expected: dict[str, Any],
+        **kwargs: Any,
+    ) -> None:
+        result = tc.run(_assignment_create_argv(tc, str(CREATE03_COURSE), **kwargs))
+        expect_exit(result, 0, label)
+        _assert_no_stderr(result, label)
+        data = parse_success(tc, result, label)
+        if data != expected:
+            raise AssertionError(
+                f"{label}: JSON document mismatch: {data!r} != {expected!r}"
+            )
+        _assert_order(data, label)
+        _assert_clean(result, label)
+
+    def _dry_run_human(
+        label: str,
+        expected: dict[str, Any],
+        course: str = str(CREATE03_COURSE),
+        **kwargs: Any,
+    ) -> None:
+        result = tc.run(_assignment_create_argv(tc, course, **kwargs))
+        expect_exit(result, 0, label)
+        _assert_no_stderr(result, label)
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(
+                f"{label}: human dry-run is not JSON: {exc}: {result.stdout[:500]!r}"
+            ) from None
+        if data != expected:
+            raise AssertionError(
+                f"{label}: human JSON mismatch: {data!r} != {expected!r}"
+            )
+        _assert_order(data, label)
+        _assert_clean(result, label)
+
+    def _validation_json(
+        label: str,
+        *,
+        forbidden: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        result = tc.run(_assignment_create_argv(tc, str(CREATE03_COURSE), **kwargs))
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            if set(doc) != {"ok", "error", "details"}:
+                raise AssertionError(
+                    f"{label}: native validation envelope keys mismatch: {sorted(doc)!r}"
+                )
+            if doc.get("ok") is not False:
+                raise AssertionError(f"{label}: native ok must be false: {doc!r}")
+            err = doc.get("error")
+            if not isinstance(err, dict) or set(err) != {"code", "message"}:
+                raise AssertionError(f"{label}: native error object mismatch: {err!r}")
+            if err.get("code") != "validation":
+                raise AssertionError(f"{label}: native code mismatch: {err!r}")
+            if err.get("message") != INVALID_SETTINGS:
+                raise AssertionError(f"{label}: native message mismatch: {err!r}")
+            if doc.get("details") != {"data": None}:
+                raise AssertionError(
+                    f"{label}: native details mismatch: {doc.get('details')!r}"
+                )
+        elif doc != {"data": None, "error": INVALID_SETTINGS}:
+            raise AssertionError(f"{label}: reference document mismatch: {doc!r}")
+        actual_err = canonical_message(stderr_error_line(result))
+        if actual_err != INVALID_SETTINGS:
+            raise AssertionError(
+                f"{label}: stderr message mismatch: {actual_err!r}"
+            )
+        if forbidden is not None and (
+            forbidden in result.stdout or forbidden in result.stderr
+        ):
+            raise AssertionError(f"{label}: rejected value leaked into output")
+        _assert_clean(result, label)
+
+    def _validation_human(label: str, **kwargs: Any) -> None:
+        result = tc.run(_assignment_create_argv(tc, str(CREATE03_COURSE), **kwargs))
+        expect_exit(result, 1, label)
+        if result.stdout != "":
+            raise AssertionError(
+                f"{label}: expected empty human stdout, got {result.stdout[:500]!r}"
+            )
+        actual_err = canonical_message(stderr_error_line(result))
+        if actual_err != INVALID_SETTINGS:
+            raise AssertionError(
+                f"{label}: human stderr mismatch: {actual_err!r}"
+            )
+        _assert_clean(result, label)
+
+    def _usage_failure(
+        label: str,
+        *,
+        json_mode: bool,
+        argv: list[str],
+        forbidden: str | None = None,
+    ) -> None:
+        result = tc.run(argv)
+        expect_exit(result, 1 if json_mode else 2, label)
+        if "Usage:" not in result.stderr or USAGE_MESSAGE not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing sanitized usage diagnostics: {result.stderr[:500]!r}"
+            )
+        if json_mode:
+            doc = parse_json_document(result.stdout)
+            if tc.is_native:
+                expected = {
+                    "ok": False,
+                    "error": {"code": "usage", "message": USAGE_MESSAGE},
+                }
+            else:
+                expected = {"error": USAGE_MESSAGE}
+            if doc != expected:
+                raise AssertionError(
+                    f"{label}: usage document mismatch: {doc!r} != {expected!r}"
+                )
+        elif result.stdout != "":
+            raise AssertionError(
+                f"{label}: expected empty human stdout, got {result.stdout[:500]!r}"
+            )
+        if forbidden is not None and (
+            forbidden in result.stdout or forbidden in result.stderr
+        ):
+            raise AssertionError(f"{label}: rejected value leaked into output")
+        _assert_clean(result, label)
+
+    def _help(label: str) -> None:
+        result = tc.run(
+            _assignment_create_argv(tc, str(CREATE03_COURSE), extra=("--help",))
+        )
+        expect_exit(result, 0, label)
+        _assert_no_stderr(result, label)
+        if "Usage:" not in result.stdout:
+            raise AssertionError(f"{label}: help lacks Usage line")
+        required = (
+            "--name",
+            "--instructions",
+            "--submission-type",
+            "--yes",
+            "--dry-run",
+            "--json",
+            "--help",
+        )
+        if tc.is_native:
+            required = (*required, "--allow-real-assessment-create")
+        for token in required:
+            if token not in result.stdout:
+                raise AssertionError(f"{label}: help lacks {token}")
+        _assert_clean(result, label)
+        if tc.is_native:
+            group = tc.run(["instructor", "assignment", "--help"])
+            expect_exit(group, 0, f"{label}-group")
+            _assert_no_stderr(group, f"{label}-group")
+            if "create" not in group.stdout or "submissions" not in group.stdout:
+                raise AssertionError(
+                    f"{label}-group: assignment group help lacks create/submissions"
+                )
+            _assert_clean(group, f"{label}-group")
+
+    _check(
+        "defaults-json",
+        lambda: _dry_run_json(
+            "defaults-json",
+            _expected_assignment_dry_run(),
+            name="Practice",
+            dry_run=True,
+            json_output=True,
+        ),
+    )
+    _check(
+        "text-instructions-equals-json",
+        lambda: _dry_run_json(
+            "text-instructions-equals-json",
+            _expected_assignment_dry_run(
+                name="Practice",
+                instructions="Write an answer",
+                submission_type="text",
+            ),
+            name="Practice",
+            instructions="Write an answer",
+            submission_type="text",
+            dry_run=True,
+            json_output=True,
+            yes=True,
+            allow_real_native=True,
+            equals=True,
+        ),
+    )
+    _check(
+        "human-spacing-normalization",
+        lambda: _dry_run_human(
+            "human-spacing-normalization",
+            _expected_assignment_dry_run(
+                name="Practice Quiz",
+                instructions="Write an answer",
+                submission_type="file",
+            ),
+            name="  Practice   Quiz  ",
+            instructions="  Write   an   answer  ",
+            submission_type="file",
+            dry_run=True,
+            yes=True,
+        ),
+    )
+    _check(
+        "name-max-256-json",
+        lambda: _dry_run_json(
+            "name-max-256-json",
+            _expected_assignment_dry_run(name="a" * 256),
+            name="a" * 256,
+            dry_run=True,
+            json_output=True,
+        ),
+    )
+    long_instructions = "b" * 65536
+    _check(
+        "instructions-max-65536-json",
+        lambda: _dry_run_json(
+            "instructions-max-65536-json",
+            _expected_assignment_dry_run(instructions=long_instructions),
+            name="Practice",
+            instructions=long_instructions,
+            dry_run=True,
+            json_output=True,
+        ),
+    )
+
+    _check(
+        "empty-name-json",
+        lambda: _validation_json(
+            "empty-name-json",
+            name="",
+            instructions="Keep",
+            dry_run=True,
+            json_output=True,
+        ),
+    )
+    _check(
+        "whitespace-name-human",
+        lambda: _validation_human(
+            "whitespace-name-human",
+            name="   ",
+            dry_run=True,
+        ),
+    )
+    long_name = "x" * 257
+    _check(
+        "name-over-256-json",
+        lambda: _validation_json(
+            "name-over-256-json",
+            forbidden=long_name,
+            name=long_name,
+            dry_run=True,
+            json_output=True,
+        ),
+    )
+    too_long_instructions = "z" * 65537
+    _check(
+        "instructions-over-65536-json",
+        lambda: _validation_json(
+            "instructions-over-65536-json",
+            forbidden=too_long_instructions,
+            name="Practice",
+            instructions=too_long_instructions,
+            dry_run=True,
+            json_output=True,
+        ),
+    )
+    _check(
+        "invalid-settings-before-real-gates",
+        lambda: _validation_json(
+            "invalid-settings-before-real-gates",
+            name="",
+            instructions="Keep",
+            yes=True,
+            json_output=True,
+            allow_real_native=True,
+        ),
+    )
+
+    _check(
+        "submission-type-invalid-json",
+        lambda: _usage_failure(
+            "submission-type-invalid-json",
+            json_mode=True,
+            argv=_assignment_create_argv(
+                tc,
+                str(CREATE03_COURSE),
+                name="Practice",
+                submission_type="bogus",
+                dry_run=True,
+                json_output=True,
+            ),
+            forbidden="bogus",
+        ),
+    )
+    _check(
+        "submission-type-invalid-human",
+        lambda: _usage_failure(
+            "submission-type-invalid-human",
+            json_mode=False,
+            argv=_assignment_create_argv(
+                tc,
+                str(CREATE03_COURSE),
+                name="Practice",
+                submission_type="markdown",
+                dry_run=True,
+            ),
+            forbidden="markdown",
+        ),
+    )
+    _check(
+        "submission-type-missing-value-json",
+        lambda: _usage_failure(
+            "submission-type-missing-value-json",
+            json_mode=True,
+            argv=_assignment_create_argv(
+                tc,
+                str(CREATE03_COURSE),
+                name="Practice",
+                dry_run=True,
+                json_output=True,
+                extra=("--submission-type",),
+            ),
+        ),
+    )
+    _check(
+        "invalid-submission-type-precedes-settings",
+        lambda: _usage_failure(
+            "invalid-submission-type-precedes-settings",
+            json_mode=True,
+            argv=_assignment_create_argv(
+                tc,
+                str(CREATE03_COURSE),
+                name="",
+                submission_type="bogus",
+                dry_run=True,
+                json_output=True,
+            ),
+            forbidden="bogus",
+        ),
+    )
+    _check(
+        "missing-name-human",
+        lambda: _usage_failure(
+            "missing-name-human",
+            json_mode=False,
+            argv=_assignment_create_argv(tc, str(CREATE03_COURSE), dry_run=True),
+        ),
+    )
+    _check(
+        "bad-course-json",
+        lambda: _usage_failure(
+            "bad-course-json",
+            json_mode=True,
+            argv=_assignment_create_argv(
+                tc,
+                "0",
+                name="Practice",
+                dry_run=True,
+                json_output=True,
+            ),
+        ),
+    )
+    _check(
+        "extra-positional-json",
+        lambda: _usage_failure(
+            "extra-positional-json",
+            json_mode=True,
+            argv=_assignment_create_argv(
+                tc,
+                str(CREATE03_COURSE),
+                name="Practice",
+                dry_run=True,
+                json_output=True,
+                extra=("extra",),
+            ),
+        ),
+    )
+    _check(
+        "json-option-with-value",
+        lambda: _usage_failure(
+            "json-option-with-value",
+            json_mode=True,
+            argv=(
+                [
+                    "instructor",
+                    "assignment",
+                    "create",
+                    str(CREATE03_COURSE),
+                    "--name",
+                    "Practice",
+                    "--dry-run",
+                    "--json=yes",
+                ]
+                if tc.is_native
+                else [
+                    "instructor",
+                    "assignment-create",
+                    str(CREATE03_COURSE),
+                    "--name",
+                    "Practice",
+                    "--dry-run",
+                    "--json=yes",
+                ]
+            ),
+            forbidden="yes",
+        ),
+    )
+    _check(
+        "unknown-option-json",
+        lambda: _usage_failure(
+            "unknown-option-json",
+            json_mode=True,
+            argv=_assignment_create_argv(
+                tc,
+                str(CREATE03_COURSE),
+                name="Practice",
+                dry_run=True,
+                json_output=True,
+                extra=("--layout=one-way",),
+            ),
+            forbidden="one-way",
+        ),
+    )
+    _check("help", lambda: _help("help"))
+
+    if failures:
+        raise AssertionError("CREATE-03 failed: " + " | ".join(failures))
+    return {"scenarios": 20}
