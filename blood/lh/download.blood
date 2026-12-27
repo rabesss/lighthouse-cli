@@ -3989,6 +3989,12 @@ priv fn render_multi_human(run: MultiCourseRun, dry_run: bool, include_assignmen
         emit_out("No downloadable files found.\n")
         return failed
     }
+    if is_sync {
+        let parts = "Synced ${run.course_name.clone()}: ${run.downloaded.len()} new"
+        parts = "${parts}, 0 updated, ${run.skipped.len()} skipped, 0 orphaned, ${run.errors.len()} errors"
+        emit_out("${parts}\n")
+        return failed
+    }
     let index: u64 = 0
     for entry in run.downloaded.clone() {
         index += 1
@@ -4624,8 +4630,8 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let option_error = download_option_error(
         has_course,
         opts.dry_run,
-        has_semester,
-        opts.also.len() > 0,
+        has_semester && !is_sync,
+        opts.also.len() > 0 && !is_sync,
         has_assignment,
         has_attachment,
     )
@@ -4643,6 +4649,14 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let root = match validate_output_root(raw_root) {
         .Ok(v) => v,
         .Err(msg) => return download_error(opts.json_output, msg, opts.course.clone(), is_sync),
+    }
+    if is_sync && has_course && (has_semester || opts.also.len() > 0) {
+        return download_error(
+            opts.json_output,
+            "--semester and --also are only supported when COURSE_ID is omitted",
+            opts.course.clone(),
+            is_sync,
+        )
     }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(v) => v,
