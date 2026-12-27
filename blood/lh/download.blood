@@ -3654,6 +3654,43 @@ priv fn pipeline_entry_value(entry: EntryRec) -> std.json.Value {
     o.finish()
 }
 
+priv fn text_less(a: str, b: str) -> bool {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < limit {
+        let left = a.byte(i)
+        let right = b.byte(i)
+        if left != right {
+            return left < right
+        }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+priv fn orphan_topic_id(raw: str) -> Option<str> {
+    let candidate = raw.trim().clone()
+    if candidate.is_empty() {
+        return .None
+    }
+    let nonzero = false
+    let i: u64 = 0
+    while i < candidate.len() {
+        let b = candidate.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        if b != '0' {
+            nonzero = true
+        }
+        i += 1
+    }
+    if !nonzero {
+        return .None
+    }
+    .Some(candidate)
+}
+
 priv fn manifest_orphan_entries(manifest: Manifest) -> Vec<EntryRec> {
     let entries = Vec.new<EntryRec>()
     for item in manifest.entries.clone() {
@@ -3672,7 +3709,33 @@ priv fn manifest_orphan_entries(manifest: Manifest) -> Vec<EntryRec> {
             kind: "file".clone(),
         })
     }
-    entries
+    let remaining = entries.clone()
+    let sorted = Vec.new<EntryRec>()
+    while remaining.len() > 0 {
+        let best: u64 = 0
+        let j: u64 = 1
+        while j < remaining.len() {
+            let candidate = remaining.get(j) ?? break
+            let current = remaining.get(best) ?? break
+            if text_less(candidate.topic_id.clone(), current.topic_id.clone()) {
+                best = j
+            }
+            j += 1
+        }
+        let chosen = remaining.get(best) ?? break
+        sorted.push(chosen.clone())
+        let next = Vec.new<EntryRec>()
+        let k: u64 = 0
+        while k < remaining.len() {
+            let item = remaining.get(k) ?? break
+            if k != best {
+                next.push(item.clone())
+            }
+            k += 1
+        }
+        remaining = next
+    }
+    sorted
 }
 
 priv fn sync_orphan_entries(manifest: Manifest, all_plans: Vec<DlTopicPlan>) -> Vec<EntryRec> {
@@ -3704,7 +3767,10 @@ priv fn sync_orphan_values(entries: Vec<EntryRec>) -> Vec<std.json.Value> {
     let values = Vec.new<std.json.Value>()
     for entry in entries {
         let o = std.json.object()
-        o.push("topic_id", jstr(entry.topic_id.clone()))
+        match orphan_topic_id(entry.topic_id.clone()) {
+            .Some(tid) => o.push("topic_id", jstr(tid)),
+            .None => o.push("topic_id", .Null),
+        }
         o.push("size", jint(entry.size))
         let kb = std.f64.round_ties_even((entry.size.to_f64() / 1024.0) * 10.0) / 10.0
         o.push("size_kb", std.json.Value.from_f64(kb))
