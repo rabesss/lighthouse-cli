@@ -2895,3 +2895,404 @@ def create_04_assignment_create_real_write(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("CREATE-04 failed: " + " | ".join(failures))
     return {"scenarios": 30}
+
+
+# ---------------------------------------------------------------------------
+# CREATE-05 — shared assessment write transport: CSRF bootstrap retries
+# ---------------------------------------------------------------------------
+
+def _assert_retried_post(
+    result: Any,
+    label: str,
+    *,
+    expected_payload: dict[str, Any],
+) -> None:
+    post = result.requests[-1]
+    request_headers = getattr(post, "headers", {})
+    if request_headers.get("content-type", "") != "application/json":
+        raise AssertionError(
+            f"{label}: unexpected POST Content-Type {request_headers.get('content-type', '')!r}"
+        )
+    if request_headers.get("x-csrf-token", "") != CSRF_TOKEN:
+        raise AssertionError(
+            f"{label}: POST carried wrong/missing X-Csrf-Token header"
+        )
+    try:
+        body = json.loads(post.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AssertionError(f"{label}: POST body is not JSON: {exc}") from None
+    if body != expected_payload or list(body) != list(expected_payload):
+        raise AssertionError(f"{label}: POST payload mismatch: {body!r}")
+
+
+@case(
+    "CREATE-05-assessment-write-csrf-bootstrap-retry",
+    "shared assessment write CSRF bootstrap retries 429/network before dispatch, bounded failure is retry-safe and POST is never replayed",
+    "CREATE-05",
+)
+def create_05_assessment_write_csrf_bootstrap_retry(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _assert_config_unchanged(label: str) -> None:
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{label}: config/session tree changed")
+
+    def _quiz_argv() -> list[str]:
+        return _quiz_create_argv(
+            tc,
+            str(CREATE02_COURSE),
+            name="Practice Quiz",
+            json_output=True,
+            yes=True,
+            allow_real_native=True,
+        )
+
+    def _assignment_argv() -> list[str]:
+        return _assignment_create_argv(
+            tc,
+            str(CREATE04_COURSE),
+            name="Practice Assignment",
+            instructions="Write an answer",
+            submission_type="text",
+            json_output=True,
+            yes=True,
+            allow_real_native=True,
+        )
+
+    def _assert_quiz_success(result: Any, label: str) -> None:
+        expect_exit(result, 0, label)
+        data = parse_success(tc, result, label)
+        if data != {"course_id": CREATE02_COURSE, "data": PROJECTED_QUIZ}:
+            raise AssertionError(f"{label}: quiz success document mismatch: {data!r}")
+        _assert_retried_post(
+            result, label, expected_payload=_expected_quiz_payload()
+        )
+        _assert_no_leaks(result, secrets, label)
+
+    def _assert_assignment_success(result: Any, label: str) -> None:
+        expect_exit(result, 0, label)
+        data = parse_success(tc, result, label)
+        expected = _projected_assignment_response(_assignment_response())
+        if data != {"course_id": CREATE04_COURSE, "data": expected}:
+            raise AssertionError(
+                f"{label}: assignment success document mismatch: {data!r}"
+            )
+        _assert_retried_post(
+            result,
+            label,
+            expected_payload=_expected_assignment_payload(),
+        )
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+        )
+
+    def _bootstrap_429_retry_quiz() -> None:
+        label = "quiz bootstrap 429 retry"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                return json_reply(
+                    {"Message": "slow down"}, status=429, headers={"Retry-After": "0"}
+                )
+            return _csrf_homepage()
+
+        install_routes(tc, _quiz_routes(home=home))
+        result = tc.run(_quiz_argv())
+        _assert_quiz_success(result, label)
+        assert_requests(
+            result,
+            [("GET", CSRF_HOME), ("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+            label,
+            cookies=cookies,
+        )
+        if len(calls) != 2:
+            raise AssertionError(f"{label}: expected 2 homepage attempts, got {len(calls)}")
+        _assert_no_leaks(result, secrets, label, forbidden=("slow down",))
+        _assert_config_unchanged(label)
+
+    def _bootstrap_429_retry_assignment() -> None:
+        label = "assignment bootstrap 429 retry"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                return json_reply(
+                    {"Message": "slow down"}, status=429, headers={"Retry-After": "0"}
+                )
+            return _csrf_homepage()
+
+        install_routes(tc, _assignment_routes(home=home))
+        result = tc.run(_assignment_argv())
+        _assert_assignment_success(result, label)
+        assert_requests(
+            result,
+            [("GET", CSRF_HOME), ("GET", CSRF_HOME), ("POST", ASSIGNMENT_ENDPOINT)],
+            label,
+            cookies=cookies,
+        )
+        if len(calls) != 2:
+            raise AssertionError(f"{label}: expected 2 homepage attempts, got {len(calls)}")
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=("slow down", CREATE04_HIDDEN_RESPONSE_MARKER),
+        )
+        _assert_config_unchanged(label)
+
+    def _bootstrap_drop_retry_quiz() -> None:
+        label = "quiz bootstrap dropped connection retry"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                raise DropConnection("synthetic dropped homepage connection")
+            return _csrf_homepage()
+
+        install_routes(tc, _quiz_routes(home=home))
+        with mute_fixture_errors(tc.fixture):
+            result = tc.run(_quiz_argv(), timeout=40.0)
+        _assert_quiz_success(result, label)
+        assert_requests(
+            result,
+            [("GET", CSRF_HOME), ("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+            label,
+            cookies=cookies,
+        )
+        if len(calls) != 2:
+            raise AssertionError(f"{label}: expected 2 homepage attempts, got {len(calls)}")
+        _assert_no_leaks(result, secrets, label)
+        _assert_config_unchanged(label)
+
+    def _bootstrap_429_exhaust_then_retry() -> None:
+        label = "bootstrap 429 exhausted"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) <= 4:
+                return json_reply(
+                    {"Message": "slow down"}, status=429, headers={"Retry-After": "0"}
+                )
+            return _csrf_homepage()
+
+        install_routes(tc, _quiz_routes(home=home))
+        failed = tc.run(_quiz_argv())
+        _assert_plain_failure(
+            tc,
+            failed,
+            label,
+            "Rate limited (HTTP 429).",
+            native_code="network",
+            native_details={"course_id": CREATE02_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE02_COURSE,
+                "data": None,
+                "error": "Rate limited (HTTP 429).",
+            },
+        )
+        assert_requests(
+            failed, [("GET", CSRF_HOME)] * 4, label, cookies=cookies
+        )
+        if len(calls) != 4:
+            raise AssertionError(f"{label}: expected 4 homepage attempts, got {len(calls)}")
+        _assert_no_leaks(failed, secrets, label, forbidden=("slow down",))
+
+        retry_label = "bootstrap 429 exhausted safe retry"
+        retried = tc.run(_quiz_argv())
+        _assert_quiz_success(retried, retry_label)
+        assert_requests(
+            retried,
+            [("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+            retry_label,
+            cookies=cookies,
+        )
+        if len(calls) != 5:
+            raise AssertionError(
+                f"{retry_label}: expected total 5 homepage attempts, got {len(calls)}"
+            )
+        _assert_no_leaks(retried, secrets, retry_label)
+        _assert_config_unchanged("bootstrap 429 exhausted")
+
+    def _bootstrap_502_then_retry() -> None:
+        label = "assignment bootstrap 502"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                return json_reply({"Message": "bad gateway"}, status=502)
+            return _csrf_homepage()
+
+        install_routes(tc, _assignment_routes(home=home))
+        failed = tc.run(_assignment_argv())
+        _assert_plain_failure(
+            tc,
+            failed,
+            label,
+            "Remote server error (HTTP 502).",
+            native_code="network",
+            native_details={"course_id": CREATE04_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE04_COURSE,
+                "data": None,
+                "error": "Remote server error (HTTP 502).",
+            },
+        )
+        assert_requests(
+            failed, [("GET", CSRF_HOME)], label, cookies=cookies
+        )
+        if len(calls) != 1:
+            raise AssertionError(
+                f"{label}: terminal 502 was retried ({len(calls)} attempts)"
+            )
+        _assert_no_leaks(failed, secrets, label, forbidden=("bad gateway",))
+
+        retry_label = "assignment bootstrap 502 safe retry"
+        retried = tc.run(_assignment_argv())
+        _assert_assignment_success(retried, retry_label)
+        assert_requests(
+            retried,
+            [("GET", CSRF_HOME), ("POST", ASSIGNMENT_ENDPOINT)],
+            retry_label,
+            cookies=cookies,
+        )
+        if len(calls) != 2:
+            raise AssertionError(
+                f"{retry_label}: expected total 2 homepage attempts, got {len(calls)}"
+            )
+        _assert_no_leaks(
+            retried,
+            secrets,
+            retry_label,
+            forbidden=(CREATE04_HIDDEN_RESPONSE_MARKER,),
+        )
+        _assert_config_unchanged("bootstrap 502")
+
+    def _bootstrap_parse_then_retry() -> None:
+        label = "bootstrap parse failure"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                return text_reply(
+                    "<html><body><div>localStorage.setItem('XSRF.Token', 'not-a-script')</div></body></html>",
+                    content_type="text/html; charset=utf-8",
+                )
+            return _csrf_homepage()
+
+        install_routes(tc, _quiz_routes(home=home))
+        failed = tc.run(_quiz_argv())
+        _assert_plain_failure(
+            tc,
+            failed,
+            label,
+            NETWORK_ERROR,
+            native_code="network",
+            native_details={"course_id": CREATE02_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE02_COURSE,
+                "data": None,
+                "error": NETWORK_ERROR,
+            },
+        )
+        assert_requests(failed, [("GET", CSRF_HOME)], label, cookies=cookies)
+        if len(calls) != 1:
+            raise AssertionError(
+                f"{label}: parse failure was retried ({len(calls)} attempts)"
+            )
+        _assert_no_leaks(failed, secrets, label)
+
+        retry_label = "bootstrap parse failure safe retry"
+        retried = tc.run(_quiz_argv())
+        _assert_quiz_success(retried, retry_label)
+        assert_requests(
+            retried,
+            [("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+            retry_label,
+            cookies=cookies,
+        )
+        _assert_no_leaks(retried, secrets, retry_label)
+        _assert_config_unchanged("bootstrap parse failure")
+
+    def _post_after_retried_bootstrap_not_replayed() -> None:
+        label = "post after retried bootstrap no replay"
+        calls: list[int] = []
+
+        def home(_request: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                return json_reply(
+                    {"Message": "slow down"}, status=429, headers={"Retry-After": "0"}
+                )
+            return _csrf_homepage()
+
+        install_routes(
+            tc,
+            _quiz_routes(
+                home=home,
+                post=json_reply({"Message": "secret upstream detail"}, status=502),
+            ),
+        )
+        result = tc.run(_quiz_argv())
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            WRITE_UNKNOWN,
+            native_code="unknown_outcome",
+            native_details={"course_id": CREATE02_COURSE, "data": None},
+            reference_doc={
+                "course_id": CREATE02_COURSE,
+                "data": None,
+                "error": WRITE_UNKNOWN,
+            },
+        )
+        assert_requests(
+            result,
+            [("GET", CSRF_HOME), ("GET", CSRF_HOME), ("POST", QUIZ_ENDPOINT)],
+            label,
+            cookies=cookies,
+        )
+        if len(calls) != 2:
+            raise AssertionError(f"{label}: expected 2 homepage attempts, got {len(calls)}")
+        _assert_no_leaks(
+            result,
+            secrets,
+            label,
+            forbidden=("slow down", "secret upstream detail"),
+        )
+        _assert_config_unchanged(label)
+
+    _check("bootstrap-429-retry-quiz", _bootstrap_429_retry_quiz)
+    _check("bootstrap-429-retry-assignment", _bootstrap_429_retry_assignment)
+    _check("bootstrap-drop-retry-quiz", _bootstrap_drop_retry_quiz)
+    _check("bootstrap-429-exhaust-then-retry", _bootstrap_429_exhaust_then_retry)
+    _check("bootstrap-502-then-retry", _bootstrap_502_then_retry)
+    _check("bootstrap-parse-then-retry", _bootstrap_parse_then_retry)
+    _check(
+        "post-after-retried-bootstrap-no-replay",
+        _post_after_retried_bootstrap_not_replayed,
+    )
+
+    assert_no_secrets_in_config(tc, secrets)
+    _assert_config_unchanged("final")
+    if failures:
+        raise AssertionError("CREATE-05 failed: " + " | ".join(failures))
+    return {"scenarios": 10}

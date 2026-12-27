@@ -790,52 +790,111 @@ priv fn load_session_for_write() -> SessionLoad needs {
     }
 }
 
-priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome needs { lh.native.Native } {
-    let origin = lh.transport.lighthouse_origin()
-    let response = lh.transport.http_get_binary(
-        lh.transport.clone_config(cfg),
-        origin,
-        CSRF_HOME_PATH.clone(),
-        cookie,
-        WRITE_TIMEOUT_MS,
-        CSRF_MAX_BYTES,
-    )
-    match response {
-        .Err(err) => {
-            let message = match err {
-                .BodyTooLarge => "Binary download exceeds the configured size limit.".clone(),
-                _ => NETWORK_ERROR_MESSAGE.clone(),
-            }
-            return .Err(write_failure("network".clone(), message))
-        },
-        .Ok(resp) => {
-            let status = resp.status
-            if status == 401 || status == 403 {
-                if status == 401 {
-                    return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
-                }
-                return .Err(write_failure("permission".clone(), http_status_message(status)))
-            }
-            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
-                let location = lh.api.header_value(resp.headers.clone(), "Location")
-                if login_redirect(location) {
-                    return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
-                }
-                return .Err(write_failure("network".clone(), UNEXPECTED_REDIRECT_MESSAGE.clone()))
-            }
-            if status < 200 || status >= 300 {
-                return .Err(write_failure(
-                    status_failure_code(status).clone(),
-                    http_status_message(status),
-                ))
-            }
-            let text = decode_utf8_lossy(resp.body)
-            match csrf_from_homepage_text(text) {
-                .Some(token) => .Ok(token),
-                .None => .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone())),
-            }
-        },
+priv fn parse_csrf_retry_after_seconds(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
     }
+    let parsed = std.num.parse_f64(trimmed.clone()) ?? return .None
+    if !std.f64.is_finite(parsed) || parsed < 0.0 {
+        return .None
+    }
+    if parsed > 60.0 {
+        return .Some(60.0)
+    }
+    .Some(parsed)
+}
+
+priv fn csrf_retry_delay_ms(attempt: u64, headers: str) -> u64 {
+    let raw = lh.api.header_value(headers, "Retry-After")
+    let server = parse_csrf_retry_after_seconds(raw)
+    if server is .Some(seconds) {
+        let scaled = seconds * 1000.0 + 0.5
+        return scaled.to_u64()
+    }
+    let fallback_secs: u64 = if attempt == 0 { 2 } else if attempt == 1 { 4 } else { 8 }
+    fallback_secs * 1000
+}
+
+priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome needs {
+    std.sys.Clock,
+    lh.native.Native,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let attempts: u64 = 0
+    while attempts < 4 {
+        let response = lh.transport.http_get_binary(
+            lh.transport.clone_config(cfg),
+            origin,
+            CSRF_HOME_PATH.clone(),
+            cookie.clone(),
+            WRITE_TIMEOUT_MS,
+            CSRF_MAX_BYTES,
+        )
+        match response {
+            .Err(err) => {
+                if err is .BodyTooLarge {
+                    return .Err(write_failure(
+                        "network".clone(),
+                        "Binary download exceeds the configured size limit.".clone(),
+                    ))
+                }
+                let attempt_index = attempts
+                attempts += 1
+                if attempts < 4 {
+                    let delay = csrf_retry_delay_ms(attempt_index, "".clone())
+                    if delay > 0 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    continue
+                }
+                return .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone()))
+            },
+            .Ok(resp) => {
+                let status = resp.status
+                if status == 429 {
+                    let attempt_index = attempts
+                    attempts += 1
+                    if attempts >= 4 {
+                        return .Err(write_failure(
+                            status_failure_code(status).clone(),
+                            http_status_message(status),
+                        ))
+                    }
+                    let delay = csrf_retry_delay_ms(attempt_index, resp.headers.clone())
+                    if delay > 0 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    continue
+                }
+                if status == 401 || status == 403 {
+                    if status == 401 {
+                        return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
+                    }
+                    return .Err(write_failure("permission".clone(), http_status_message(status)))
+                }
+                if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                    let location = lh.api.header_value(resp.headers.clone(), "Location")
+                    if login_redirect(location) {
+                        return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
+                    }
+                    return .Err(write_failure("network".clone(), UNEXPECTED_REDIRECT_MESSAGE.clone()))
+                }
+                if status < 200 || status >= 300 {
+                    return .Err(write_failure(
+                        status_failure_code(status).clone(),
+                        http_status_message(status),
+                    ))
+                }
+                let text = decode_utf8_lossy(resp.body)
+                match csrf_from_homepage_text(text) {
+                    .Some(token) => return .Ok(token),
+                    .None => return .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone())),
+                }
+            },
+        }
+    }
+    .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone()))
 }
 
 priv fn post_quiz_create(
