@@ -478,7 +478,7 @@ pub fn raw_size_limit_valid(limit: u64) -> bool {
     limit > 0 && limit <= 1073741824
 }
 
-fn raw_status_error(status: u64) -> str {
+pub fn raw_status_error(status: u64) -> str {
     if status == 400 { return "Bad Request (HTTP 400)." }
     if status == 404 { return "Not found (HTTP 404)." }
     if status == 409 { return "Conflict (HTTP 409)." }

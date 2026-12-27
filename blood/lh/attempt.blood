@@ -5319,16 +5319,13 @@ pub fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult n
         .Ok(resp) => {
             let status = resp.status
             if status == 200 || (status >= 200 && status < 300) {
-                let text = std.text.from_utf8_slice(resp.body) ?? return .Failure(
-                    "validation".clone(),
-                    "The signed-in account could not be verified.".clone(),
-                )
+                let text = std.text.from_utf8_lossy(resp.body)
                 let parsed = try {
                     std.json.Value.parse(text)?
                 } catch {
                     std.json.Bad { .. } => return .Failure(
-                        "validation".clone(),
-                        "The signed-in account could not be verified.".clone(),
+                        "network".clone(),
+                        "Network error (JSONDecodeError). Check your connection and try again.".clone(),
                     ),
                 }
                 if !parsed.is_object() {
@@ -5338,12 +5335,12 @@ pub fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult n
                     )
                 }
                 let identifier = parsed.get_view("Identifier") ?? return .Failure(
-                    "validation".clone(),
-                    "The signed-in account could not be verified.".clone(),
+                    "storage".clone(),
+                    "Command failed.".clone(),
                 )
                 let actor = lh.api.positive_id_value(identifier) ?? return .Failure(
-                    "validation".clone(),
-                    "The signed-in account could not be verified.".clone(),
+                    "storage".clone(),
+                    "Command failed.".clone(),
                 )
                 return .Ok(actor)
             }
@@ -5372,7 +5369,7 @@ pub fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult n
             if status == 404 {
                 return .Failure("not_found".clone(), "Not found (HTTP 404).".clone())
             }
-            .Failure("network".clone(), "HTTP error (HTTP ${status}).".clone())
+            .Failure("validation".clone(), lh.api.raw_status_error(status))
         },
     }
 }
@@ -7126,44 +7123,11 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             )
         },
     }
-    let who = match lh.api.get_value(mut api, WHOAMI_PATH) {
+    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
         .Ok(value) => value,
-        .Err(message) => {
-            return attempt_failure(
-                attempt_error_code(message.clone()),
-                message,
-                parsed.json_output,
-                .None,
-            )
+        .Failure(code, message) => {
+            return attempt_failure(code, message, parsed.json_output, .None)
         },
-    }
-    if !who.is_object() {
-        return attempt_failure(
-            "validation",
-            "The signed-in account could not be verified.",
-            parsed.json_output,
-            .None,
-        )
-    }
-    let identifier = who.get_view("Identifier") ?? return attempt_failure(
-        "validation",
-        "The signed-in account could not be verified.",
-        parsed.json_output,
-        .None,
-    )
-    let actor = identifier.as_u64() ?? return attempt_failure(
-        "validation",
-        "The signed-in account could not be verified.",
-        parsed.json_output,
-        .None,
-    )
-    if actor == 0 || actor >= 1000000000000000000 {
-        return attempt_failure(
-            "validation",
-            "The signed-in account could not be verified.",
-            parsed.json_output,
-            .None,
-        )
     }
     let same_actor = false
     match previous.clone() {
