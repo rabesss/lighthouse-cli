@@ -1423,7 +1423,8 @@ priv fn parse_digits_u64(text: str) -> Option<u64> {
         }
         i += 1
     }
-    std.num.parse_u64(text.clone())
+    let value = std.num.parse_u64(text.clone()) ?? return .None
+    .Some(value)
 }
 
 priv fn parse_hms(raw: str) -> Option<Hms> {
@@ -1789,7 +1790,7 @@ priv fn tz_from_data(data: Vec<u8>, unix_secs: i64) -> Option<LocalZone> {
        v2_time > data.len() || v2_type > data.len() || v2_char > data.len() {
         return .None
     }
-    let trans_size = if v2_isut > 0 { 8 } else { 4 }
+    let trans_size = 8
     let trans_start = second + 44
     let types_start = trans_start + v2_time * trans_size + v2_time
     let abbrev_start = types_start + v2_type * 6
@@ -1829,7 +1830,7 @@ priv fn parse_posix_name(text: str, start: u64) -> Option<PosixName> {
             return .None
         }
         let inner: view str = text[start + 1..i]
-        return .Some(PosixName { text: inner.clone(), next: i + 1 })
+        return .Some(PosixName { text: inner.to_owned(), next: i + 1 })
     }
     let i = start
     while i < text.len() {
@@ -1843,7 +1844,7 @@ priv fn parse_posix_name(text: str, start: u64) -> Option<PosixName> {
         return .None
     }
     let name: view str = text[start..i]
-    .Some(PosixName { text: name.clone(), next: i })
+    .Some(PosixName { text: name.to_owned(), next: i })
 }
 
 priv fn parse_posix_offset(text: str, start: u64) -> Option<PosixOffset> {
@@ -2042,8 +2043,8 @@ priv fn parse_posix_tz(footer: str, unix_secs: i64) -> Option<LocalZone> {
     if mut_pos >= footer.len() || footer.byte(mut_pos) != ',' {
         return .None
     }
-    let rules_text: view str = footer[mut_pos + 1..]
-    let parts = rules_text.clone().split(",")
+    let rules_text = footer[mut_pos + 1..].clone()
+    let parts = rules_text.split(",")
     if parts.len() != 2 {
         return .None
     }
@@ -4967,7 +4968,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Some(value) => value,
         .None => return attempt_failure("validation", SETTINGS_MESSAGE, parsed.json_output, .None),
     }
-    let body = match fetch_summary(
+    let fetched = match fetch_summary(
         lh.transport.clone_config(cfg.clone()),
         api.clone(),
         parsed.course_id,
@@ -4983,7 +4984,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             )
         },
     }
-    let summary = match parse_summary(body.clone(), parsed.course_id, parsed.quiz_id) {
+    let summary = match parse_summary(fetched.body.clone(), parsed.course_id, parsed.quiz_id) {
         .Ok(value) => value,
         .Invalid => {
             return attempt_failure(
@@ -5032,6 +5033,21 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             REFUSE_START_PASSWORD,
             parsed.json_output,
             .None,
+        )
+    }
+    if summary.opens_ticks is .Some(ticks) {
+        let info = build_not_open_info(ticks, fetched.server_time.clone())
+        let details = obj()
+        details.push("opens_at", strv(info.opens_at.clone()))
+        match info.seconds_until_open {
+            .Some(value) => details.push("seconds_until_open", uintv(value)),
+            .None => details.push("seconds_until_open", .Null),
+        }
+        return attempt_failure(
+            "refused",
+            info.message.clone(),
+            parsed.json_output,
+            .Some(details.finish()),
         )
     }
     if !(summary.can_start || summary.can_continue) {
@@ -5088,7 +5104,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         )
     }
-    let fields = match browser_form_summary(body, summary.clone(), protection) {
+    let fields = match browser_form_summary(fetched.body, summary.clone(), protection) {
         .Ok(value) => value,
         .Refused => return attempt_failure(
             "refused",
