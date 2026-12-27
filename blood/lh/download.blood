@@ -1766,6 +1766,13 @@ struct AssignmentFolderView {
     error_type: str
 }
 
+struct AssignmentPreflight {
+    ok: bool
+    error_message: str
+    error_type: str
+    folders: Vec<std.json.Value>
+}
+
 priv fn assignment_strict_id(value: std.json.Value) -> Option<u64> {
     if value.as_bool() is .Some(_) { return .None }
     if value.as_str() is .Some(_) { return .None }
@@ -1920,14 +1927,11 @@ priv fn disambiguate_attachment_filename(dir: str, filename: str) -> str needs {
     filename.clone()
 }
 
-priv fn download_assignments_for_course(
+priv fn assignment_selector_preflight(
     mut api: lh.api.Api,
     course_id: u64,
-    dest: str,
-    mut manifest: Manifest,
-    mut downloaded: Vec<AssignmentEntryRec>,
-    mut errors: Vec<AssignmentErrRec>,
-) needs {
+    assignment_id: u64,
+) -> AssignmentPreflight needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1938,16 +1942,84 @@ priv fn download_assignments_for_course(
     let folders = match lh.api.get_paged(mut api, folders_path, "Objects") {
         .Ok(value) => value,
         .Err(msg) => {
-            errors.push(AssignmentErrRec {
-                message: msg.clone(),
+            return AssignmentPreflight {
+                ok: false,
+                error_message: msg.clone(),
                 error_type: "assignment_list".clone(),
-                folder_id: .None,
-                file_id: .None,
-            })
-            return
+                folders: Vec.new<std.json.Value>(),
+            }
         },
     }
+    let found = false
+    for folder in folders.clone() {
+        if !folder.is_object() {
+            continue
+        }
+        let folder_id_opt: Option<u64> = if folder.get_view("Id") is .Some(value) {
+            assignment_strict_id(value.clone())
+        } else {
+            .None
+        }
+        if folder_id_opt is .Some(fid) {
+            if fid == assignment_id {
+                found = true
+            }
+        }
+    }
+    if !found {
+        return AssignmentPreflight {
+            ok: false,
+            error_message: "Requested assignment folder was not found.".clone(),
+            error_type: "assignment_not_found".clone(),
+            folders: Vec.new<std.json.Value>(),
+        }
+    }
+    AssignmentPreflight {
+        ok: true,
+        error_message: "".clone(),
+        error_type: "".clone(),
+        folders: folders,
+    }
+}
+
+priv fn download_assignments_for_course(
+    mut api: lh.api.Api,
+    course_id: u64,
+    dest: str,
+    mut manifest: Manifest,
+    mut downloaded: Vec<AssignmentEntryRec>,
+    mut errors: Vec<AssignmentErrRec>,
+    selected_id: u64,
+    has_selected: bool,
+    folder_snapshot: Vec<std.json.Value>,
+    has_snapshot: bool,
+) needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let folders = Vec.new<std.json.Value>()
+    if has_snapshot {
+        folders = folder_snapshot.clone()
+    } else {
+        let folders_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/"
+        match lh.api.get_paged(mut api, folders_path, "Objects") {
+            .Ok(value) => folders = value,
+            .Err(msg) => {
+                errors.push(AssignmentErrRec {
+                    message: msg.clone(),
+                    error_type: "assignment_list".clone(),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                return
+            },
+        }
+    }
     let seen = Vec.new<u64>()
+    let selected_visited = false
     for folder in folders {
         if !folder.is_object() {
             errors.push(AssignmentErrRec {
@@ -1977,6 +2049,12 @@ priv fn download_assignments_for_course(
         }
         if seen.contains(fid) {
             continue
+        }
+        if has_selected {
+            if fid != selected_id {
+                continue
+            }
+            selected_visited = true
         }
         let view = assignment_folder_view(mut api, course_id, fid, folder.clone())
         if !view.ok {
@@ -2162,6 +2240,14 @@ priv fn download_assignments_for_course(
                 size_kb: kb,
             })
         }
+    }
+    if has_selected && !selected_visited {
+        errors.push(AssignmentErrRec {
+            message: "Requested assignment folder was not found.".clone(),
+            error_type: "assignment_not_found".clone(),
+            folder_id: .None,
+            file_id: .None,
+        })
     }
 }
 
@@ -3439,6 +3525,57 @@ priv fn download_error(json_output: bool, raw_message: str, course_opt: Option<s
     1
 }
 
+priv fn download_option_error(
+    has_course: bool,
+    dry_run: bool,
+    has_semester: bool,
+    has_also: bool,
+    has_assignment: bool,
+    has_attachment: bool,
+) -> Option<str> {
+    if has_attachment && !has_assignment {
+        return .Some("--attachment requires --assignment".clone())
+    }
+    if (has_assignment || has_attachment) && !has_course {
+        return .Some("COURSE_ID is required when using --assignment or --attachment".clone())
+    }
+    if dry_run && has_assignment {
+        return .Some("--dry-run cannot be used with --assignment".clone())
+    }
+    if has_course && (has_semester || has_also) {
+        return .Some("--semester and --also are only supported when COURSE_ID is omitted".clone())
+    }
+    .None
+}
+
+priv fn render_assignment_selector_error(
+    org_id: u64,
+    error_message: str,
+    error_type: str,
+    json_output: bool,
+) -> u8 needs { std.sys.Stdio } {
+    let safe_message = user_error(error_message)
+    emit_err("Error: ${safe_message}")
+    if json_output {
+        let payload = std.json.object()
+        payload.push("course_id", jint(org_id))
+        payload.push("downloaded", jlist(Vec.new<std.json.Value>()))
+        payload.push("errors", jlist(Vec.new<std.json.Value>()))
+        payload.push("assignments_downloaded", jlist(Vec.new<std.json.Value>()))
+        let err = std.json.object()
+        if error_type == "assignment_list" || error_type == "assignment_data" || error_type == "assignment_not_found" {
+            err.push("type", jstr(error_type.clone()))
+        }
+        err.push("error", jstr(safe_message.clone()))
+        let errs = Vec.new<std.json.Value>()
+        errs.push(err.finish())
+        payload.push("assignment_errors", jlist(errs))
+        let details = std.json.encode(payload.finish())
+        emit_out("${fail_envelope_details(error_code(safe_message.clone()), safe_message, details)}\n")
+    }
+    1
+}
+
 priv fn run_success_json(
     course_id: u64,
     course_name: str,
@@ -3500,6 +3637,26 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Usage => return usage(args.clone(), path),
         .Ok(o) => o,
     }
+    let has_course = false
+    if opts.course is .Some(_) { has_course = true }
+    let has_semester = false
+    if opts.semester is .Some(_) { has_semester = true }
+    let has_assignment = false
+    if opts.assignment is .Some(_) { has_assignment = true }
+    let has_attachment = false
+    if opts.attachment is .Some(_) { has_attachment = true }
+    let option_error = download_option_error(
+        has_course,
+        opts.dry_run,
+        has_semester,
+        opts.also.len() > 0,
+        has_assignment,
+        has_attachment,
+    )
+    match option_error {
+        .Some(msg) => return download_error(opts.json_output, msg, opts.course.clone()),
+        .None => (),
+    }
     let raw_root = match opts.output_dir.clone() {
         .Some(v) => v,
         .None => {
@@ -3537,6 +3694,25 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok(v) => v,
         .Err(msg) => return run_error(opts.json_output, msg),
     }
+    let assignment_id: u64 = 0
+    if opts.assignment is .Some(value) { assignment_id = value }
+    let selected_assignment = has_assignment && !has_attachment
+    let preflight_folders = Vec.new<std.json.Value>()
+    let has_preflight_folders = false
+    if selected_assignment {
+        let preflight = assignment_selector_preflight(mut api, course_id, assignment_id)
+        if !preflight.ok {
+            return render_assignment_selector_error(
+                course_id,
+                preflight.error_message.clone(),
+                preflight.error_type.clone(),
+                opts.json_output,
+            )
+        }
+        preflight_folders = preflight.folders.clone()
+        has_preflight_folders = true
+    }
+    let run_assignments = opts.include_assignments || has_assignment
     let toc_path = "/d2l/api/le/1.93/${course_id}/content/toc"
     let toc = match lh.api.get_value(mut api, toc_path) {
         .Ok(v) => v,
@@ -3662,13 +3838,13 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         } else {
             emit_out("Would download ${total_planned} files to ${dest}/\n\n")
             emit_out(lines)
-            if opts.include_assignments {
+            if run_assignments {
                 emit_out("\n  (Assignment downloads not shown in dry-run)\n")
             }
         }
         return 0
     }
-    if plans.len() == 0 && !opts.include_assignments {
+    if plans.len() == 0 && !run_assignments {
         if opts.force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
             let fresh = Manifest { entries: Vec.new<MEntry>() }
             if !save_manifest(fresh, manifest_path.clone()) {
@@ -3812,7 +3988,8 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let a_downloaded = Vec.new<AssignmentEntryRec>()
     let a_errors = Vec.new<AssignmentErrRec>()
-    if opts.include_assignments {
+    if run_assignments {
+        let selected_id_for_phase = if selected_assignment { assignment_id } else { 0 }
         download_assignments_for_course(
             mut api,
             course_id,
@@ -3820,6 +3997,10 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             mut manifest,
             mut a_downloaded,
             mut a_errors,
+            selected_id_for_phase,
+            selected_assignment,
+            preflight_folders.clone(),
+            has_preflight_folders,
         )
     }
     if downloaded.len() > 0 || a_downloaded.len() > 0 {
@@ -3830,19 +4011,19 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let failed = errors.len() > 0 || a_errors.len() > 0
     let copied_errors = errors.clone()
     if opts.json_output {
-        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, opts.include_assignments, a_downloaded, a_errors)}\n")
+        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, run_assignments, a_downloaded, a_errors)}\n")
     } else {
-        if opts.include_assignments && a_downloaded.len() > 0 {
+        if run_assignments && a_downloaded.len() > 0 {
             emit_out("\nAssignments: ${a_downloaded.len()} attachment(s) downloaded\n")
         }
-        if opts.include_assignments {
+        if run_assignments {
             for aerr in a_errors.clone() {
                 emit_err("  FAILED assignment: ${user_error(aerr.message.clone())}")
             }
         }
         let success = downloaded.len()
         emit_out("\nDone: ${success}/${total} files downloaded to ${dest}\n")
-        if opts.include_assignments && a_errors.len() > 0 {
+        if run_assignments && a_errors.len() > 0 {
             emit_out("  ${a_errors.len()} assignment error(s)\n")
         }
     }
