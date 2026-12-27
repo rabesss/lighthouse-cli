@@ -927,7 +927,6 @@ priv fn read_hidden(prompt: str) -> HiddenRead needs {
     std.sys.Poll,
     std.sys.Signals,
 } {
-    hidden_write(prompt)
     let sigs = Vec.new<std.sys.Signal>()
     sigs.push(std.sys.Signal.Int)
     sigs.push(std.sys.Signal.Term)
@@ -951,6 +950,7 @@ priv fn read_hidden(prompt: str) -> HiddenRead needs {
             .Failed
         },
         .Some(watcher) => {
+            hidden_write(prompt)
             let outcome = read_hidden_loop(watcher, old_mode)
             let drained: Option<std.sys.Signal> = try {
                 std.sys.Signals.try_recv(watcher)?

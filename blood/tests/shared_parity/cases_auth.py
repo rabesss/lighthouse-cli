@@ -58,6 +58,7 @@ from .support import (
     request_json,
     run_grade_list,
     run_scripted_tty,
+    run_tty_delayed_hidden_prompt,
     seed_cookies,
     set_auth_step,
     set_auth_username,
@@ -142,6 +143,51 @@ def _assert_exact_text(actual: str, expected: str, label: str) -> None:
     if _canonical_text(actual) != _canonical_text(expected):
         raise AssertionError(
             f"{label}: output mismatch: actual={actual!r} expected={expected!r}"
+        )
+
+
+def _assert_redacted_exact_text(actual: str, expected: str, label: str) -> None:
+    if _canonical_text(actual) != _canonical_text(expected):
+        raise AssertionError(
+            f"{label}: output mismatch (actual_chars={len(actual)}, "
+            f"expected_chars={len(expected)})"
+        )
+
+
+def _assert_delayed_hidden_prompt(observation: Any, label: str) -> None:
+    if not observation.prompt_seen:
+        raise AssertionError(f"{label}: hidden prompt was not observed")
+    if observation.input_writes != 1:
+        raise AssertionError(
+            f"{label}: expected exactly one immediate input write, saw {observation.input_writes}"
+        )
+    if observation.prompt_occurrences != 1:
+        raise AssertionError(
+            f"{label}: expected one hidden prompt, saw {observation.prompt_occurrences}"
+        )
+    if observation.echo_disabled_at_prompt is not True:
+        raise AssertionError(
+            f"{label}: terminal ECHO was not disabled before input "
+            f"(echo_disabled={observation.echo_disabled_at_prompt!r})"
+        )
+    if not observation.delay_started or not observation.delay_completed:
+        raise AssertionError(
+            f"{label}: delayed terminal transition was not observed "
+            f"(started={observation.delay_started}, completed={observation.delay_completed})"
+        )
+    if not observation.delay_completed_before_prompt:
+        raise AssertionError(
+            f"{label}: hidden prompt appeared before the delayed terminal transition completed"
+        )
+    if observation.echo_output_bytes != 0:
+        raise AssertionError(
+            f"{label}: terminal echo output observed after hidden input "
+            f"(bytes={observation.echo_output_bytes})"
+        )
+    if observation.terminal_restored is not True:
+        raise AssertionError(
+            f"{label}: terminal mode was not restored after the hidden prompt "
+            f"(restored={observation.terminal_restored!r})"
         )
 
 
@@ -847,6 +893,111 @@ def totp_setup_hidden_tty_eof(tc: TargetCase) -> dict[str, Any]:
     assert_config_private(tc)
     assert_no_secrets_tree(tc, secrets)
     return {"requests": 0}
+
+
+@case(
+    "AUTH04-login-hidden-password-delayed-transition",
+    "interactive password prompt disables echo before accepting immediate input under a delayed flush transition",
+    "AUTH-04", "AUTH-11",
+)
+def login_hidden_password_delayed_transition(tc: TargetCase) -> dict[str, Any]:
+    flow = make_flow("S04D")
+    secrets = flow_secrets(flow, {"otp": SYNTH_OTP})
+    tc.fixture.reset(build_sso_scenario(flow))
+    label = "AUTH-04 delayed hidden password"
+    observation = run_tty_delayed_hidden_prompt(
+        tc,
+        [
+            "auth",
+            "login",
+            "--user",
+            flow.username,
+            "--mfa-method",
+            "app",
+            "--totp",
+            SYNTH_OTP,
+            "--json",
+        ],
+        prompt="Password: ",
+        response=f"{flow.password}\n",
+        extra_env=cleared_auth_env(tc),
+        timeout=8.0,
+    )
+    _assert_delayed_hidden_prompt(observation, label)
+    result = observation.result
+    _assert_clean_result(result, secrets, label)
+    _assert_success_json_login(tc, result, flow, label)
+    expected_stderr = (
+        "Password: \n"
+        + BANNER_HEADER
+        + f"{BANNER_TEXT_SMS}\n"
+        + f"{BANNER_APP_CODE} (selected)\n"
+        + f"{BANNER_APP_APPROVAL}\n"
+        + f"{BANNER_VOICE}\n"
+        + f"\n{HINT_APP_OTP}\n"
+    )
+    _assert_redacted_exact_text(result.stderr, expected_stderr, f"{label} stderr")
+    _assert_saved_session(tc, flow.cookies, label)
+    if (tc.config / "credentials.json").exists():
+        raise AssertionError(f"{label}: saved credentials unexpectedly")
+    assert_config_private(tc)
+    assert_no_secrets_tree(tc, secrets)
+    return {
+        "requests": len(result.requests),
+        "echo_disabled_at_prompt": observation.echo_disabled_at_prompt,
+        "echo_output_bytes": observation.echo_output_bytes,
+        "delay_completed_before_prompt": observation.delay_completed_before_prompt,
+        "terminal_restored": observation.terminal_restored,
+    }
+
+
+@case(
+    "AUTH14-totp-setup-hidden-tty-delayed-transition",
+    "totp setup secret prompt disables echo before accepting immediate input under a delayed flush transition",
+    "AUTH-14", "AUTH-11",
+)
+def totp_setup_hidden_tty_delayed_transition(tc: TargetCase) -> dict[str, Any]:
+    flow = setup_saved_credentials(tc, tag="S14D")
+    secrets = {
+        **flow_secrets(flow),
+        "secret": TEST_SECRET,
+        "passphrase": DEFAULT_PASSPHRASE,
+    }
+    tc.fixture.reset(lambda _request: text_reply("unexpected request", status=500))
+    label = "AUTH-14 delayed hidden secret"
+    observation = run_tty_delayed_hidden_prompt(
+        tc,
+        totp_args(tc, "setup"),
+        prompt="Secret: ",
+        response=f"{TEST_SECRET}\n",
+        extra_env=cleared_auth_env(tc),
+        timeout=8.0,
+    )
+    _assert_delayed_hidden_prompt(observation, label)
+    result = observation.result
+    expect_exit(result, 0, label)
+    _assert_clean_result(result, secrets, label)
+    _assert_redacted_exact_text(
+        result.stderr, SECRET_BANNER + "Secret: \n", f"{label} stderr"
+    )
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        if doc != {"ok": True, "data": {"configured": True}}:
+            raise AssertionError(f"{label}: native JSON shape mismatch")
+    elif doc != {"success": True, "configured": True}:
+        raise AssertionError(f"{label}: reference JSON shape mismatch")
+    if result.requests:
+        raise AssertionError(f"{label}: totp setup contacted the network")
+    _assert_authenticator_configured(tc, label)
+    assert_config_private(tc)
+    assert_no_secrets_tree(tc, secrets)
+    return {
+        "requests": 0,
+        "echo_disabled_at_prompt": observation.echo_disabled_at_prompt,
+        "echo_output_bytes": observation.echo_output_bytes,
+        "delay_completed_before_prompt": observation.delay_completed_before_prompt,
+        "terminal_restored": observation.terminal_restored,
+    }
 
 
 # ---------------------------------------------------------------------------

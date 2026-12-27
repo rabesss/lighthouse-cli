@@ -17,9 +17,11 @@ import json
 import os
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import termios
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -341,6 +343,235 @@ def run_scripted_tty(
         duration=elapsed,
         requests=requests,
         argv=args,
+    )
+
+
+@dataclass
+class DelayedTtyObservation:
+    """Sanitized telemetry for a hidden prompt under a delayed flush transition.
+
+    Raw PTY master output is counted and discarded, never retained or reported.
+    """
+
+    result: Result
+    prompt_seen: bool
+    echo_disabled_at_prompt: bool | None
+    delay_started: bool
+    delay_completed: bool
+    delay_completed_before_prompt: bool
+    echo_output_bytes: int
+    input_writes: int
+    prompt_occurrences: int
+    terminal_restored: bool | None
+
+
+def _compile_tty_delay_shim(tc: TargetCase) -> Path:
+    source = Path(__file__).with_name("tty_delay_shim.c")
+    if not source.is_file():
+        raise AssertionError("TTY delay shim source is missing")
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        raise AssertionError("TTY delay regression requires a C compiler (cc or gcc)")
+    output = tc.tmp / "lh-tty-delay-shim.so"
+    completed = subprocess.run(
+        [compiler, "-shared", "-fPIC", "-O2", "-o", str(output), str(source), "-ldl"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if completed.returncode != 0 or not output.is_file():
+        raise AssertionError(
+            f"TTY delay shim compile failed with status {completed.returncode}"
+        )
+    return output
+
+
+def _delay_trace_state(trace_path: Path) -> tuple[bool, bool]:
+    try:
+        lines = trace_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False, False
+    return "delay-start" in lines, "delay-end" in lines
+
+
+def run_tty_delayed_hidden_prompt(
+    tc: TargetCase,
+    args: list[str],
+    *,
+    prompt: str,
+    response: str | bytes,
+    extra_env: dict[str, str | None] | None = None,
+    passphrase: str | None = DEFAULT_PASSPHRASE,
+    timeout: float = 8.0,
+    delay_ms: int = 700,
+) -> DelayedTtyObservation:
+    """Run one hidden TTY prompt while delaying its first flush transition.
+
+    The PTY master echo is only counted, never kept or logged, so synthetic
+    secrets cannot leak through failure diagnostics.
+    """
+    payload = response.encode("utf-8") if isinstance(response, str) else response
+    prompt_bytes = prompt.encode("utf-8")
+    shim = _compile_tty_delay_shim(tc)
+    trace_path = tc.tmp / "lh-tty-delay-trace.log"
+    with contextlib.suppress(FileNotFoundError):
+        trace_path.unlink()
+    merged_extra: dict[str, str | None] = dict(extra_env or {})
+    merged_extra.update(
+        {
+            "LD_PRELOAD": str(shim),
+            "LH_TEST_TTY_DELAY_MS": str(delay_ms),
+            "LH_TEST_TTY_DELAY_TRACE": str(trace_path),
+        }
+    )
+    env = tc.build_env(passphrase=passphrase, extra_env=merged_extra)
+    argv = tc.command(args)
+    master_fd, slave_fd = pty.openpty()
+    try:
+        initial_termios = termios.tcgetattr(master_fd)
+    except (OSError, termios.error):
+        initial_termios = None
+    mark = tc.fixture.state.snapshot()
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        argv,
+        stdin=slave_fd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(tc.cwd),
+        env=env,
+        start_new_session=True,
+    )
+    os.close(slave_fd)
+    stdout_fd = proc.stdout.fileno() if proc.stdout is not None else -1
+    stderr_fd = proc.stderr.fileno() if proc.stderr is not None else -1
+    for fd in (master_fd, stdout_fd, stderr_fd):
+        if fd >= 0:
+            os.set_blocking(fd, False)
+    stdout = bytearray()
+    stderr = bytearray()
+    active = {fd for fd in (master_fd, stdout_fd, stderr_fd) if fd >= 0}
+    echo_output_bytes = 0
+    prompt_seen = False
+    echo_disabled_at_prompt: bool | None = None
+    delay_completed_before_prompt = False
+    input_writes = 0
+    terminal_restored: bool | None = None
+
+    def _read_fd(fd: int) -> None:
+        nonlocal echo_output_bytes
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        if not chunk:
+            active.discard(fd)
+            return
+        if fd == stdout_fd:
+            stdout.extend(chunk)
+        elif fd == stderr_fd:
+            stderr.extend(chunk)
+        elif fd == master_fd:
+            # Count and discard terminal echo; never retain raw PTY bytes.
+            echo_output_bytes += len(chunk)
+
+    def _send_response() -> None:
+        nonlocal input_writes
+        with contextlib.suppress(OSError):
+            os.write(master_fd, payload)
+        input_writes += 1
+
+    try:
+        while True:
+            if not prompt_seen and prompt_bytes in bytes(stderr):
+                prompt_seen = True
+                try:
+                    attrs = termios.tcgetattr(master_fd)
+                    echo_disabled_at_prompt = not bool(attrs[3] & termios.ECHO)
+                except (OSError, termios.error):
+                    echo_disabled_at_prompt = None
+                _, delay_completed_before_prompt = _delay_trace_state(trace_path)
+                _send_response()
+
+            if proc.poll() is not None:
+                deadline = time.monotonic() + 0.25
+                while time.monotonic() < deadline and active:
+                    readable, _, _ = select.select(list(active), [], [], 0.02)
+                    if not readable:
+                        break
+                    for fd in readable:
+                        _read_fd(fd)
+                if initial_termios is not None:
+                    try:
+                        terminal_restored = termios.tcgetattr(master_fd) == initial_termios
+                    except (OSError, termios.error):
+                        terminal_restored = None
+                if not prompt_seen and prompt_bytes in bytes(stderr):
+                    prompt_seen = True
+                    _, delay_completed_before_prompt = _delay_trace_state(trace_path)
+                break
+
+            elapsed = time.monotonic() - started
+            if elapsed > timeout:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2)
+                delay_started, delay_completed = _delay_trace_state(trace_path)
+                raise AssertionError(
+                    f"CLI TTY prompt timed out after {timeout:.0f}s: {' '.join(args[:3])} "
+                    f"(prompt_seen={prompt_seen}, "
+                    f"echo_disabled_at_prompt={echo_disabled_at_prompt}, "
+                    f"delay_started={delay_started}, delay_completed={delay_completed}, "
+                    f"delay_completed_before_prompt={delay_completed_before_prompt}, "
+                    f"echo_output_bytes={echo_output_bytes}, input_writes={input_writes})"
+                )
+
+            if active:
+                readable, _, _ = select.select(list(active), [], [], 0.005)
+                for fd in readable:
+                    _read_fd(fd)
+            else:
+                time.sleep(0.005)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(master_fd)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+
+    delay_started, delay_completed = _delay_trace_state(trace_path)
+    elapsed = time.monotonic() - started
+    requests = tc.fixture.state.since(mark)
+    result = Result(
+        target=tc.kind,
+        exit_code=proc.returncode if proc.returncode is not None else -1,
+        stdout=stdout.decode("utf-8", errors="replace"),
+        stderr=stderr.decode("utf-8", errors="replace"),
+        duration=elapsed,
+        requests=requests,
+        argv=args,
+    )
+    return DelayedTtyObservation(
+        result=result,
+        prompt_seen=prompt_seen,
+        echo_disabled_at_prompt=echo_disabled_at_prompt,
+        delay_started=delay_started,
+        delay_completed=delay_completed,
+        delay_completed_before_prompt=delay_completed_before_prompt,
+        echo_output_bytes=echo_output_bytes,
+        input_writes=input_writes,
+        prompt_occurrences=bytes(stderr).count(prompt_bytes),
+        terminal_restored=terminal_restored,
     )
 
 
