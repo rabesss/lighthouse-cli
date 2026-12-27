@@ -900,6 +900,10 @@ priv fn unsafe_path_text(raw: str) -> bool {
     always.push("sessiontoken".clone())
     always.push("sessionid".clone())
     always.push("d2lsession".clone())
+    always.push("d2lsessionval".clone())
+    always.push("d2lsamesitecanary".clone())
+    always.push("d2lsamesitecanarya".clone())
+    always.push("d2lsamesitecanaryb".clone())
     always.push("d2lsecuresession".clone())
     always.push("samesitecanary".clone())
     always.push("apicanary".clone())
@@ -1576,6 +1580,7 @@ priv fn file_sha_matches(path: str, expected_size: u64, expected_sha: str) -> bo
 struct DlTopicPlan {
     topic_id: u64
     title: str
+    path_name: str
     type_name: str
     last_modified: str
     module_path: str
@@ -1592,8 +1597,14 @@ priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopic
         if !item.is_object() {
             continue
         }
-        let title = if item.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
-        let next_prefix = if prefix.is_empty() { title.clone() } else { "${prefix}/${title}" }
+        let raw_title = if item.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let safe_title = lh.display.safe_display_text_str(raw_title.clone(), "".clone(), 256)
+        let module_component = if !raw_title.is_empty() && safe_title.is_empty() {
+            "Module".clone()
+        } else {
+            lh.display.sanitize_filename(safe_title.clone())
+        }
+        let next_prefix = if prefix.is_empty() { module_component.clone() } else { "${prefix}/${module_component}" }
         let children_opt = item.get_view("Modules")
         if children_opt is .Some(children) {
             if children.is_array() && children.len() > 0 {
@@ -1623,12 +1634,20 @@ priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopic
                     if !has_id {
                         continue
                     }
-                    let ttitle = if t.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let raw_ttitle = if t.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let ttitle = lh.display.safe_display_text_str(raw_ttitle.clone(), "".clone(), 256)
+                    let path_name_raw = lh.display.sanitize_filename(ttitle.clone())
+                    let tpath_name = if !raw_ttitle.is_empty() && ttitle.is_empty() {
+                        "Topic".clone()
+                    } else {
+                        path_name_raw
+                    }
                     let ttype = if t.get_view("TypeIdentifier") is .Some(v) { v.as_str() ?? "" } else { "" }
                     let tlm = if t.get_view("LastModifiedDate") is .Some(v) { v.as_str() ?? "" } else { "" }
                     out.push(DlTopicPlan {
                         topic_id: tid,
                         title: ttitle,
+                        path_name: tpath_name,
                         type_name: ttype,
                         last_modified: tlm,
                         module_path: next_prefix.clone(),
@@ -1939,6 +1958,30 @@ priv fn run_error(json_output: bool, raw_message: str) -> u8 needs { std.sys.Std
     1
 }
 
+priv fn download_error(json_output: bool, raw_message: str, course_opt: Option<str>) -> u8 needs { std.sys.Stdio } {
+    let msg = user_error(raw_message)
+    emit_err("Error: ${msg}")
+    if json_output {
+        let payload = std.json.object()
+        if course_opt is .Some(value) {
+            if parse_positive_u64(value) is .Some(cid) {
+                payload.push("course_id", jint(cid))
+            } else {
+                payload.push("course_id", .Null)
+            }
+        } else {
+            payload.push("course_id", .Null)
+        }
+        let no_downloads = Vec.new<std.json.Value>()
+        payload.push("downloaded", jlist(no_downloads))
+        let no_errors = Vec.new<std.json.Value>()
+        payload.push("errors", jlist(no_errors))
+        let details = std.json.encode(payload.finish())
+        emit_out("${fail_envelope_details(error_code(msg.clone()), msg, details)}\n")
+    }
+    1
+}
+
 priv fn run_success_json(course_id: u64, course_name: str, dest: str, manifest_path: str, downloaded: Vec<EntryRec>, errors: Vec<ErrRec>) -> str {
     let data = std.json.object()
     data.push("course_id", jint(course_id))
@@ -1986,6 +2029,17 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Usage => return usage(args.clone(), path),
         .Ok(o) => o,
     }
+    let raw_root = match opts.output_dir.clone() {
+        .Some(v) => v,
+        .None => {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ".".clone()
+            "${home}/Downloads/lh"
+        },
+    }
+    let root = match validate_output_root(raw_root) {
+        .Ok(v) => v,
+        .Err(msg) => return download_error(opts.json_output, msg, opts.course.clone()),
+    }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(v) => v,
         .Err(msg) => return run_error(opts.json_output, msg),
@@ -2011,7 +2065,8 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let found_course = false
     for c in courses {
         if c.id == course_id {
-            course_name = if !c.name.is_empty() { c.name.clone() } else { c.raw_name.clone() }
+            let candidate = if !c.name.is_empty() { c.name.clone() } else { c.raw_name.clone() }
+            course_name = lh.display.safe_display_text_str(candidate, "Course-${course_id}".clone(), 512)
             found_course = true
             break
         }
@@ -2047,18 +2102,11 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             plans.push(plan.clone())
         }
     }
-    let raw_root = match opts.output_dir.clone() {
-        .Some(v) => v,
-        .None => {
-            let home = std.sys.Env.var_non_empty("HOME") ?? ".".clone()
-            "${home}/Downloads/lh"
-        },
-    }
-    let root = match validate_output_root(raw_root) {
-        .Ok(v) => v,
-        .Err(msg) => return run_error(opts.json_output, msg),
-    }
-    let folder_name = "${course_name}-${course_id}"
+    let folder_suffix = "-${course_id}"
+    let folder_base = lh.display.sanitize_filename(course_name.clone())
+    let folder_budget = if folder_suffix.len() < 255 { 255 - folder_suffix.len() } else { 0 }
+    let folder_fitted = lh.display.fit_filename(folder_base, folder_budget)
+    let folder_name = "${folder_fitted}${folder_suffix}"
     let dest = std.path.normalize("${root}/${folder_name}")
     let manifest_path = "${dest}/.lh-manifest.json"
     if validate_course_destination(root.clone(), dest.clone()) is .Some(msg) {
@@ -2084,7 +2132,25 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             }
             return 1
         }
-        return run_error(opts.json_output, msg)
+        if opts.json_output {
+            let err_msg = user_error(msg.clone())
+            let data = std.json.object()
+            data.push("course_id", jint(course_id))
+            data.push("course_name", jstr(course_name.clone()))
+            data.push("folder", jstr(dest.clone()))
+            data.push("manifest", jstr(manifest_path.clone()))
+            let no_downloaded = Vec.new<std.json.Value>()
+            data.push("downloaded", jlist(no_downloaded))
+            let errs = Vec.new<std.json.Value>()
+            let err = std.json.object()
+            err.push("error", jstr(err_msg))
+            errs.push(err.finish())
+            data.push("errors", jlist(errs))
+            emit_out("${ok_envelope(std.json.encode(data.finish()))}\n")
+            return 1
+        }
+        emit_err("Error: ${user_error(msg)}")
+        return 1
     }
     if opts.dry_run {
         let total_planned = plans.len()
@@ -2093,9 +2159,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         for plan in plans {
             if opts.json_output {
                 let rel = if plan.module_path.is_empty() {
-                    plan.title.clone()
+                    plan.path_name.clone()
                 } else {
-                    "${plan.module_path}/${plan.title}"
+                    "${plan.module_path}/${plan.path_name}"
                 }
                 let o = std.json.object()
                 o.push("topic_id", jint(plan.topic_id))

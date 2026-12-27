@@ -562,3 +562,16 @@ output precedes empty-selection handling; download human output includes the
 blank line before the final `Done:` line. DL-01..DL-04 pass the differential on
 fixture sha256
 `e6f920f41befa6ad741c451fb37b7eff06c080099962f81bb27a9222d1ed998b`.
+
+## DL-05 output-root and destination validation
+
+Output-root validation now runs before opening the client or issuing any TOC or
+enrollment request; failures emit the reference-shaped error payload
+(`course_id`, empty `downloaded`/`errors`) under the native D-06 `details`
+envelope with an `Error:` stderr line. Course names are bounded/collapsed,
+folders use sanitized fitted names with the course-ID suffix, and TOC module
+and topic path components pass safe-label plus filename sanitization. Course
+destination and manifest symlink/containment failures return the command-shaped
+JSON object with empty downloads and exit 1. DL-01..DL-05 pass the differential
+on fixture sha256
+`a60f7c7e812e714326341ce2d5f372b7706c9eb84e2a7333fb531bab7dbdbf85`.
