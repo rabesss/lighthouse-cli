@@ -416,6 +416,45 @@ def _install_attempt_flow(
     }
 
 
+def _expected_start_data(
+    *, page: int, question_id: int, number: int, resumed: bool
+) -> dict[str, Any]:
+    return {
+        "mode": "learner",
+        "course_id": 10,
+        "quiz_id": 20,
+        "attempt_id": 30,
+        "page": page,
+        "questions": [
+            {
+                "question_id": question_id,
+                "number": number,
+                "text": "Pick the right answer.",
+                "kind": "single-choice",
+                "supported": True,
+                "choices": [
+                    {"choice_id": "o1", "text": "Answer o1"},
+                    {"choice_id": "o2", "text": "Answer o2"},
+                ],
+                "selected_choice_ids": [],
+                "blanks": [],
+                "images": [],
+                "saved": False,
+            }
+        ],
+        "has_next_control": False,
+        "has_previous_control": False,
+        "resumed": resumed,
+        "quiz": {
+            "name": "Week 3",
+            "forward_only": False,
+            "attempts_allowed": 2,
+            "time_limit_minutes": None,
+        },
+        "timer": None,
+    }
+
+
 def _decrypt_cursor(
     tc: Any, path: Any, *, passphrase: str = DEFAULT_PASSPHRASE
 ) -> dict[str, Any]:
@@ -864,6 +903,137 @@ def att_01_attempt_start_continue(tc: Any) -> dict[str, Any]:
         "resumed": data["resumed"],
         "tab_id": state["tab_id"],
     }
+
+
+@case(
+    "ATT-01-attempt-start-fresh-human",
+    "learner attempt start prints the fresh attempt result as pretty JSON in human mode",
+    "ATT-01",
+)
+def att_01_attempt_start_fresh_human(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    result = tc.run(start_argv(tc, yes=True, json_output=False, allow_real_native=True))
+    expect_exit(result, 0, "fresh-human")
+    if result.stderr != "":
+        raise AssertionError(f"fresh-human: unexpected stderr: {result.stderr[:500]!r}")
+    expected = _expected_start_data(page=1, question_id=101, number=1, resumed=False)
+    expected_stdout = json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+    if result.stdout != expected_stdout:
+        raise AssertionError(
+            f"fresh-human: stdout mismatch: {result.stdout[:2000]!r}"
+        )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", POST_SUMMARY),
+            ("GET", START_OUTER),
+            ("GET", START_INNER),
+            ("GET", START_PROCESS),
+            ("GET", ATTEMPT_FRAME),
+            ("GET", TIMER_ROUTE),
+            ("GET", PAGE_ROUTE),
+        ],
+        "fresh-human",
+        cookies=cookies,
+    )
+    _check_fresh_cursor(tc, cookies, secrets, tag="fresh-human")
+    return {"attempt_id": 30, "page": 1, "stdout_bytes": len(result.stdout)}
+
+
+@case(
+    "ATT-01-attempt-start-continue-human",
+    "learner attempt start prints the continued attempt result as pretty JSON in human mode",
+    "ATT-01",
+)
+def att_01_attempt_start_continue_human(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(first, 0, "continue-human-setup")
+    _check_fresh_cursor(tc, cookies, secrets, tag="continue-human-setup")
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    paths = _install_attempt_flow(
+        tc,
+        continue_summary,
+        page=2,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=None,
+    )
+    result = tc.run(start_argv(tc, yes=True, json_output=False, allow_real_native=True))
+    expect_exit(result, 0, "continue-human")
+    if result.stderr != "":
+        raise AssertionError(f"continue-human: unexpected stderr: {result.stderr[:500]!r}")
+    expected = _expected_start_data(page=2, question_id=103, number=2, resumed=True)
+    expected_stdout = json.dumps(expected, indent=2, ensure_ascii=False) + "\n"
+    if result.stdout != expected_stdout:
+        raise AssertionError(
+            f"continue-human: stdout mismatch: {result.stdout[:2000]!r}"
+        )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        "continue-human",
+        cookies=cookies,
+    )
+    expected_cursor = {
+        "version": 1,
+        "origin": ORIGIN,
+        "mode": "learner",
+        "actor_id": 4242,
+        "course_id": 10,
+        "quiz_id": 20,
+        "status": "active",
+        "operation": None,
+        "attempt_id": 30,
+        "page": 2,
+        "timer": None,
+        "forward_only": False,
+        "tab_id": TAB_ID,
+        "frame_page": 2,
+        "show_incorrect_only": "true",
+        "page_state": None,
+    }
+    state = _decrypt_cursor(tc, tc.config / "learner-10-20.json")
+    if state != expected_cursor:
+        raise AssertionError(
+            f"continue-human: cursor state mismatch: {state!r} != {expected_cursor!r}"
+        )
+    return {"attempt_id": 30, "page": 2, "stdout_bytes": len(result.stdout)}
 
 
 @case(

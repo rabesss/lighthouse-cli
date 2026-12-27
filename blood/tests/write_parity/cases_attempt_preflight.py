@@ -1,6 +1,8 @@
 """Differential cases for ATT-01 attempt-start negative eligibility preflights."""
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
 import math
 import time
@@ -48,6 +50,9 @@ REFUSE_START_PROCESSING = (
 )
 REFUSE_START_PASSWORD = "This quiz needs a password, which the CLI does not support."
 REFUSE_START_ROLE = "Brightspace does not let an impersonated role take a quiz."
+REFUSE_START_UNAVAILABLE = (
+    "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
+)
 _UNIX_EPOCH_TICKS = 621_355_968_000_000_000
 
 
@@ -574,6 +579,21 @@ def _countdown_ticks(opens_at: int) -> int:
     return _UNIX_EPOCH_TICKS + opens_at * 10_000_000
 
 
+@contextlib.contextmanager
+def _without_date_header():
+    original = http.server.BaseHTTPRequestHandler.send_response
+
+    def send_response(self: Any, code: int, message: str | None = None) -> None:
+        self.send_response_only(code, message)
+        self.send_header("Server", self.version_string())
+
+    http.server.BaseHTTPRequestHandler.send_response = send_response
+    try:
+        yield
+    finally:
+        http.server.BaseHTTPRequestHandler.send_response = original
+
+
 @case(
     "ATT-01-attempt-start-not-open",
     "learner attempt start before quiz opens reports opens_at UTC and relative/local representation without writes",
@@ -707,3 +727,392 @@ def att_01_attempt_start_not_open(tc: Any) -> dict[str, Any]:
             "message": expected_message,
         }
     return {"not_open": results}
+
+
+@case(
+    "ATT-01-attempt-start-not-open-human",
+    "learner attempt start before quiz opens prints the opening message to stderr in human mode without writes",
+    "ATT-01",
+)
+def att_01_attempt_start_not_open_human(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    zone = "Asia/Kolkata"
+    fixed_opens_at = int(
+        datetime(2030, 5, 6, 7, 8, 9, tzinfo=timezone.utc).timestamp()
+    )
+    now_base = int(time.time())
+    scenarios: list[tuple[str, int, bool]] = [
+        ("fixed-utc-local-date", fixed_opens_at, False),
+        ("relative-minutes", now_base + 190, True),
+        ("relative-seconds", now_base + 35, True),
+    ]
+    results: dict[str, Any] = {}
+    for name, opens_at, expect_relative in scenarios:
+        label = f"not-open-human-{name}"
+        countdown = f"\tStartCountdown({_countdown_ticks(opens_at)});"
+        summary = _summary_page(
+            start="true",
+            resume="false",
+            button="Start Quiz!",
+            disabled=True,
+            countdown=countdown,
+        )
+        install_routes(tc, _routes(summary))
+        before_state = _state_without_locks(tc.config)
+        before_time = time.time()
+        result = tc.run(_start_argv(tc, json_output=False), extra_env={"TZ": zone})
+        after_time = time.time()
+        expect_exit(result, 1, label)
+        if result.stdout != "":
+            raise AssertionError(
+                f"{label}: expected empty stdout, got {result.stdout[:500]!r}"
+            )
+        allowed_seconds = {
+            max(0, math.ceil(opens_at - second))
+            for second in range(int(before_time), int(after_time) + 1)
+        }
+        allowed_stderr = {
+            f"{_not_open_message(opens_at, seconds, zone)}\n"
+            for seconds in allowed_seconds
+        }
+        if result.stderr not in allowed_stderr:
+            raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+        message = result.stderr[:-1]
+        if expect_relative != (" (in " in message):
+            raise AssertionError(
+                f"{label}: relative suffix mismatch in {message!r}"
+            )
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+            label,
+            cookies=cookies,
+        )
+        if any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{label}: unexpected non-GET request")
+        if (tc.config / "learner-10-20.json").exists():
+            raise AssertionError(f"{label}: learner cursor was created")
+        after_state = _state_without_locks(tc.config)
+        if after_state != before_state:
+            raise AssertionError(
+                f"{label}: config changed: {sorted(after_state)!r} != {sorted(before_state)!r}"
+            )
+        assert_no_secrets_in_result(result, secrets, label)
+        results[name] = {"message": message}
+    return {"not_open_human": results}
+
+
+@case(
+    "ATT-01-attempt-start-not-open-countdown",
+    "learner attempt start validates summary countdowns and not-open refusal precedence without writes",
+    "ATT-01",
+)
+def att_01_attempt_start_not_open_countdown(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    zone = "Asia/Kolkata"
+    fixed_opens_at = int(
+        datetime(2030, 5, 6, 7, 8, 9, tzinfo=timezone.utc).timestamp()
+    )
+    fixed_ticks = _countdown_ticks(fixed_opens_at)
+    other_ticks = _countdown_ticks(fixed_opens_at + 86400)
+    old_ticks = _countdown_ticks(
+        int(datetime(1999, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp())
+    )
+    new_ticks = _countdown_ticks(
+        int(datetime(3000, 1, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+    )
+    scenarios: list[tuple[str, bytes, str]] = [
+        (
+            "conflicting-countdowns",
+            _summary_page(
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown=(
+                    f"\tStartCountdown({fixed_ticks});\n"
+                    f"\tStartCountdown({other_ticks});"
+                ),
+            ),
+            "not-current",
+        ),
+        (
+            "identical-countdowns",
+            _summary_page(
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown=(
+                    f"\tStartCountdown({fixed_ticks});\n"
+                    f"\tStartCountdown({fixed_ticks});"
+                ),
+            ),
+            "not-open",
+        ),
+        (
+            "out-of-range-old",
+            _summary_page(
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown=f"\tStartCountdown({old_ticks});",
+            ),
+            "not-current",
+        ),
+        (
+            "out-of-range-new",
+            _summary_page(
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown=f"\tStartCountdown({new_ticks});",
+            ),
+            "not-current",
+        ),
+        (
+            "malformed-countdown",
+            _summary_page(
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown="\tStartCountdown(not-a-number);",
+            ),
+            "unavailable",
+        ),
+        (
+            "spaced-call-ignored",
+            _summary_page(
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown=f"\tStartCountdown ({fixed_ticks});",
+            ),
+            "unavailable",
+        ),
+        (
+            "disabled-without-can-take",
+            _summary_page(
+                can_take="false",
+                start="true",
+                resume="false",
+                button="Start Quiz!",
+                disabled=True,
+                countdown=f"\tStartCountdown({fixed_ticks});",
+            ),
+            "unavailable",
+        ),
+        (
+            "continue-with-disabled-button",
+            _summary_page(
+                start="false",
+                resume="true",
+                button=None,
+                progress="(Attempt 1 in progress)",
+                countdown=f"\tStartCountdown({fixed_ticks});",
+            ),
+            "unavailable",
+        ),
+    ]
+    results: dict[str, Any] = {}
+    for name, summary, outcome in scenarios:
+        label = f"countdown-{name}"
+        install_routes(tc, _routes(summary))
+        before = _state_without_locks(tc.config)
+        before_time = time.time()
+        result = tc.run(_start_argv(tc), extra_env={"TZ": zone})
+        after_time = time.time()
+        if outcome == "not-current":
+            _assert_refusal_result(
+                tc,
+                result,
+                label,
+                NOT_CURRENT_MESSAGE,
+                code="validation",
+                cookies=cookies,
+                secrets=secrets,
+                before=before,
+                requests=[
+                    ("GET", WHOAMI_PATH),
+                    ("GET", QUIZ_DETAIL_PATH),
+                    ("GET", SUMMARY_PATH),
+                ],
+            )
+            results[name] = {"error": NOT_CURRENT_MESSAGE}
+            continue
+        if outcome == "unavailable":
+            _assert_refusal_result(
+                tc,
+                result,
+                label,
+                REFUSE_START_UNAVAILABLE,
+                code="refused",
+                cookies=cookies,
+                secrets=secrets,
+                before=before,
+                requests=[
+                    ("GET", WHOAMI_PATH),
+                    ("GET", QUIZ_DETAIL_PATH),
+                    ("GET", SUMMARY_PATH),
+                ],
+            )
+            results[name] = {"error": REFUSE_START_UNAVAILABLE}
+            continue
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        allowed_seconds = {
+            max(0, math.ceil(fixed_opens_at - second))
+            for second in range(int(before_time), int(after_time) + 1)
+        }
+        expected_iso = "2030-05-06T07:08:09Z"
+        if tc.is_native:
+            if not isinstance(doc, dict) or set(doc) != {"ok", "error", "details"}:
+                raise AssertionError(f"{label}: native envelope mismatch: {doc!r}")
+            err = doc.get("error")
+            details = doc.get("details")
+            if (
+                doc.get("ok") is not False
+                or not isinstance(err, dict)
+                or set(err) != {"code", "message"}
+                or err.get("code") != "refused"
+                or not isinstance(details, dict)
+                or set(details) != {"opens_at", "seconds_until_open"}
+            ):
+                raise AssertionError(f"{label}: native envelope mismatch: {doc!r}")
+            message_value = err.get("message")
+            opens_at_value = details.get("opens_at")
+            seconds = details.get("seconds_until_open")
+        else:
+            if not isinstance(doc, dict) or set(doc) != {
+                "mode",
+                "course_id",
+                "quiz_id",
+                "error",
+                "opens_at",
+                "seconds_until_open",
+            }:
+                raise AssertionError(f"{label}: reference envelope mismatch: {doc!r}")
+            if (
+                doc.get("mode") != "learner"
+                or doc.get("course_id") != COURSE_ID
+                or doc.get("quiz_id") != QUIZ_ID
+            ):
+                raise AssertionError(f"{label}: reference identity mismatch: {doc!r}")
+            message_value = doc.get("error")
+            opens_at_value = doc.get("opens_at")
+            seconds = doc.get("seconds_until_open")
+        if type(seconds) is not int or seconds not in allowed_seconds:
+            raise AssertionError(
+                f"{label}: seconds_until_open {seconds!r} not in {sorted(allowed_seconds)!r}"
+            )
+        if opens_at_value != expected_iso:
+            raise AssertionError(f"{label}: opens_at mismatch: {opens_at_value!r}")
+        expected_message = _not_open_message(fixed_opens_at, seconds, zone)
+        if message_value != expected_message:
+            raise AssertionError(
+                f"{label}: message mismatch: {message_value!r} != {expected_message!r}"
+            )
+        if result.stderr != expected_message + "\n":
+            raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+            label,
+            cookies=cookies,
+        )
+        if any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{label}: unexpected non-GET request")
+        if (tc.config / "learner-10-20.json").exists():
+            raise AssertionError(f"{label}: learner cursor was created")
+        after = _state_without_locks(tc.config)
+        if after != before:
+            raise AssertionError(
+                f"{label}: config changed: {sorted(after)!r} != {sorted(before)!r}"
+            )
+        assert_no_secrets_in_result(result, secrets, label)
+        results[name] = {"message": expected_message, "seconds_until_open": seconds}
+    return {"countdown": results}
+
+
+@case(
+    "ATT-01-attempt-start-not-open-no-date",
+    "learner attempt start before quiz opens reports no countdown without a server Date header",
+    "ATT-01",
+)
+def att_01_attempt_start_not_open_no_date(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    zone = "Asia/Kolkata"
+    opens_at = int(
+        datetime(2030, 5, 6, 7, 8, 9, tzinfo=timezone.utc).timestamp()
+    )
+    summary = _summary_page(
+        start="true",
+        resume="false",
+        button="Start Quiz!",
+        disabled=True,
+        countdown=f"\tStartCountdown({_countdown_ticks(opens_at)});",
+    )
+    install_routes(tc, _routes(summary))
+    before = _state_without_locks(tc.config)
+    with _without_date_header():
+        result = tc.run(_start_argv(tc), extra_env={"TZ": zone})
+    expect_exit(result, 1, "not-open-no-date")
+    expected_iso = "2030-05-06T07:08:09Z"
+    message = f"This quiz opens at {_local_text(opens_at, zone)}. Nothing was started."
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        expected = {
+            "ok": False,
+            "error": {"code": "refused", "message": message},
+            "details": {"opens_at": expected_iso, "seconds_until_open": None},
+        }
+    else:
+        expected = {
+            "mode": "learner",
+            "course_id": COURSE_ID,
+            "quiz_id": QUIZ_ID,
+            "error": message,
+            "opens_at": expected_iso,
+            "seconds_until_open": None,
+        }
+    if doc != expected:
+        raise AssertionError(
+            f"not-open-no-date: refusal document mismatch: {doc!r} != {expected!r}"
+        )
+    if result.stderr != message + "\n":
+        raise AssertionError(
+            f"not-open-no-date: stderr mismatch: {result.stderr!r}"
+        )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        "not-open-no-date",
+        cookies=cookies,
+    )
+    if any(request.method != "GET" for request in result.requests):
+        raise AssertionError("not-open-no-date: unexpected non-GET request")
+    if (tc.config / "learner-10-20.json").exists():
+        raise AssertionError("not-open-no-date: learner cursor was created")
+    after = _state_without_locks(tc.config)
+    if after != before:
+        raise AssertionError(
+            f"not-open-no-date: config changed: {sorted(after)!r} != {sorted(before)!r}"
+        )
+    assert_no_secrets_in_result(result, secrets, "not-open-no-date")
+    return {"message": message, "seconds_until_open": None}

@@ -1219,7 +1219,6 @@ priv fn parse_countdown_line(line: str) -> Option<u64> {
         return .None
     }
     i += 14
-    i = skip_re_ws(line.clone(), i)
     if i >= line.len() || line.byte(i) != '(' {
         return .None
     }
@@ -5035,21 +5034,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         )
     }
-    if summary.opens_ticks is .Some(ticks) {
-        let info = build_not_open_info(ticks, fetched.server_time.clone())
-        let details = obj()
-        details.push("opens_at", strv(info.opens_at.clone()))
-        match info.seconds_until_open {
-            .Some(value) => details.push("seconds_until_open", uintv(value)),
-            .None => details.push("seconds_until_open", .Null),
-        }
-        return attempt_failure(
-            "refused",
-            info.message.clone(),
-            parsed.json_output,
-            .Some(details.finish()),
-        )
-    }
     if !(summary.can_start || summary.can_continue) {
         return attempt_failure(
             "refused",
@@ -5068,6 +5052,28 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .None => false,
     }
     if !button_ok {
+        if !summary.can_continue {
+            match summary.button {
+                .None => {
+                    if summary.opens_ticks is .Some(ticks) {
+                        let info = build_not_open_info(ticks, fetched.server_time.clone())
+                        let details = obj()
+                        details.push("opens_at", strv(info.opens_at.clone()))
+                        match info.seconds_until_open {
+                            .Some(value) => details.push("seconds_until_open", uintv(value)),
+                            .None => details.push("seconds_until_open", .Null),
+                        }
+                        return attempt_failure(
+                            "refused",
+                            info.message.clone(),
+                            parsed.json_output,
+                            .Some(details.finish()),
+                        )
+                    }
+                },
+                _ => (),
+            }
+        }
         return attempt_failure(
             "refused",
             REFUSE_START_UNAVAILABLE,
