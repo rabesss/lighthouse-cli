@@ -5624,9 +5624,16 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             data.push("course_id", jint(course_id))
             data.push("course_name", jstr(course_name.clone()))
             data.push("folder", jstr(dest.clone()))
-            data.push("manifest", jstr(manifest_path.clone()))
+            if !is_sync {
+                data.push("manifest", jstr(manifest_path.clone()))
+            }
             let no_downloaded = Vec.new<std.json.Value>()
             data.push("downloaded", jlist(no_downloaded))
+            if is_sync {
+                data.push("skipped", jlist(Vec.new<std.json.Value>()))
+                data.push("updated", jlist(Vec.new<std.json.Value>()))
+                data.push("orphaned", jlist(Vec.new<std.json.Value>()))
+            }
             let errs = Vec.new<std.json.Value>()
             let err = std.json.object()
             err.push("error", jstr(err_msg))
