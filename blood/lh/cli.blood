@@ -3390,6 +3390,13 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return run_collection(args, cfg, "events".clone(), "Calendar".clone(), "events".clone(), "Title".clone())
     }
     if first == "assignment" {
+        if args.len() >= 2 && args[1] == "submit" {
+            return lh.submit.run(args, cfg)
+        }
+        if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
+            emit_out(lh.submit.assignment_help())
+            return 0
+        }
         return run_collection(args, cfg, "assignments".clone(), "Assignments".clone(), "assignments".clone(), "Name".clone())
     }
     if first == "quiz" {

@@ -492,3 +492,23 @@ and non-finite values with bounds, and printable string weights stay raw.
 `c89b0c0f…` passes 29/29 on both targets with no assertion changes. No coverage
 row is credited by this checkpoint: AUTH-04/06/11/14/21/23/24/25 and NET-01..08
 require their broader workflows, and downloads/sync remain `not started`.
+
+## Guarded submission integration checkpoint
+
+Integrated the submission worker's `lh.submit` module (`blood/lh/submit.blood`),
+the 7-line `lh assignment submit` dispatch and `lh assignment` help path in
+`blood/lh/cli.blood`, and `blood/tests/write_parity/`. Rebuilt fixture
+`/tmp/lh-blood-6d94a11b/lh-fixture` has sha256
+`ad883dfe2e19a58c177a32ace3284c6f9db204afe93027bcaf5f9ba2dabf3493`; the
+re-run differential passes reference 16/16 (144 assertions) and native fixture
+16/16 (152 assertions) with no assertion changes. SUB-01..SUB-08 are credited
+in `coverage.md` (67 done / 92 not started / 159). The D-07 gate is
+`--allow-real-submission` default OFF, checked before file read, credentials,
+or network; `--dry-run` works without it. Decline/EOF cancellation exits 0
+with JSON `{"cancelled":true}` or a friendly human message and never POSTs.
+Documented residuals: CLI-07-submit-confirm-json-stderr stays failing by
+design in the shared CLI suite because that case omits the opt-in flag; root
+`lh submit` remains unwired while `lh assignment submit` works; the reference
+has no upload-size cap while native refuses above 16,777,216 minus multipart
+overhead before POST; lookup 429 reference retries 1..4 GETs while native is
+one-shot; POST is never retried on either side.

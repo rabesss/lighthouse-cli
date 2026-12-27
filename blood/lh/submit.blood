@@ -1,0 +1,1899 @@
+namespace lh.submit
+
+@derive(std.Json)
+priv struct ErrorObj {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct SubmitFileObj {
+    name: str
+    size_bytes: u64
+}
+
+@derive(std.Json)
+priv struct SubmitSuccessData {
+    submission_id: Option<u64>
+    folder_id: u64
+    folder_name: str
+    course_id: u64
+    course_name: str
+    file: SubmitFileObj
+    submitted_at: str
+}
+
+@derive(std.Json)
+priv struct DryRunData {
+    dry_run: bool
+    course_id: u64
+    course_name: str
+    folder_id: u64
+    folder_name: str
+    folder_verified: bool
+    file: SubmitFileObj
+}
+
+@derive(std.Json)
+priv struct DryRunWarnData {
+    dry_run: bool
+    course_id: u64
+    course_name: str
+    folder_id: u64
+    folder_name: str
+    folder_verified: bool
+    file: SubmitFileObj
+    warning: str
+}
+
+@derive(std.Json)
+priv struct CancelledData {
+    cancelled: bool
+}
+
+priv struct Failure {
+    code: str
+    message: str
+}
+
+priv struct Args {
+    course: str
+    folder: str
+    file_path: str
+    file_given: bool
+    json_output: bool
+    dry_run: bool
+    yes: bool
+    allow_real: bool
+}
+
+priv enum ParseOutcome {
+    Help
+    Usage
+    Ok(Args)
+}
+
+priv enum SessionOutcome {
+    Ok(lh.store.CookieSet)
+    Failed
+}
+
+priv enum FetchValue {
+    Ok(std.json.Value)
+    Err(Failure)
+}
+
+priv enum ItemsFetch {
+    Ok(Vec<std.json.Value>)
+    Err(Failure)
+}
+
+priv enum CourseResolution {
+    Ok(u64)
+    Err(Failure)
+}
+
+priv enum PathOutcome {
+    Ok(PathInfo)
+    NotFound
+}
+
+priv struct PathInfo {
+    resolved: str
+    filename: str
+}
+
+priv struct CourseEntry {
+    id: u64
+    raw_name: str
+}
+
+priv enum FolderSelector {
+    Numeric(u64)
+    Name(str)
+    Invalid
+}
+
+priv enum SelectorMatch {
+    Ok(u64)
+    Invalid
+    NotFound
+    Ambiguous
+}
+
+priv enum FolderDetail {
+    Ok(str, bool, str)
+    Default
+}
+
+pub fn assignment_help() -> str {
+    "Usage: lh assignment submit COURSE FOLDER [OPTIONS]\n\n  REMOTE WRITE: submit a file to a D2L dropbox folder.\n\n  This command performs a remote write. Real submissions require\n  --allow-real-submission; --dry-run resolves the destination without\n  uploading anything. Failed uploads are never retried automatically.\n\nOptions:\n  -f, --file PATH          Local file to upload.\n  --yes                    Skip the interactive confirmation prompt.\n  --dry-run                Resolve the destination without sending a file.\n  --allow-real-submission  Required opt-in for a real remote submission.\n  --json                   Output this command's JSON result.\n  --help                   Show this message and exit.\n"
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn ok_envelope(data_json: str) -> str {
+    "{\"ok\":true,\"data\":$data_json}"
+}
+
+priv fn fail_envelope(code: str, message: str) -> str {
+    let error_obj = ErrorObj { code: code.clone(), message: message.clone() }
+    let error_json = std.json.encode(error_obj)
+    "{\"ok\":false,\"error\":$error_json}"
+}
+
+priv fn submit_fail(code: str, message: str, json_output: bool) -> u8 needs { std.sys.Stdio } {
+    emit_err("Error: $message")
+    if json_output {
+        emit_out("${fail_envelope(code, message)}\n")
+    }
+    1
+}
+
+priv fn needs_yes_message() -> str {
+    "Refusing to submit without --yes in non-interactive mode. Use --yes flag to confirm."
+}
+
+priv fn needs_opt_in_message() -> str {
+    "Refusing to submit without --allow-real-submission. Pass --allow-real-submission to confirm this remote write."
+}
+
+priv fn session_expired_message() -> str {
+    "Session expired. Run: lh auth login"
+}
+
+priv fn network_message() -> str {
+    "Network error. Check your connection and try again."
+}
+
+priv fn outcome_unknown_message() -> str {
+    "Submission outcome is unknown because the API returned an unsupported result shape. Verify the assignment status before trying again."
+}
+
+priv fn course_not_found_message() -> str {
+    "Course not found. Run: lh course list"
+}
+
+priv fn ambiguous_course_message() -> str {
+    "Ambiguous course match. Use a numeric OrgUnitId for an exact match."
+}
+
+priv fn folder_not_found_message() -> str {
+    "Dropbox folder not found. Run: lh assignment list"
+}
+
+priv fn ambiguous_folder_message() -> str {
+    "Ambiguous folder match. Use the numeric FolderId for an exact match."
+}
+
+priv fn invalid_folder_selector_message() -> str {
+    "Folder identifier is invalid. Use a positive numeric FolderId or a folder name."
+}
+
+priv fn permission_submit_message() -> str {
+    "Permission denied. Check your enrollment and submission rights."
+}
+
+priv fn rate_limited_message() -> str {
+    "Rate limited. No retry was attempted."
+}
+
+priv fn request_failure(code: str, message: str) -> Failure {
+    Failure { code: code.clone(), message: message.clone() }
+}
+
+priv fn network_failure() -> Failure {
+    Failure { code: "network".clone(), message: network_message() }
+}
+
+priv fn session_failure() -> Failure {
+    Failure { code: "session_expired".clone(), message: session_expired_message() }
+}
+
+priv fn lookup_http_failure(status: u64) -> Failure {
+    if status == 401 {
+        return session_failure()
+    }
+    if status == 403 {
+        return request_failure("permission", "Permission denied (HTTP 403).")
+    }
+    if status == 404 {
+        return request_failure("not_found", "Not found (HTTP 404).")
+    }
+    if status == 429 {
+        return request_failure("rate_limited", "Rate limited (HTTP 429).")
+    }
+    if status >= 500 {
+        return request_failure("network", "Remote server error (HTTP ${status}).")
+    }
+    if status == 400 { return request_failure("validation", "Bad Request (HTTP 400).") }
+    if status == 409 { return request_failure("validation", "Conflict (HTTP 409).") }
+    if status == 410 { return request_failure("validation", "Gone (HTTP 410).") }
+    if status == 422 { return request_failure("validation", "Unprocessable Entity (HTTP 422).") }
+    request_failure("validation", "HTTP error (HTTP ${status}).")
+}
+
+priv fn args_have_json(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: lh assignment submit COURSE FOLDER [OPTIONS]\nTry 'lh assignment submit --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if args_have_json(args.clone()) {
+        emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
+        return 1
+    }
+    2
+}
+
+priv fn parse_args(args: Vec<str>) -> ParseOutcome {
+    let positionals = Vec.new<str>()
+    let json_output = false
+    let dry_run = false
+    let yes = false
+    let allow_real = false
+    let file_given = false
+    let file_path = ""
+    let options = true
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-submission" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && (arg == "-f" || arg == "--file") {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            file_given = true
+            file_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--file=") {
+            file_given = true
+            file_path = arg[7..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-f") && arg.len() > 2 {
+            file_given = true
+            file_path = arg[2..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if !file_given || positionals.len() != 2 {
+        return .Usage
+    }
+    .Ok(Args {
+        course: positionals[0].clone(),
+        folder: positionals[1].clone(),
+        file_path: file_path.clone(),
+        file_given: file_given,
+        json_output: json_output,
+        dry_run: dry_run,
+        yes: yes,
+        allow_real: allow_real,
+    })
+}
+
+priv fn expand_home(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return raw.clone()
+        return home
+    }
+    if raw.starts_with("~/") {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return raw.clone()
+        return "${home}${raw[1..]}"
+    }
+    raw.clone()
+}
+
+priv fn basename_of(path: str) -> str {
+    let slash = std.text.rfind(path.clone(), "/") ?? return path.clone()
+    path[slash + 1..].clone()
+}
+
+priv fn check_file(raw: str) -> PathOutcome needs { std.sys.Env, std.sys.Fs } {
+    let expanded = expand_home(raw.clone())
+    let resolved = try {
+        std.path.resolve(expanded.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .NotFound,
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(resolved.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let st = st_opt ?? return .NotFound
+    if !(st.kind is .File) {
+        return .NotFound
+    }
+    .Ok(PathInfo { resolved: resolved.clone(), filename: basename_of(resolved) })
+}
+
+priv fn emit_unlock_warning() needs { std.sys.Stdio } {
+    emit_err("Warning: stored cookies could not be unlocked. Set LH_SECRETS_PASSPHRASE to the same value or unlock your system keyring, then run: lh auth login")
+}
+
+priv fn raw_session_is_legacy_plaintext() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir.clone()) {
+        return false
+    }
+    let path = "$dir/session.json"
+    if lh.store.has_symlink_component(path.clone()) {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let st = st_opt ?? return false
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return false
+    }
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 262144)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let raw = raw_opt ?? return false
+    let text = std.text.from_utf8_slice(raw) ?? return false
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !parsed.is_object() {
+        return false
+    }
+    if parsed.get_view("version") is .Some(_) || parsed.get_view("purpose") is .Some(_) {
+        return false
+    }
+    true
+}
+
+priv fn load_session_for_dry_run() -> SessionOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let result = lh.store.read_session(origin)
+    match result {
+        .Ok(secret) => {
+            return .Ok(secret.cookies)
+        },
+        .Missing => {
+            return .Failed
+        },
+        .LegacyIgnored => {
+            emit_err("Warning: legacy plaintext cookies are ignored in read-only mode. Run: lh auth login")
+            return .Failed
+        },
+        .Locked => {
+            emit_unlock_warning()
+            return .Failed
+        },
+        .Corrupt | .Unsafe => {
+            if raw_session_is_legacy_plaintext() {
+                emit_err("Warning: legacy plaintext cookies are ignored in read-only mode. Run: lh auth login")
+            }
+            return .Failed
+        },
+    }
+}
+
+priv fn load_session_for_real() -> SessionOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let result = lh.store.load_session_status(origin)
+    match result {
+        .Ok(secret) => {
+            return .Ok(secret.cookies)
+        },
+        .LegacyIgnored => {
+            emit_err("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")
+            return .Failed
+        },
+        .Locked | .Corrupt | .Unsafe => {
+            emit_err("Warning: ignoring unreadable stored cookies.")
+            return .Failed
+        },
+        .Missing => {
+            return .Failed
+        },
+    }
+}
+
+priv fn response_header(headers: str, want: str) -> str {
+    let lines = headers.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = line[..colon].trim()
+        if std.text.eq_ignore_ascii_case(name, want) {
+            return line[colon + 1..].trim().clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    if parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+       (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l") {
+        return true
+    }
+    false
+}
+
+priv fn hex_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn percent_decoded_lossy(raw_path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw_path.len() {
+        let c = raw_path.byte(i)
+        if c == '%' && i + 2 < raw_path.len() {
+            let hi = hex_value(raw_path.byte(i + 1))
+            let lo = hex_value(raw_path.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte(((h * 16 + l) & 255).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn decoded_path_safe(decoded: str) -> bool {
+    for c in decoded.chars() {
+        if c < 32 || c == '\\' {
+            return false
+        }
+    }
+    for segment in decoded.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn canonical_pagination_url(url: str, base: Option<str>) -> Option<str> {
+    if url.is_empty() {
+        return .None
+    }
+    let first_seen = false
+    let last_is_space = false
+    for c in url.chars() {
+        if c < 32 || c == '\\' {
+            return .None
+        }
+        if !first_seen {
+            if std.text.is_whitespace(c) {
+                return .None
+            }
+            first_seen = true
+        }
+        last_is_space = std.text.is_whitespace(c)
+    }
+    if !first_seen || last_is_space {
+        return .None
+    }
+
+    let scheme = ""
+    let rest = url.clone()
+    let colon_pos = std.text.find(url.clone(), ":") ?? url.len()
+    if colon_pos < url.len() && colon_pos > 0 {
+        let first_byte = url.byte(0)
+        if (first_byte >= 'a' && first_byte <= 'z') ||
+           (first_byte >= 'A' && first_byte <= 'Z') {
+            let scheme_ok = true
+            let si: u64 = 0
+            while si < colon_pos {
+                let b = url.byte(si)
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                     (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') {
+                    scheme_ok = false
+                    break
+                }
+                si += 1
+            }
+            if scheme_ok {
+                scheme = std.text.ascii_lower_str("${url[..colon_pos]}")
+                rest = "${url[colon_pos + 1..]}"
+            }
+        }
+    }
+
+    let netloc = ""
+    let after_netloc = rest.clone()
+    if after_netloc.starts_with("//") {
+        let authority_part = "${after_netloc[2..]}"
+        let delim: u64 = authority_part.len()
+        let di: u64 = 0
+        while di < authority_part.len() {
+            let b = authority_part.byte(di)
+            if b == '/' || b == '?' || b == '#' {
+                delim = di
+                break
+            }
+            di += 1
+        }
+        netloc = "${authority_part[..delim]}"
+        after_netloc = "${authority_part[delim..]}"
+    }
+    if netloc.contains("[") || netloc.contains("]") {
+        return .None
+    }
+
+    let fragment = ""
+    let after_fragment = after_netloc.clone()
+    let hash_at = std.text.find(after_fragment.clone(), "#") ?? after_fragment.len()
+    if hash_at < after_fragment.len() {
+        fragment = "${after_fragment[hash_at + 1..]}"
+        after_fragment = "${after_fragment[..hash_at]}"
+    }
+
+    let query = ""
+    let path = after_fragment.clone()
+    let query_at = std.text.find(after_fragment.clone(), "?") ?? after_fragment.len()
+    if query_at < after_fragment.len() {
+        query = "${after_fragment[query_at + 1..]}"
+        path = "${after_fragment[..query_at]}"
+    }
+
+    let params = ""
+    if scheme == "" || scheme == "https" {
+        if path.contains(";") {
+            let slash_at = std.text.rfind(path.clone(), "/") ?? path.len()
+            let search_from = if slash_at < path.len() { slash_at } else { 0 }
+            let semi_at = std.text.find_from(path.clone(), ";", search_from) ?? path.len()
+            if semi_at < path.len() {
+                params = "${path[semi_at + 1..]}"
+                path = "${path[..semi_at]}"
+            }
+        }
+    }
+
+    let decoded = percent_decoded_lossy(path.clone())
+    if !decoded_path_safe(decoded) {
+        return .None
+    }
+
+    let origin = lh.transport.lighthouse_origin()
+    if !scheme.is_empty() || !netloc.is_empty() {
+        if scheme != "https" || !params.is_empty() || !fragment.is_empty() ||
+           netloc.contains("@") || netloc.is_empty() {
+            return .None
+        }
+        let host_colon = std.text.find(netloc.clone(), ":") ?? netloc.len()
+        let host = if host_colon < netloc.len() {
+            "${netloc[..host_colon]}".clone()
+        } else {
+            netloc.clone()
+        }
+        let port = if host_colon < netloc.len() {
+            "${netloc[host_colon + 1..]}".clone()
+        } else {
+            "".clone()
+        }
+        if host.is_empty() || std.text.lower(host.clone()) != "lighthouse.manipal.edu" {
+            return .None
+        }
+        if !port.is_empty() {
+            let pi: u64 = 0
+            while pi < port.len() {
+                let b = port.byte(pi)
+                if b < '0' || b > '9' {
+                    return .None
+                }
+                pi += 1
+            }
+            let pstart: u64 = 0
+            while pstart + 1 < port.len() && port.byte(pstart) == '0' {
+                pstart += 1
+            }
+            if "${port[pstart..]}" != "443" {
+                return .None
+            }
+        }
+        let out_path = if path.is_empty() { "/".clone() } else { path.clone() }
+        if !query.is_empty() {
+            return .Some("${origin}${out_path}?${query}")
+        }
+        return .Some("${origin}${out_path}")
+    }
+
+    if !fragment.is_empty() {
+        return .None
+    }
+
+    let api_root = "${origin}/d2l/api/le/1.93"
+    if !(url.starts_with("/") || url.starts_with("?")) {
+        return .Some("${api_root}/${url}")
+    }
+    if url.starts_with("?") {
+        if base is .Some(base_url) {
+            let base_canonical = canonical_pagination_url(base_url, .None) ?? return .None
+            if !base_canonical.starts_with(origin.clone()) {
+                return .None
+            }
+            let base_rel = "${base_canonical[origin.len()..]}"
+            let base_query_at = std.text.find(base_rel.clone(), "?") ?? base_rel.len()
+            let base_path = if base_query_at < base_rel.len() {
+                "${base_rel[..base_query_at]}".clone()
+            } else {
+                base_rel.clone()
+            }
+            let normalized_base_path = if base_path.is_empty() { "/".clone() } else { base_path }
+            if !query.is_empty() {
+                return .Some("${origin}${normalized_base_path}?${query}")
+            }
+            return .Some("${origin}${normalized_base_path}")
+        }
+    }
+    if path.starts_with("/d2l/") {
+        return .Some("${origin}${url}")
+    }
+    .Some("${api_root}${url}")
+}
+
+priv fn fetch_json_once(cfg: lh.transport.Config, cookie: str, path: str) -> FetchValue needs {
+    lh.native.Native,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let response = lh.transport.http_get(
+        lh.transport.clone_config(cfg),
+        origin,
+        path.clone(),
+        cookie.clone(),
+        30000,
+        4194304,
+    )
+    match response {
+        .Err(err) => {
+            return .Err(network_failure())
+        },
+        .Ok(resp) => {
+            let status = resp.status
+            let redirect = status == 301 || status == 302 || status == 303 ||
+                status == 307 || status == 308
+            if redirect {
+                let location = response_header(resp.headers.clone(), "location")
+                if login_redirect(location) {
+                    return .Err(session_failure())
+                }
+                return .Err(request_failure("network", "The server returned an unexpected redirect."))
+            }
+            if status == 401 {
+                return .Err(session_failure())
+            }
+            if status == 403 {
+                return .Err(request_failure("permission", "Permission denied (HTTP 403)."))
+            }
+            if status == 429 {
+                return .Err(request_failure("rate_limited", "Rate limited (HTTP 429)."))
+            }
+            if status >= 500 {
+                return .Err(request_failure("network", "Remote server error (HTTP ${status})."))
+            }
+            if status < 200 || status >= 300 {
+                let failure = lookup_http_failure(status)
+                return .Err(failure)
+            }
+            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(network_failure())
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => return .Err(network_failure()),
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+priv fn fetch_page_items(
+    cfg: lh.transport.Config,
+    cookie: str,
+    initial_path: str,
+    items_key: str,
+) -> ItemsFetch needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let items = Vec.new<std.json.Value>()
+    let seen = Vec.new<str>()
+    let current = initial_path.clone()
+    let base: Option<str> = .None
+    let fetched: u64 = 0
+    loop {
+        if current.is_empty() {
+            break
+        }
+        if fetched >= 100 {
+            return .Err(network_failure())
+        }
+        let canonical = canonical_pagination_url(current.clone(), base.clone()) ?? return .Err(network_failure())
+        if seen.contains(canonical.clone()) {
+            return .Err(network_failure())
+        }
+        seen.push(canonical.clone())
+        if !canonical.starts_with(origin.clone()) {
+            return .Err(network_failure())
+        }
+        let request_path = "${canonical[origin.len()..]}".clone()
+        let page = match fetch_json_once(
+            lh.transport.clone_config(cfg),
+            cookie.clone(),
+            request_path,
+        ) {
+            .Ok(value) => value,
+            .Err(failure) => return .Err(failure),
+        }
+        fetched += 1
+        if page.is_array() {
+            let count = page.len()
+            let i: u64 = 0
+            while i < count {
+                let item = page.at(i) ?? break
+                items.push(item)
+                i += 1
+            }
+            return .Ok(items)
+        }
+        if !page.is_object() {
+            return .Err(network_failure())
+        }
+        if page.get_view(items_key.clone()) is .Some(collection) {
+            if !collection.is_array() {
+                return .Err(network_failure())
+            }
+            let count = collection.len()
+            let i: u64 = 0
+            while i < count {
+                let item = collection.at(i) ?? break
+                items.push(item)
+                i += 1
+            }
+        }
+        let next_opt = page.get_view("Next")
+        if next_opt is .None {
+            break
+        }
+        let next_value = next_opt ?? break
+        if next_value.is_null() {
+            break
+        }
+        let next = match next_value.as_str() {
+            .Some(value) => value.clone(),
+            .None => return .Err(network_failure()),
+        }
+        if next.is_empty() {
+            break
+        }
+        base = .Some(canonical.clone())
+        current = next
+    }
+    .Ok(items)
+}
+
+priv fn parse_positive_selector_id(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let parsed = std.num.parse_u64("${text[start..]}") ?? return .None
+    if parsed == 0 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn course_id_value(value: std.json.Value) -> Option<u64> {
+    if value.as_bool() is .Some(_) {
+        return .None
+    }
+    if value.as_u64() is .Some(n) {
+        if n > 0 { return .Some(n) }
+        return .None
+    }
+    if value.as_i64() is .Some(n) {
+        if n > 0 { return .Some(n.to_u64()) }
+        return .None
+    }
+    if value.as_str() is .Some(text) {
+        return parse_positive_selector_id(text.clone())
+    }
+    .None
+}
+
+priv fn build_cou_entries(items: Vec<std.json.Value>) -> Vec<CourseEntry> {
+    let catalog = Vec.new<CourseEntry>()
+    for item in items {
+        if !item.is_object() {
+            continue
+        }
+        let org_opt = item.get_view("OrgUnit") ?? continue
+        if !org_opt.is_object() {
+            continue
+        }
+        let type_opt = org_opt.get_view("Type") ?? continue
+        if !type_opt.is_object() {
+            continue
+        }
+        let code_opt = type_opt.get_view("Code") ?? continue
+        let code_text = code_opt.as_str() ?? continue
+        if code_text != "Course Offering" {
+            continue
+        }
+        let id_opt = org_opt.get_view("Id") ?? continue
+        let cid = course_id_value(id_opt.clone()) ?? continue
+        let duplicate = false
+        let j: u64 = 0
+        while j < catalog.len() {
+            let existing = catalog.get(j) ?? break
+            if existing.id == cid {
+                duplicate = true
+                break
+            }
+            j += 1
+        }
+        if duplicate {
+            continue
+        }
+        let mut_raw_name = ""
+        if org_opt.get_view("Name") is .Some(name_value) {
+            if name_value.as_str() is .Some(name_text) {
+                mut_raw_name = name_text.clone()
+            }
+        }
+        catalog.push(CourseEntry { id: cid, raw_name: mut_raw_name })
+    }
+    catalog
+}
+
+priv fn course_display_name(catalog: Vec<CourseEntry>, course_id: u64) -> str {
+    let base_name = "Course-${course_id}"
+    let i: u64 = 0
+    while i < catalog.len() {
+        let entry = catalog.get(i) ?? break
+        if entry.id == course_id {
+            if !entry.raw_name.is_empty() {
+                base_name = entry.raw_name.clone()
+            }
+            break
+        }
+        i += 1
+    }
+    lh.display.safe_display_text_str(base_name.clone(), "Unknown course", 256)
+}
+
+priv fn resolve_course(catalog: Vec<CourseEntry>, selector: str) -> CourseResolution {
+    let numeric = parse_positive_selector_id(selector.clone())
+    if numeric is .Some(course_id) {
+        return .Ok(course_id)
+    }
+    let needle = std.text.lower(selector.trim())
+    if needle.is_empty() {
+        return .Err(request_failure("validation", course_not_found_message()))
+    }
+    let count: u64 = 0
+    let matched_id: u64 = 0
+    let i: u64 = 0
+    while i < catalog.len() {
+        let entry = catalog.get(i) ?? break
+        let lowered = std.text.lower(entry.raw_name.clone())
+        if lowered.contains(needle.clone()) {
+            count += 1
+            if count == 1 {
+                matched_id = entry.id
+            }
+        }
+        i += 1
+    }
+    if count == 0 {
+        return .Err(request_failure("validation", course_not_found_message()))
+    }
+    if count > 1 {
+        return .Err(request_failure("validation", ambiguous_course_message()))
+    }
+    .Ok(matched_id)
+}
+
+priv fn folder_selector(raw: str) -> FolderSelector {
+    let normalized = raw.trim()
+    if normalized.is_empty() || normalized == "." || normalized == ".." ||
+       normalized.contains("/") || normalized.contains("\\") {
+        return .Invalid
+    }
+    let len = normalized.len()
+    let start: u64 = 0
+    let signed = false
+    let first = normalized.byte(0)
+    if first == '+' || first == '-' {
+        signed = true
+        start = 1
+    }
+    if start >= len {
+        return .Name(normalized.clone())
+    }
+    let digits_end = start
+    while digits_end < len && normalized.byte(digits_end) >= '0' && normalized.byte(digits_end) <= '9' {
+        digits_end += 1
+    }
+    let has_frac = false
+    let frac_end = digits_end
+    if digits_end < len && normalized.byte(digits_end) == '.' {
+        has_frac = true
+        frac_end = digits_end + 1
+        while frac_end < len && normalized.byte(frac_end) >= '0' && normalized.byte(frac_end) <= '9' {
+            frac_end += 1
+        }
+    }
+    let numeric_like = digits_end > start && frac_end == len &&
+        (!has_frac || frac_end > digits_end + 1)
+    if numeric_like {
+        if signed || has_frac {
+            return .Invalid
+        }
+        let parsed = std.num.parse_u64(normalized.clone()) ?? return .Invalid
+        if parsed == 0 {
+            return .Invalid
+        }
+        return .Numeric(parsed)
+    }
+    .Name(normalized.clone())
+}
+
+priv fn positive_folder_id(value: std.json.Value) -> Option<u64> {
+    if value.as_bool() is .Some(_) {
+        return .None
+    }
+    lh.api.positive_id_value(value)
+}
+
+priv fn resolve_folder_selector(folders: Vec<std.json.Value>, selector: FolderSelector) -> SelectorMatch {
+    match selector {
+        .Invalid => .Invalid,
+        .Numeric(wanted) => {
+            let i: u64 = 0
+            while i < folders.len() {
+                let folder = folders.get(i) ?? break
+                if folder.is_object() {
+                    if folder.get_view("Id") is .Some(idv) {
+                        if positive_folder_id(idv.to_owned()) is .Some(id) {
+                            if id == wanted {
+                                return .Ok(wanted)
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            .NotFound
+        },
+        .Name(needle) => {
+            let lowered_needle = std.text.lower(needle.clone())
+            let count: u64 = 0
+            let first_id: Option<std.json.Value> = .None
+            let i: u64 = 0
+            while i < folders.len() {
+                let folder = folders.get(i) ?? break
+                if folder.is_object() {
+                    if folder.get_view("Name") is .Some(name_value) {
+                        if name_value.as_str() is .Some(name_text) {
+                            let lowered_name = std.text.lower(name_text.clone())
+                            if lowered_name.contains(lowered_needle.clone()) {
+                                count += 1
+                                if count == 1 {
+                                    if folder.get_view("Id") is .Some(idv) {
+                                        first_id = .Some(idv.to_owned())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            if count == 0 {
+                return .NotFound
+            }
+            if count > 1 {
+                return .Ambiguous
+            }
+            let id_value = first_id ?? return .Invalid
+            let folder_id = positive_folder_id(id_value) ?? return .Invalid
+            .Ok(folder_id)
+        },
+    }
+}
+
+priv fn submission_type_refusal(code: Option<i64>) -> str {
+    match code {
+        .Some(value) => {
+            if value == 1 {
+                return "This assignment takes a text submission, not a file. Nothing was submitted; enter the text on Brightspace."
+            }
+            if value == 2 {
+                return "This assignment is submitted on paper, not online. Nothing was submitted."
+            }
+            if value == 3 {
+                return "This assignment is assessed by observation, not by file upload. Nothing was submitted."
+            }
+            "".clone()
+        },
+        .None => "".clone(),
+    }
+}
+
+priv fn fetch_folder_detail(
+    cfg: lh.transport.Config,
+    cookie: str,
+    course_id: u64,
+    folder_id: u64,
+) -> FolderDetail needs { lh.native.Native } {
+    let path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
+    let value = match fetch_json_once(lh.transport.clone_config(cfg), cookie.clone(), path) {
+        .Ok(v) => v,
+        .Err(_) => return .Default,
+    }
+    if !value.is_object() {
+        return .Default
+    }
+    let mut_code: Option<i64> = .None
+    if value.get_view("SubmissionType") is .Some(sub_value) {
+        mut_code = lh.display.submission_type_code(sub_value.clone())
+    }
+    let refusal = submission_type_refusal(mut_code)
+    let mut_name = ""
+    if value.get_view("Name") is .Some(name_value) {
+        mut_name = lh.display.safe_display_text(name_value.clone(), "", 256)
+    }
+    if mut_name.is_empty() {
+        return .Ok("Unknown folder".clone(), false, refusal)
+    }
+    .Ok(mut_name, true, refusal)
+}
+
+priv fn html_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else if c == '"' { out.push("&quot;") }
+        else if c == '\'' { out.push("&#x27;") }
+        else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn hex4_lower(value: u32) -> str {
+    let digits = "0123456789abcdef"
+    let d0 = ((value >> 12) & 15).to_u64()
+    let d1 = ((value >> 8) & 15).to_u64()
+    let d2 = ((value >> 4) & 15).to_u64()
+    let d3 = (value & 15).to_u64()
+    "\\u${digits[d0..d0 + 1]}${digits[d1..d1 + 1]}${digits[d2..d2 + 1]}${digits[d3..d3 + 1]}"
+}
+
+priv fn py_json_string(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        let code: u32 = c
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code == 10 {
+            out.push("\\n")
+        } else if code == 13 {
+            out.push("\\r")
+        } else if code == 9 {
+            out.push("\\t")
+        } else if code < 32 || code == 127 {
+            out.push(hex4_lower(code))
+        } else if code < 127 {
+            std.text.push_char(mut out, c)
+        } else if code <= 65535 {
+            out.push(hex4_lower(code))
+        } else {
+            let adjusted = code - 65536
+            let high = 55296 + (adjusted >> 10)
+            let low = 56320 + (adjusted & 1023)
+            out.push(hex4_lower(high))
+            out.push(hex4_lower(low))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn safe_filename_ok(name: str) -> bool {
+    if name.trim().is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.len() > 255 {
+        return false
+    }
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == '/' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn escape_header_filename(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn extension_of(text: str) -> str {
+    let dot = std.text.rfind(text.clone(), ".") ?? return "".clone()
+    let non_dot = false
+    let i: u64 = 0
+    while i < dot {
+        if text.byte(i) != '.' {
+            non_dot = true
+            break
+        }
+        i += 1
+    }
+    if !non_dot {
+        return "".clone()
+    }
+    "${text[dot..]}"
+}
+
+priv fn suffix_mapped(lower_ext: str) -> str {
+    if lower_ext == ".svgz" {
+        return ".svg.gz".clone()
+    }
+    if lower_ext == ".tgz" || lower_ext == ".taz" || lower_ext == ".tz" {
+        return ".tar.gz".clone()
+    }
+    if lower_ext == ".tbz2" {
+        return ".tar.bz2".clone()
+    }
+    if lower_ext == ".txz" {
+        return ".tar.xz".clone()
+    }
+    "".clone()
+}
+
+priv fn is_encoding_ext(ext: str) -> bool {
+    ext == ".gz" || ext == ".Z" || ext == ".bz2" || ext == ".xz" || ext == ".br"
+}
+
+priv fn mime_path_for_url(filename: str) -> str {
+    let start: u64 = 0
+    while start < filename.len() && filename.byte(start) == ' ' {
+        start += 1
+    }
+    let candidate = "${filename[start..]}"
+    if candidate.is_empty() {
+        return filename.clone()
+    }
+    let first = candidate.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return filename.clone()
+    }
+    let colon = std.text.find(candidate.clone(), ":") ?? return filename.clone()
+    let si: u64 = 1
+    while si < colon {
+        let b = candidate.byte(si)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+             (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') {
+            return filename.clone()
+        }
+        si += 1
+    }
+    if colon <= 1 {
+        return filename.clone()
+    }
+    let scheme = std.text.ascii_lower_str("${candidate[..colon]}")
+    let rest = "${candidate[colon + 1..]}"
+    if scheme == "data" {
+        let q = std.text.find(rest.clone(), "?") ?? rest.len()
+        let h = std.text.find(rest.clone(), "#") ?? rest.len()
+        let cut = if q < h { q } else { h }
+        let data_part = "${rest[..cut]}"
+        let comma = std.text.find(data_part.clone(), ",") ?? return "application/octet-stream"
+        let _ = comma
+        return "text/plain"
+    }
+    let q = std.text.find(rest.clone(), "?") ?? rest.len()
+    let h = std.text.find(rest.clone(), "#") ?? rest.len()
+    let cut = if q < h { q } else { h }
+    "${rest[..cut]}"
+}
+
+priv fn mime_for_lower_ext(ext: str) -> str {
+    if ext == ".pdf" { return "application/pdf" }
+    if ext == ".txt" { return "text/plain" }
+    if ext == ".png" { return "image/png" }
+    if ext == ".jpg" || ext == ".jpeg" { return "image/jpeg" }
+    if ext == ".gif" { return "image/gif" }
+    if ext == ".json" { return "application/json" }
+    if ext == ".html" || ext == ".htm" { return "text/html" }
+    if ext == ".bin" { return "application/octet-stream" }
+    if ext == ".zip" { return "application/zip" }
+    if ext == ".csv" { return "text/csv" }
+    if ext == ".xml" { return "application/xml" }
+    if ext == ".docx" { return "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    if ext == ".xlsx" { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+    if ext == ".pptx" { return "application/vnd.openxmlformats-officedocument.presentationml.presentation" }
+    if ext == ".svg" { return "image/svg+xml" }
+    if ext == ".rtf" { return "application/rtf" }
+    if ext == ".md" { return "text/markdown" }
+    if ext == ".mp4" { return "video/mp4" }
+    if ext == ".tar" { return "application/x-tar" }
+    if ext == ".doc" { return "application/msword" }
+    if ext == ".xls" { return "application/vnd.ms-excel" }
+    if ext == ".ppt" { return "application/vnd.ms-powerpoint" }
+    if ext == ".wav" { return "audio/x-wav" }
+    if ext == ".mp3" { return "audio/mpeg" }
+    if ext == ".webp" { return "image/webp" }
+    if ext == ".heic" { return "image/heic" }
+    if ext == ".yaml" || ext == ".yml" { return "application/yaml" }
+    if ext == ".py" { return "text/x-python" }
+    if ext == ".js" || ext == ".mjs" { return "text/javascript" }
+    if ext == ".css" { return "text/css" }
+    if ext == ".ico" { return "image/vnd.microsoft.icon" }
+    if ext == ".bmp" { return "image/bmp" }
+    if ext == ".tiff" || ext == ".tif" { return "image/tiff" }
+    if ext == ".odt" { return "application/vnd.oasis.opendocument.text" }
+    if ext == ".ods" { return "application/vnd.oasis.opendocument.spreadsheet" }
+    if ext == ".odp" { return "application/vnd.oasis.opendocument.presentation" }
+    if ext == ".7z" { return "application/x-7z-compressed" }
+    if ext == ".rar" { return "application/vnd.rar" }
+    if ext == ".xyz" { return "chemical/x-xyz" }
+    if ext == ".gz" { return "application/gzip" }
+    if ext == ".xz" { return "application/x-xz" }
+    if ext == ".sh" { return "text/x-sh" }
+    if ext == ".eml" { return "message/rfc822" }
+    if ext == ".ics" { return "text/calendar" }
+    if ext == ".sql" { return "application/sql" }
+    if ext == ".mkv" { return "video/x-matroska" }
+    if ext == ".avi" { return "video/x-msvideo" }
+    if ext == ".mov" { return "video/quicktime" }
+    if ext == ".webm" { return "video/webm" }
+    if ext == ".flac" { return "audio/flac" }
+    if ext == ".ogg" { return "audio/ogg" }
+    if ext == ".aac" { return "audio/aac" }
+    if ext == ".m4a" { return "audio/mp4" }
+    if ext == ".woff" { return "font/woff" }
+    if ext == ".woff2" { return "font/woff2" }
+    if ext == ".ttf" { return "font/ttf" }
+    if ext == ".otf" { return "font/otf" }
+    if ext == ".eot" { return "application/vnd.ms-fontobject" }
+    "".clone()
+}
+
+priv fn guessed_mime(filename: str) -> str {
+    let working = mime_path_for_url(filename.clone())
+    let ext = extension_of(working.clone())
+    let base = if ext.is_empty() {
+        working.clone()
+    } else {
+        "${working[..working.len() - ext.len()]}".clone()
+    }
+    loop {
+        let mapped = suffix_mapped(std.text.ascii_lower_str(ext.clone()))
+        if mapped.is_empty() {
+            break
+        }
+        working = "${base}${mapped}"
+        ext = extension_of(working.clone())
+        base = if ext.is_empty() {
+            working.clone()
+        } else {
+            "${working[..working.len() - ext.len()]}".clone()
+        }
+    }
+    if is_encoding_ext(ext.clone()) {
+        ext = extension_of(base.clone())
+    }
+    let lower_ext = std.text.ascii_lower_str(ext.clone())
+    let mime = mime_for_lower_ext(lower_ext)
+    if mime.is_empty() {
+        return "application/octet-stream"
+    }
+    mime
+}
+
+priv fn read_file_body(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let cap = if limit == 0 { 1 } else { limit }
+    let raw_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path.clone(), cap)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let raw = raw_opt ?? return .None
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    if bytes.len() > limit {
+        return .None
+    }
+    .Some(bytes)
+}
+
+priv fn safe_submission_id(value: std.json.Value) -> Option<u64> {
+    if value.as_bool() is .Some(_) {
+        return .None
+    }
+    if value.as_u64() is .Some(n) {
+        if n <= 9223372036854775807 {
+            return .Some(n)
+        }
+        return .None
+    }
+    if value.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+        return .None
+    }
+    if value.as_str() is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let i: u64 = 0
+        while i < trimmed.len() {
+            let c = trimmed.byte(i)
+            if c < '0' || c > '9' {
+                return .None
+            }
+            i += 1
+        }
+        let parsed = std.num.parse_u64(trimmed.clone()) ?? return .None
+        if parsed <= 9223372036854775807 {
+            return .Some(parsed)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn submitted_at_value(value: std.json.Value) -> str needs { std.sys.Clock } {
+    let safe = lh.display.safe_display_text(value, "", 256)
+    if safe.is_empty() {
+        return std.time.format_rfc3339(std.sys.Clock.wall())
+    }
+    safe
+}
+
+priv fn success_human(data: SubmitSuccessData) -> str {
+    let id_text = match data.submission_id {
+        .Some(id) => "${id}",
+        .None => "None".clone(),
+    }
+    "Submitted successfully!\n  Submission ID: ${id_text}\n  Folder: ${data.folder_name}\n  Course: ${data.course_name}\n  File: ${data.file.name}\n  Submitted at: ${data.submitted_at}\n"
+}
+
+priv fn dry_run_human(
+    course_id: u64,
+    course_name: str,
+    folder_id: u64,
+    folder_name: str,
+    verified: bool,
+    filename: str,
+    file_size: u64,
+) -> str {
+    let head = "Would submit to '${folder_name}' in '${course_name}'.\n  File: ${filename} (${file_size} bytes)\n"
+    if !verified {
+        return "${head}Warning: The folder name could not be read; check the folder ID. No submission was sent.\n"
+    }
+    head
+}
+
+priv fn post_failure_for_response(status: u64, headers: str) -> Failure {
+    let redirect = status == 301 || status == 302 || status == 303 ||
+        status == 307 || status == 308
+    if redirect {
+        let location = response_header(headers.clone(), "location")
+        if login_redirect(location) {
+            return session_failure()
+        }
+        return request_failure("network", "The server returned an unexpected redirect.")
+    }
+    if status == 401 {
+        return session_failure()
+    }
+    if status == 403 {
+        return request_failure("permission", permission_submit_message())
+    }
+    if status == 404 {
+        return request_failure("not_found", folder_not_found_message())
+    }
+    if status == 429 {
+        return request_failure("rate_limited", rate_limited_message())
+    }
+    if status == 500 {
+        return request_failure("network", "Remote server error (HTTP 500).")
+    }
+    if status >= 500 {
+        return request_failure("network", "Remote server error (HTTP ${status}).")
+    }
+    let failure = lookup_http_failure(status)
+    failure
+}
+
+priv fn post_submission(
+    cfg: lh.transport.Config,
+    cookie: str,
+    path: str,
+    boundary: str,
+    payload: Vec<u8>,
+    json_output: bool,
+) -> FetchValue needs {
+    lh.native.Native,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let extra_headers = "Content-Type: multipart/mixed; boundary=${boundary}\r\nContent-Length: ${payload.len()}\r\n"
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        origin,
+        path.clone(),
+        cookie.clone(),
+        extra_headers,
+        payload,
+        60000,
+        16777216,
+    )
+    match response {
+        .Err(err) => {
+            match err {
+                .BodyTooLarge | .HeadersTooLarge => {
+                    return .Err(request_failure("unknown_outcome", outcome_unknown_message()))
+                },
+                _ => {
+                    return .Err(request_failure("network", network_message()))
+                },
+            }
+        },
+        .Ok(resp) => {
+            let status = resp.status
+            let redirect = status == 301 || status == 302 || status == 303 ||
+                status == 307 || status == 308
+            if redirect || status == 401 || status == 403 || status == 404 ||
+               status == 429 || status == 500 || status < 200 || status >= 300 {
+                let failure = post_failure_for_response(status, resp.headers)
+                return .Err(failure)
+            }
+            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(request_failure("unknown_outcome", outcome_unknown_message()))
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => return .Err(request_failure("unknown_outcome", outcome_unknown_message())),
+            }
+            if !parsed.is_object() {
+                return .Err(request_failure("unknown_outcome", outcome_unknown_message()))
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let json_output = args.json_output
+    let path_info = match check_file(args.file_path.clone()) {
+        .Ok(info) => info,
+        .NotFound => return submit_fail("validation", "File not found.", json_output),
+    }
+    let filename = path_info.filename.clone()
+    let display_filename = lh.display.safe_display_text_str(filename.clone(), "Unknown file", 256)
+    if !args.dry_run {
+        if !args.yes && lh.native.Native.isatty(0) == 0 {
+            return submit_fail("refused", needs_yes_message(), json_output)
+        }
+        if !args.allow_real {
+            return submit_fail("refused", needs_opt_in_message(), json_output)
+        }
+    }
+    if args.course.trim().is_empty() {
+        return submit_fail("validation", course_not_found_message(), json_output)
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let session = if args.dry_run {
+        load_session_for_dry_run()
+    } else {
+        load_session_for_real()
+    }
+    let cookies = match session {
+        .Ok(c) => c,
+        .Failed => return submit_fail("session_expired", session_expired_message(), json_output),
+    }
+    let cookie = lh.store.cookie_header(cookies)
+
+    let catalog_items = match fetch_page_items(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        lh.api.ENROLLMENTS_PATH.clone(),
+        "Items".clone(),
+    ) {
+        .Ok(items) => items,
+        .Err(failure) => return submit_fail(failure.code, failure.message, json_output),
+    }
+    let catalog = build_cou_entries(catalog_items)
+    let course_id = match resolve_course(catalog.clone(), args.course.clone()) {
+        .Ok(id) => id,
+        .Err(failure) => return submit_fail(failure.code, failure.message, json_output),
+    }
+    let course_name = course_display_name(catalog, course_id)
+
+    let selector = folder_selector(args.folder.clone())
+    if selector is .Invalid {
+        return submit_fail("validation", invalid_folder_selector_message(), json_output)
+    }
+    let folder_items = match fetch_page_items(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        "/d2l/api/le/1.93/${course_id}/dropbox/folders/",
+        "Objects".clone(),
+    ) {
+        .Ok(items) => items,
+        .Err(failure) => return submit_fail(failure.code, failure.message, json_output),
+    }
+    let folder_id = match resolve_folder_selector(folder_items, selector) {
+        .Ok(id) => id,
+        .Invalid => return submit_fail("validation", invalid_folder_selector_message(), json_output),
+        .NotFound => return submit_fail("not_found", folder_not_found_message(), json_output),
+        .Ambiguous => return submit_fail("validation", ambiguous_folder_message(), json_output),
+    }
+
+    let folder_detail = fetch_folder_detail(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        course_id,
+        folder_id,
+    )
+    let folder_name = ""
+    let folder_verified = true
+    let refusal = ""
+    match folder_detail {
+        .Ok(name, verified, refusal_message) => {
+            folder_name = name
+            folder_verified = verified
+            refusal = refusal_message
+        },
+        .Default => {
+            folder_name = "Unknown folder"
+            folder_verified = false
+            refusal = ""
+        },
+    }
+    if !refusal.is_empty() {
+        return submit_fail("refused", refusal, json_output)
+    }
+
+    if args.dry_run {
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path_info.resolved.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let st = st_opt ?? return submit_fail("validation", "Could not read file.", json_output)
+        let file_obj = SubmitFileObj { name: display_filename.clone(), size_bytes: st.len }
+        if json_output {
+            if folder_verified {
+                let data = DryRunData {
+                    dry_run: true,
+                    course_id: course_id,
+                    course_name: course_name.clone(),
+                    folder_id: folder_id,
+                    folder_name: folder_name.clone(),
+                    folder_verified: folder_verified,
+                    file: file_obj,
+                }
+                emit_out("${ok_envelope(std.json.encode(data))}\n")
+            } else {
+                let data = DryRunWarnData {
+                    dry_run: true,
+                    course_id: course_id,
+                    course_name: course_name.clone(),
+                    folder_id: folder_id,
+                    folder_name: folder_name.clone(),
+                    folder_verified: folder_verified,
+                    file: file_obj,
+                    warning: "The folder name could not be read; check the folder ID. No submission was sent.".clone(),
+                }
+                emit_out("${ok_envelope(std.json.encode(data))}\n")
+            }
+        } else {
+            emit_out(dry_run_human(
+                course_id,
+                course_name.clone(),
+                folder_id,
+                folder_name.clone(),
+                folder_verified,
+                display_filename.clone(),
+                st.len,
+            ))
+        }
+        return 0
+    }
+
+    if !args.yes {
+        let prompt = "Submit to '${folder_name}' in '${course_name}'?\n  File: ${display_filename}"
+        if json_output {
+            emit_err(prompt)
+        } else {
+            emit_out("${prompt}\n")
+        }
+        let prompt_result = lh.sso.prompt_line("Confirm [y/N]: ".clone(), json_output)
+        let confirmed = match prompt_result {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim())
+                lowered == "y" || lowered == "yes"
+            },
+            _ => false,
+        }
+        if !confirmed {
+            if json_output {
+                emit_err("Submission cancelled.")
+                let cancelled = CancelledData { cancelled: true }
+                emit_out("${ok_envelope(std.json.encode(cancelled))}\n")
+            } else {
+                emit_out("Submission cancelled.\n")
+            }
+            return 0
+        }
+    }
+
+    if !safe_filename_ok(filename.clone()) {
+        return submit_fail("validation", "Command failed.", json_output)
+    }
+    let description = "Submitted via lighthouse-cli: ${filename}"
+    let escaped_text = html_escape(description.clone())
+    let html = "<p>${escaped_text}</p>"
+    let rich_json = "{\"Text\": ${py_json_string(description.clone())}, \"Html\": ${py_json_string(html)}}"
+    let mime = guessed_mime(filename.clone())
+    let header_filename = escape_header_filename(filename.clone())
+    let random = Vec.filled<u8>(16, 0)
+    if lh.native.Native.random(mut random) != 1 {
+        return submit_fail("network", network_message(), json_output)
+    }
+    let boundary = "----lighthouseFormBoundary${std.enc.hex_str(random)}"
+    let prefix = "--${boundary}\r\nContent-Type: application/json\r\n\r\n${rich_json}\r\n--${boundary}\r\nContent-Type: ${mime}\r\nContent-Disposition: form-data; name=\"\"; filename=\"${header_filename}\"\r\n\r\n"
+    let footer = "\r\n--${boundary}--\r\n"
+    let base_len = prefix.len() + footer.len()
+    if base_len >= 16777216 {
+        return submit_fail("validation", "Could not read file.", json_output)
+    }
+    let max_file_bytes = 16777216 - base_len
+    let file_bytes = read_file_body(path_info.resolved.clone(), max_file_bytes) ?? return submit_fail("validation", "Could not read file.", json_output)
+    let payload = std.bytes.of_str(prefix)
+    let fi: u64 = 0
+    while fi < file_bytes.len() {
+        payload.push(file_bytes[fi])
+        fi += 1
+    }
+    let foot_bytes = std.bytes.of_str(footer)
+    let fj: u64 = 0
+    while fj < foot_bytes.len() {
+        payload.push(foot_bytes[fj])
+        fj += 1
+    }
+    let post_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}/submissions/mysubmissions/"
+    let result_value = match post_submission(
+        lh.transport.clone_config(cfg),
+        cookie,
+        post_path,
+        boundary,
+        payload,
+        json_output,
+    ) {
+        .Ok(value) => value,
+        .Err(failure) => return submit_fail(failure.code, failure.message, json_output),
+    }
+    let submission_id: Option<u64> = if result_value.get_view("submissionId") is .Some(v) {
+        safe_submission_id(v.clone())
+    } else {
+        .None
+    }
+    let submitted_at = if result_value.get_view("submittedAt") is .Some(v) {
+        submitted_at_value(v.clone())
+    } else {
+        std.time.format_rfc3339(std.sys.Clock.wall())
+    }
+    let data = SubmitSuccessData {
+        submission_id: submission_id,
+        folder_id: folder_id,
+        folder_name: folder_name.clone(),
+        course_id: course_id,
+        course_name: course_name.clone(),
+        file: SubmitFileObj { name: display_filename.clone(), size_bytes: file_bytes.len() },
+        submitted_at: submitted_at.clone(),
+    }
+    if json_output {
+        emit_out("${ok_envelope(std.json.encode(data))}\n")
+    } else {
+        emit_out(success_human(data))
+    }
+    0
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    match parse_args(args.clone()) {
+        .Help => {
+            emit_out(assignment_help())
+            return 0
+        },
+        .Usage => {
+            return usage_failure(args)
+        },
+        .Ok(parsed) => {
+            return run_submit(parsed, cfg)
+        },
+    }
+}
