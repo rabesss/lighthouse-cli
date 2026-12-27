@@ -24,6 +24,9 @@ const STORE_ERROR_MESSAGE: str = "Local sign-in data could not be read or writte
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 const SUMMARY_MAX_BYTES: u64 = 2097152
 const PAGE_TIMEOUT_MS: u64 = 30000
+const UNIX_EPOCH_TICKS: u64 = 621355968000000000
+const EARLIEST_OPEN_TICKS: u64 = 630822816000000000
+const LATEST_OPEN_TICKS: u64 = 946392767990000000
 
 priv struct StartArgs {
     course_id: u64
@@ -50,9 +53,66 @@ priv struct SummaryData {
     continue_flag: bool
     can_take: bool
     attempt_processing: Option<u64>
+    opens_ticks: Option<u64>
     button: Option<str>
     hidden: Vec<lh.html.Field>
     protection: Option<Protection>
+}
+
+priv struct SummaryFetchOk {
+    body: Vec<u8>
+    server_time: Option<i64>
+}
+
+priv struct NotOpenInfo {
+    opens_at: str
+    seconds_until_open: Option<u64>
+    message: str
+}
+
+priv struct LocalZone {
+    abbrev: str
+    offset: i64
+}
+
+priv struct PosixRule {
+    kind: u64
+    month: u64
+    week: u64
+    weekday: u64
+    day: u64
+    time_secs: i64
+}
+
+priv struct PosixName {
+    text: str
+    next: u64
+}
+
+priv struct PosixOffset {
+    seconds: i64
+    next: u64
+}
+
+priv struct CivilDate {
+    year: i64
+    month: u64
+    day: u64
+    hour: u64
+    minute: u64
+    second: u64
+}
+
+priv struct Hms {
+    hour: u64
+    minute: u64
+    second: u64
+}
+
+priv enum CountdownParse {
+    NoCountdown
+    Found(u64)
+    Invalid
 }
 
 priv struct Protection {
@@ -73,7 +133,7 @@ priv enum SummaryParse {
 }
 
 priv enum SummaryFetch {
-    Ok(Vec<u8>)
+    Ok(SummaryFetchOk)
     Failure(str)
 }
 
@@ -966,6 +1026,11 @@ priv fn parse_summary(body: Vec<u8>, course_id: u64, quiz_id: u64) -> SummaryPar
     let hidden = parse_hidden_fields(form_inner) ?? return .Invalid
     let protection = extract_protection(html.clone())
     let scripts = script_texts(html.clone())
+    let opens_ticks: Option<u64> = match parse_countdown_ticks(scripts.clone()) {
+        .NoCountdown => .None,
+        .Found(value) => .Some(value),
+        .Invalid => return .Invalid,
+    }
     let impersonating = match flag_bool(scripts.clone(), "isImpersonatingRole") {
         .Some(value) => value,
         .None => return .Invalid,
@@ -1030,6 +1095,7 @@ priv fn parse_summary(body: Vec<u8>, course_id: u64, quiz_id: u64) -> SummaryPar
         continue_flag: continue_flag,
         can_take: can_take,
         attempt_processing: attempt_processing,
+        opens_ticks: opens_ticks,
         button: button,
         hidden: hidden,
         protection: protection,
@@ -1117,7 +1183,11 @@ priv fn fetch_summary(
         .Ok(resp) => {
             let status = resp.status
             if status == 200 {
-                return .Ok(resp.body)
+                let server_time = http_date_epoch(resp.headers.clone())
+                return .Ok(SummaryFetchOk {
+                    body: resp.body,
+                    server_time: server_time,
+                })
             }
             if status == 401 || status == 403 {
                 return .Failure("Session expired. Run: lh auth login")
@@ -1136,6 +1206,958 @@ priv fn fetch_summary(
     }
 }
 
+
+priv fn parse_countdown_line(line: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    if i + 14 > line.len() {
+        return .None
+    }
+    if line[i..i + 14].clone() != "StartCountdown" {
+        return .None
+    }
+    i += 14
+    i = skip_re_ws(line.clone(), i)
+    if i >= line.len() || line.byte(i) != '(' {
+        return .None
+    }
+    i += 1
+    i = skip_re_ws(line.clone(), i)
+    let digits_start = i
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+        i += 1
+    }
+    let digit_count = i - digits_start
+    if digit_count < 1 || digit_count > 19 {
+        return .None
+    }
+    let digits: view str = line[digits_start..i]
+    let value = std.num.parse_u64(digits.clone()) ?? return .None
+    i = skip_re_ws(line.clone(), i)
+    if i >= line.len() || line.byte(i) != ')' {
+        return .None
+    }
+    i += 1
+    i = skip_re_ws(line.clone(), i)
+    if i >= line.len() || line.byte(i) != ';' {
+        return .None
+    }
+    i += 1
+    while i < line.len() {
+        let c = line.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' {
+            return .None
+        }
+        i += 1
+    }
+    .Some(value)
+}
+
+priv fn parse_countdown_ticks(scripts: str) -> CountdownParse {
+    let found = false
+    let ticks: u64 = 0
+    for raw_line in scripts.split("\n") {
+        match parse_countdown_line(raw_line) {
+            .None => continue,
+            .Some(value) => {
+                if found && value != ticks {
+                    return .Invalid
+                }
+                found = true
+                ticks = value
+            },
+        }
+    }
+    if !found {
+        return .NoCountdown
+    }
+    if ticks < EARLIEST_OPEN_TICKS || ticks > LATEST_OPEN_TICKS {
+        return .Invalid
+    }
+    .Found(ticks)
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        r + b
+    } else {
+        r
+    }
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: i64, month: u64) -> u64 {
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29
+        }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    if month >= 1 && month <= 12 {
+        return 31
+    }
+    0
+}
+
+priv fn civil_days(year: i64, month: u64, day: u64) -> i64 {
+    let y = year
+    if month <= 2 {
+        y -= 1
+    }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let m = month.to_i64()
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_unix(unix_secs: i64) -> CivilDate {
+    let days = floor_div(unix_secs, 86400)
+    let secs = unix_secs - days * 86400
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day_i = doy - (153 * mp + 2) / 5 + 1
+    let month_i = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year_i = if month_i <= 2 { y + 1 } else { y }
+    CivilDate {
+        year: year_i,
+        month: month_i.to_u64(),
+        day: day_i.to_u64(),
+        hour: (secs / 3600).to_u64(),
+        minute: ((secs % 3600) / 60).to_u64(),
+        second: (secs % 60).to_u64(),
+    }
+}
+
+priv fn push_two(mut out: str, value: u64) {
+    if value < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, value)
+}
+
+priv fn utc_iso(epoch_secs: i64) -> str {
+    let civil = civil_from_unix(epoch_secs)
+    let out = ""
+    std.text.push_i64(mut out, civil.year)
+    out.push("-")
+    push_two(mut out, civil.month)
+    out.push("-")
+    push_two(mut out, civil.day)
+    out.push("T")
+    push_two(mut out, civil.hour)
+    out.push(":")
+    push_two(mut out, civil.minute)
+    out.push(":")
+    push_two(mut out, civil.second)
+    out.push("Z")
+    out
+}
+
+priv fn month_long_name(month: u64) -> str {
+    if month == 1 { return "January" }
+    if month == 2 { return "February" }
+    if month == 3 { return "March" }
+    if month == 4 { return "April" }
+    if month == 5 { return "May" }
+    if month == 6 { return "June" }
+    if month == 7 { return "July" }
+    if month == 8 { return "August" }
+    if month == 9 { return "September" }
+    if month == 10 { return "October" }
+    if month == 11 { return "November" }
+    if month == 12 { return "December" }
+    ""
+}
+
+priv fn month_number(name: str) -> Option<u64> {
+    if std.text.eq_ignore_ascii_case(name.clone(), "Jan") { return .Some(1) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Feb") { return .Some(2) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Mar") { return .Some(3) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Apr") { return .Some(4) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "May") { return .Some(5) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Jun") { return .Some(6) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Jul") { return .Some(7) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Aug") { return .Some(8) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Sep") { return .Some(9) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Oct") { return .Some(10) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Nov") { return .Some(11) }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Dec") { return .Some(12) }
+    .None
+}
+
+priv fn parse_digits_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    std.num.parse_u64(text.clone())
+}
+
+priv fn parse_hms(raw: str) -> Option<Hms> {
+    let parts = raw.split(":")
+    if parts.len() != 3 {
+        return .None
+    }
+    let hour = parse_digits_u64(parts[0].clone()) ?? return .None
+    let minute = parse_digits_u64(parts[1].clone()) ?? return .None
+    let second = parse_digits_u64(parts[2].clone()) ?? return .None
+    if hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+    .Some(Hms { hour: hour, minute: minute, second: second })
+}
+
+priv fn parse_http_zone(raw: str) -> Option<i64> {
+    if std.text.eq_ignore_ascii_case(raw.clone(), "GMT") ||
+       std.text.eq_ignore_ascii_case(raw.clone(), "UTC") ||
+       std.text.eq_ignore_ascii_case(raw.clone(), "UT") ||
+       std.text.eq_ignore_ascii_case(raw.clone(), "Z") {
+        return .Some(0)
+    }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "AST") { return .Some(-14400) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "ADT") { return .Some(-10800) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "EST") { return .Some(-18000) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "EDT") { return .Some(-14400) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "CST") { return .Some(-21600) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "CDT") { return .Some(-18000) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "MST") { return .Some(-25200) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "MDT") { return .Some(-21600) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "PST") { return .Some(-28800) }
+    if std.text.eq_ignore_ascii_case(raw.clone(), "PDT") { return .Some(-25200) }
+    if raw.len() == 5 && (raw.byte(0) == '+' || raw.byte(0) == '-') {
+        let hours = parse_digits_u64(raw[1..3].clone()) ?? return .None
+        let minutes = parse_digits_u64(raw[3..5].clone()) ?? return .None
+        if hours > 23 || minutes > 59 {
+            return .None
+        }
+        let total = (hours * 3600 + minutes * 60).to_i64()
+        if raw.byte(0) == '-' {
+            return .Some(0 - total)
+        }
+        return .Some(total)
+    }
+    .None
+}
+
+priv fn build_http_epoch(
+    year: u64,
+    month: u64,
+    day: u64,
+    time: Hms,
+    zone_raw: str,
+) -> Option<i64> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 {
+        return .None
+    }
+    if day > days_in_month(year.to_i64(), month) {
+        return .None
+    }
+    let zone_offset = parse_http_zone(zone_raw) ?? return .None
+    let local = civil_days(year.to_i64(), month, day) * 86400 +
+        (time.hour * 3600 + time.minute * 60 + time.second).to_i64()
+    .Some(local - zone_offset)
+}
+
+priv fn parse_http_date(value: str) -> Option<i64> {
+    let normalized = collapse_text(value)
+    let parts = normalized.split(" ")
+    if parts.len() == 6 {
+        let day = parse_digits_u64(parts[1].clone()) ?? return .None
+        let month = month_number(parts[2].clone()) ?? return .None
+        let year = parse_digits_u64(parts[3].clone()) ?? return .None
+        let time = parse_hms(parts[4].clone()) ?? return .None
+        return build_http_epoch(year, month, day, time, parts[5].clone())
+    }
+    if parts.len() == 5 {
+        let day = parse_digits_u64(parts[0].clone()) ?? return .None
+        let month = month_number(parts[1].clone()) ?? return .None
+        let year = parse_digits_u64(parts[2].clone()) ?? return .None
+        let time = parse_hms(parts[3].clone()) ?? return .None
+        return build_http_epoch(year, month, day, time, parts[4].clone())
+    }
+    if parts.len() == 4 {
+        let date_parts = parts[1].clone().split("-")
+        if date_parts.len() != 3 {
+            return .None
+        }
+        let day = parse_digits_u64(date_parts[0].clone()) ?? return .None
+        let month = month_number(date_parts[1].clone()) ?? return .None
+        let year_raw = date_parts[2].clone()
+        let mut_year = parse_digits_u64(year_raw.clone()) ?? return .None
+        if year_raw.len() == 2 {
+            if mut_year <= 68 {
+                mut_year += 2000
+            } else {
+                mut_year += 1900
+            }
+        } else if year_raw.len() != 4 {
+            return .None
+        }
+        let time = parse_hms(parts[2].clone()) ?? return .None
+        return build_http_epoch(mut_year, month, day, time, parts[3].clone())
+    }
+    .None
+}
+
+priv fn http_date_epoch(headers: str) -> Option<i64> {
+    let value = header_value(headers, "Date".clone()) ?? return .None
+    parse_http_date(value)
+}
+
+priv fn relative_suffix(seconds: u64) -> str {
+    if seconds == 0 || seconds >= 3600 {
+        return ""
+    }
+    let count = if seconds < 60 {
+        seconds
+    } else {
+        (seconds + 59) / 60
+    }
+    let unit = if seconds < 60 { "second" } else { "minute" }
+    let plural = if count == 1 { "" } else { "s" }
+    " (in ${count} ${unit}${plural})"
+}
+
+priv fn utc_zone() -> LocalZone {
+    LocalZone { abbrev: "UTC".clone(), offset: 0 }
+}
+
+priv fn read_zone_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn tzif_u32(data: Vec<u8>, at: u64) -> Option<u64> {
+    if at + 4 > data.len() {
+        return .None
+    }
+    let b0 = data[at].to_u64()
+    let b1 = data[at + 1].to_u64()
+    let b2 = data[at + 2].to_u64()
+    let b3 = data[at + 3].to_u64()
+    .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+priv fn tzif_i32(data: Vec<u8>, at: u64) -> Option<i64> {
+    let raw = tzif_u32(data, at) ?? return .None
+    if raw >= 2147483648 {
+        .Some(raw.to_i64() - 4294967296)
+    } else {
+        .Some(raw.to_i64())
+    }
+}
+
+priv fn tzif_i64(data: Vec<u8>, at: u64) -> Option<i64> {
+    let hi = tzif_u32(data.clone(), at) ?? return .None
+    let lo = tzif_u32(data, at + 4) ?? return .None
+    let upper = if hi >= 2147483648 {
+        hi.to_i64() - 4294967296
+    } else {
+        hi.to_i64()
+    }
+    .Some(upper * 4294967296 + lo.to_i64())
+}
+
+priv fn tzif_magic(data: Vec<u8>, at: u64) -> bool {
+    if at + 4 > data.len() {
+        return false
+    }
+    data[at] == 'T' && data[at + 1] == 'Z' && data[at + 2] == 'i' && data[at + 3] == 'f'
+}
+
+priv fn tz_footer(data: Vec<u8>, after_block: u64) -> str {
+    if after_block >= data.len() || data[after_block] != '\n' {
+        return ""
+    }
+    let out = ""
+    let i = after_block + 1
+    while i < data.len() && data[i] != '\n' {
+        std.text.push_scalar(mut out, data[i].to_u32())
+        i += 1
+    }
+    out
+}
+
+priv fn tzif_abbrev(
+    data: Vec<u8>,
+    abbrev_start: u64,
+    charcnt: u64,
+    index: u64,
+) -> Option<str> {
+    if index >= charcnt {
+        return .None
+    }
+    let out = ""
+    let i = abbrev_start + index
+    let end = abbrev_start + charcnt
+    while i < end && data[i] != 0 {
+        std.text.push_scalar(mut out, data[i].to_u32())
+        i += 1
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn tzif_type_zone(
+    data: Vec<u8>,
+    types_start: u64,
+    typecnt: u64,
+    abbrev_start: u64,
+    charcnt: u64,
+    type_index: u64,
+) -> Option<LocalZone> {
+    if type_index >= typecnt {
+        return .None
+    }
+    let at = types_start + type_index * 6
+    if at + 6 > data.len() {
+        return .None
+    }
+    let offset = tzif_i32(data.clone(), at) ?? return .None
+    let abbrev_index = data[at + 5].to_u64()
+    let abbrev = tzif_abbrev(data, abbrev_start, charcnt, abbrev_index) ?? return .None
+    .Some(LocalZone { abbrev: abbrev, offset: offset })
+}
+
+priv fn tzif_default_type(
+    data: Vec<u8>,
+    types_start: u64,
+    typecnt: u64,
+) -> u64 {
+    let i: u64 = 0
+    while i < typecnt {
+        let at = types_start + i * 6
+        if at + 6 > data.len() {
+            break
+        }
+        if data[at + 4] == 0 {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn tzif_select(
+    data: Vec<u8>,
+    trans_start: u64,
+    trans_size: u64,
+    timecnt: u64,
+    types_start: u64,
+    typecnt: u64,
+    abbrev_start: u64,
+    charcnt: u64,
+    footer: str,
+    unix_secs: i64,
+) -> Option<LocalZone> {
+    if typecnt == 0 || charcnt == 0 {
+        return .None
+    }
+    if !footer.is_empty() {
+        let use_footer = if timecnt == 0 {
+            true
+        } else {
+            let last_at = trans_start + (timecnt - 1) * trans_size
+            let last_trans = if trans_size == 8 {
+                tzif_i64(data.clone(), last_at) ?? return .None
+            } else {
+                tzif_i32(data.clone(), last_at) ?? return .None
+            }
+            unix_secs > last_trans
+        }
+        if use_footer {
+            match parse_posix_tz(footer.clone(), unix_secs) {
+                .Some(zone) => return .Some(zone),
+                .None => (),
+            }
+        }
+    }
+    let mut_trans_index: Option<u64> = .None
+    let i: u64 = 0
+    while i < timecnt {
+        let at = trans_start + i * trans_size
+        let when = if trans_size == 8 {
+            tzif_i64(data.clone(), at) ?? return .None
+        } else {
+            tzif_i32(data.clone(), at) ?? return .None
+        }
+        if when <= unix_secs {
+            mut_trans_index = .Some(i)
+        } else {
+            break
+        }
+        i += 1
+    }
+    let type_index = match mut_trans_index {
+        .Some(index) => {
+            let idx_at = trans_start + timecnt * trans_size + index
+            if idx_at >= data.len() {
+                return .None
+            }
+            data[idx_at].to_u64()
+        },
+        .None => tzif_default_type(data.clone(), types_start, typecnt),
+    }
+    tzif_type_zone(data, types_start, typecnt, abbrev_start, charcnt, type_index)
+}
+
+priv fn tz_from_data(data: Vec<u8>, unix_secs: i64) -> Option<LocalZone> {
+    if data.len() < 44 || !tzif_magic(data.clone(), 0) {
+        return .None
+    }
+    let v1_isut = tzif_u32(data.clone(), 20) ?? return .None
+    let v1_isstd = tzif_u32(data.clone(), 24) ?? return .None
+    let v1_leap = tzif_u32(data.clone(), 28) ?? return .None
+    let v1_time = tzif_u32(data.clone(), 32) ?? return .None
+    let v1_type = tzif_u32(data.clone(), 36) ?? return .None
+    let v1_char = tzif_u32(data.clone(), 40) ?? return .None
+    if v1_isut > data.len() || v1_isstd > data.len() || v1_leap > data.len() ||
+       v1_time > data.len() || v1_type > data.len() || v1_char > data.len() {
+        return .None
+    }
+    let v1_end = 44 + v1_time * 4 + v1_time + v1_type * 6 + v1_char +
+        v1_leap * 8 + v1_isstd + v1_isut
+    if v1_end > data.len() {
+        return .None
+    }
+    let version = data[4]
+    let use_second = (version == '2' || version == '3' || version == '4') &&
+        v1_end + 44 <= data.len() && tzif_magic(data.clone(), v1_end)
+    if !use_second {
+        let trans_start = 44
+        let types_start = trans_start + v1_time * 4 + v1_time
+        let abbrev_start = types_start + v1_type * 6
+        return tzif_select(
+            data.clone(),
+            trans_start,
+            4,
+            v1_time,
+            types_start,
+            v1_type,
+            abbrev_start,
+            v1_char,
+            "".clone(),
+            unix_secs,
+        )
+    }
+    let second = v1_end
+    let v2_isut = tzif_u32(data.clone(), second + 20) ?? return .None
+    let v2_isstd = tzif_u32(data.clone(), second + 24) ?? return .None
+    let v2_leap = tzif_u32(data.clone(), second + 28) ?? return .None
+    let v2_time = tzif_u32(data.clone(), second + 32) ?? return .None
+    let v2_type = tzif_u32(data.clone(), second + 36) ?? return .None
+    let v2_char = tzif_u32(data.clone(), second + 40) ?? return .None
+    if v2_isut > data.len() || v2_isstd > data.len() || v2_leap > data.len() ||
+       v2_time > data.len() || v2_type > data.len() || v2_char > data.len() {
+        return .None
+    }
+    let trans_size = if v2_isut > 0 { 8 } else { 4 }
+    let trans_start = second + 44
+    let types_start = trans_start + v2_time * trans_size + v2_time
+    let abbrev_start = types_start + v2_type * 6
+    let block_end = abbrev_start + v2_char + v2_leap * 12 + v2_isstd + v2_isut
+    if block_end > data.len() {
+        return .None
+    }
+    let footer = tz_footer(data.clone(), block_end)
+    tzif_select(
+        data,
+        trans_start,
+        trans_size,
+        v2_time,
+        types_start,
+        v2_type,
+        abbrev_start,
+        v2_char,
+        footer,
+        unix_secs,
+    )
+}
+
+priv fn parse_posix_name(text: str, start: u64) -> Option<PosixName> {
+    if start >= text.len() {
+        return .None
+    }
+    if text.byte(start) == '<' {
+        let i = start + 1
+        while i < text.len() && text.byte(i) != '>' {
+            let c = text.byte(i)
+            if c == '<' || c == '\n' {
+                return .None
+            }
+            i += 1
+        }
+        if i >= text.len() || i == start + 1 {
+            return .None
+        }
+        let inner: view str = text[start + 1..i]
+        return .Some(PosixName { text: inner.clone(), next: i + 1 })
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            break
+        }
+        i += 1
+    }
+    if i == start {
+        return .None
+    }
+    let name: view str = text[start..i]
+    .Some(PosixName { text: name.clone(), next: i })
+}
+
+priv fn parse_posix_offset(text: str, start: u64) -> Option<PosixOffset> {
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    let negative = false
+    if text.byte(i) == '+' {
+        i += 1
+    } else if text.byte(i) == '-' {
+        negative = true
+        i += 1
+    }
+    let hour_start = i
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        i += 1
+    }
+    if i == hour_start {
+        return .None
+    }
+    let hour_text: view str = text[hour_start..i]
+    let hours = std.num.parse_u64(hour_text.clone()) ?? return .None
+    if hours > 100000 {
+        return .None
+    }
+    let mut_seconds = (hours * 3600).to_i64()
+    if i < text.len() && text.byte(i) == ':' {
+        i += 1
+        let minute_start = i
+        while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            i += 1
+        }
+        if i == minute_start {
+            return .None
+        }
+        let minute_text: view str = text[minute_start..i]
+        let minutes = std.num.parse_u64(minute_text.clone()) ?? return .None
+        if minutes > 59 {
+            return .None
+        }
+        mut_seconds += (minutes * 60).to_i64()
+        if i < text.len() && text.byte(i) == ':' {
+            i += 1
+            let second_start = i
+            while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+                i += 1
+            }
+            if i == second_start {
+                return .None
+            }
+            let second_text: view str = text[second_start..i]
+            let seconds = std.num.parse_u64(second_text.clone()) ?? return .None
+            if seconds > 59 {
+                return .None
+            }
+            mut_seconds += seconds.to_i64()
+        }
+    }
+    if negative {
+        mut_seconds = 0 - mut_seconds
+    }
+    .Some(PosixOffset { seconds: mut_seconds, next: i })
+}
+
+priv fn parse_posix_rule_time(raw: str) -> Option<i64> {
+    let parsed = parse_posix_offset(raw.clone(), 0) ?? return .None
+    if parsed.next != raw.len() {
+        return .None
+    }
+    .Some(parsed.seconds)
+}
+
+priv fn parse_posix_rule(rule: str) -> Option<PosixRule> {
+    if rule.is_empty() {
+        return .None
+    }
+    let slash = find_opt(rule.clone(), "/", 0)
+    let date_text: str = match slash {
+        .Some(at) => rule[..at].clone(),
+        .None => rule.clone(),
+    }
+    let time_secs: i64 = match slash {
+        .Some(at) => parse_posix_rule_time(rule[at + 1..].clone()) ?? return .None,
+        .None => 7200,
+    }
+    if date_text.is_empty() {
+        return .None
+    }
+    if date_text.byte(0) == 'M' {
+        let parts = date_text[1..].clone().split(".")
+        if parts.len() != 3 {
+            return .None
+        }
+        let month = parse_digits_u64(parts[0].clone()) ?? return .None
+        let week = parse_digits_u64(parts[1].clone()) ?? return .None
+        let weekday = parse_digits_u64(parts[2].clone()) ?? return .None
+        if month < 1 || month > 12 || week < 1 || week > 5 || weekday > 6 {
+            return .None
+        }
+        return .Some(PosixRule {
+            kind: 0,
+            month: month,
+            week: week,
+            weekday: weekday,
+            day: 0,
+            time_secs: time_secs,
+        })
+    }
+    if date_text.byte(0) == 'J' {
+        let day = parse_digits_u64(date_text[1..].clone()) ?? return .None
+        if day < 1 || day > 365 {
+            return .None
+        }
+        return .Some(PosixRule {
+            kind: 1,
+            month: 0,
+            week: 0,
+            weekday: 0,
+            day: day,
+            time_secs: time_secs,
+        })
+    }
+    let day = parse_digits_u64(date_text.clone()) ?? return .None
+    if day > 365 {
+        return .None
+    }
+    .Some(PosixRule {
+        kind: 2,
+        month: 0,
+        week: 0,
+        weekday: 0,
+        day: day,
+        time_secs: time_secs,
+    })
+}
+
+priv fn posix_rule_days(year: i64, rule: PosixRule) -> Option<i64> {
+    if rule.kind == 0 {
+        if rule.month < 1 || rule.month > 12 || rule.week < 1 || rule.week > 5 ||
+           rule.weekday > 6 {
+            return .None
+        }
+        let first = civil_days(year, rule.month, 1)
+        let sunday_wday = floor_mod(first + 4, 7)
+        let delta = floor_mod(rule.weekday.to_i64() - sunday_wday, 7)
+        let mut_day = 1 + delta + (rule.week.to_i64() - 1) * 7
+        let max_day = days_in_month(year, rule.month).to_i64()
+        if rule.week == 5 && mut_day > max_day {
+            mut_day -= 7
+        }
+        if mut_day < 1 || mut_day > max_day {
+            return .None
+        }
+        return .Some(first + mut_day - 1)
+    }
+    if rule.kind == 1 {
+        if rule.day < 1 || rule.day > 365 {
+            return .None
+        }
+        let start = civil_days(year, 1, 1)
+        let extra: i64 = if is_leap_year(year) && rule.day >= 60 { 1 } else { 0 }
+        return .Some(start + rule.day.to_i64() - 1 + extra)
+    }
+    if rule.kind == 2 {
+        if rule.day > 365 {
+            return .None
+        }
+        return .Some(civil_days(year, 1, 1) + rule.day.to_i64())
+    }
+    .None
+}
+
+priv fn parse_posix_tz(footer: str, unix_secs: i64) -> Option<LocalZone> {
+    if footer.is_empty() {
+        return .None
+    }
+    let std_name_res = parse_posix_name(footer.clone(), 0) ?? return .None
+    let std_offset_res = parse_posix_offset(footer.clone(), std_name_res.next) ?? return .None
+    let std_offset = 0 - std_offset_res.seconds
+    let mut_pos = std_offset_res.next
+    if mut_pos >= footer.len() {
+        return .Some(LocalZone {
+            abbrev: std_name_res.text,
+            offset: std_offset,
+        })
+    }
+    let dst_name_res = parse_posix_name(footer.clone(), mut_pos) ?? return .None
+    mut_pos = dst_name_res.next
+    let mut_dst_offset = std_offset + 3600
+    if mut_pos < footer.len() && footer.byte(mut_pos) != ',' {
+        let dst_offset_res = parse_posix_offset(footer.clone(), mut_pos) ?? return .None
+        mut_dst_offset = 0 - dst_offset_res.seconds
+        mut_pos = dst_offset_res.next
+    }
+    if mut_pos >= footer.len() || footer.byte(mut_pos) != ',' {
+        return .None
+    }
+    let rules_text: view str = footer[mut_pos + 1..]
+    let parts = rules_text.clone().split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let start_rule = parse_posix_rule(parts[0].clone()) ?? return .None
+    let end_rule = parse_posix_rule(parts[1].clone()) ?? return .None
+    let year = civil_from_unix(unix_secs).year
+    let start_day = posix_rule_days(year, start_rule.clone()) ?? return .None
+    let end_day = posix_rule_days(year, end_rule.clone()) ?? return .None
+    let start_unix = start_day * 86400 + start_rule.time_secs - std_offset
+    let end_unix = end_day * 86400 + end_rule.time_secs - mut_dst_offset
+    let in_dst = if start_unix <= end_unix {
+        unix_secs >= start_unix && unix_secs < end_unix
+    } else {
+        unix_secs >= start_unix || unix_secs < end_unix
+    }
+    if in_dst {
+        return .Some(LocalZone {
+            abbrev: dst_name_res.text,
+            offset: mut_dst_offset,
+        })
+    }
+    .Some(LocalZone {
+        abbrev: std_name_res.text,
+        offset: std_offset,
+    })
+}
+
+priv fn local_zone_at(unix_secs: i64) -> LocalZone needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("TZ") {
+        .Some(raw_value) => {
+            let raw = raw_value
+            if raw.starts_with(":") {
+                raw = raw[1..].clone()
+            }
+            if raw.is_empty() {
+                return utc_zone()
+            }
+            let path = if raw.starts_with("/") {
+                raw.clone()
+            } else {
+                "/usr/share/zoneinfo/${raw}"
+            }
+            match read_zone_file(path) {
+                .Some(data) => {
+                    match tz_from_data(data, unix_secs) {
+                        .Some(zone) => return zone,
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            if !raw.starts_with("/") {
+                match parse_posix_tz(raw, unix_secs) {
+                    .Some(zone) => return zone,
+                    .None => (),
+                }
+            }
+            utc_zone()
+        },
+        .None => {
+            match read_zone_file("/etc/localtime".clone()) {
+                .Some(data) => {
+                    match tz_from_data(data, unix_secs) {
+                        .Some(zone) => return zone,
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            utc_zone()
+        },
+    }
+}
+
+priv fn build_not_open_info(
+    ticks: u64,
+    server_time: Option<i64>,
+) -> NotOpenInfo needs { std.sys.Env, std.sys.Fs } {
+    let delta_ticks = ticks - UNIX_EPOCH_TICKS
+    let opens_whole = (delta_ticks / 10000000).to_i64()
+    let remainder = delta_ticks % 10000000
+    let seconds: Option<u64> = match server_time {
+        .Some(read_secs) => {
+            let diff = opens_whole - read_secs
+            if diff < 0 {
+                .Some(0)
+            } else {
+                let mut_value = diff.to_u64()
+                if remainder > 0 {
+                    mut_value += 1
+                }
+                .Some(mut_value)
+            }
+        },
+        .None => .None,
+    }
+    let zone = local_zone_at(opens_whole)
+    let local_civil = civil_from_unix(opens_whole + zone.offset)
+    let local_time = ""
+    push_two(mut local_time, local_civil.hour)
+    local_time.push(":")
+    push_two(mut local_time, local_civil.minute)
+    let relative = match seconds {
+        .Some(value) => relative_suffix(value),
+        .None => "".clone(),
+    }
+    let month_name = month_long_name(local_civil.month)
+    let message = "This quiz opens at ${local_time} ${zone.abbrev} on ${local_civil.day} ${month_name} ${local_civil.year}${relative}. Nothing was started."
+    NotOpenInfo {
+        opens_at: utc_iso(opens_whole),
+        seconds_until_open: seconds,
+        message: message,
+    }
+}
 
 priv struct Pair {
     name: str

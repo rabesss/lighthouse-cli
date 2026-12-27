@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
+import time
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from auth_parity.harness import parse_json_document
 from write_parity.support import (
@@ -44,6 +48,7 @@ REFUSE_START_PROCESSING = (
 )
 REFUSE_START_PASSWORD = "This quiz needs a password, which the CLI does not support."
 REFUSE_START_ROLE = "Brightspace does not let an impersonated role take a quiz."
+_UNIX_EPOCH_TICKS = 621_355_968_000_000_000
 
 
 def _bootstrap() -> bytes:
@@ -541,3 +546,164 @@ def att_01_attempt_start_password_and_role(tc: Any) -> dict[str, Any]:
         )
         results[name] = message
     return {"refusals": results}
+
+
+def _local_text(opens_at: int, zone: str) -> str:
+    local = datetime.fromtimestamp(opens_at, timezone.utc).astimezone(ZoneInfo(zone))
+    return f"{local:%H:%M} {local:%Z} on {local.day} {local:%B %Y}"
+
+
+def _relative_text(seconds: int) -> str:
+    if not 0 < seconds < 3600:
+        return ""
+    if seconds < 60:
+        count, unit = seconds, "second"
+    else:
+        count, unit = math.ceil(seconds / 60), "minute"
+    return f" (in {count} {unit}{'' if count == 1 else 's'})"
+
+
+def _not_open_message(opens_at: int, seconds: int, zone: str) -> str:
+    return (
+        f"This quiz opens at {_local_text(opens_at, zone)}"
+        f"{_relative_text(seconds)}. Nothing was started."
+    )
+
+
+def _countdown_ticks(opens_at: int) -> int:
+    return _UNIX_EPOCH_TICKS + opens_at * 10_000_000
+
+
+@case(
+    "ATT-01-attempt-start-not-open",
+    "learner attempt start before quiz opens reports opens_at UTC and relative/local representation without writes",
+    "ATT-01",
+)
+def att_01_attempt_start_not_open(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    zone = "Asia/Kolkata"
+    fixed_opens_at = int(
+        datetime(2030, 5, 6, 7, 8, 9, tzinfo=timezone.utc).timestamp()
+    )
+    now_base = int(time.time())
+    scenarios: list[tuple[str, int, bool]] = [
+        ("fixed-utc-local-date", fixed_opens_at, False),
+        ("relative-minutes", now_base + 190, True),
+        ("relative-seconds", now_base + 35, True),
+    ]
+    results: dict[str, Any] = {}
+    for name, opens_at, expect_relative in scenarios:
+        label = f"not-open-{name}"
+        countdown = f"\tStartCountdown({_countdown_ticks(opens_at)});"
+        summary = _summary_page(
+            start="true",
+            resume="false",
+            button="Start Quiz!",
+            disabled=True,
+            countdown=countdown,
+        )
+        install_routes(tc, _routes(summary))
+        before_state = _state_without_locks(tc.config)
+        before_time = time.time()
+        result = tc.run(_start_argv(tc), extra_env={"TZ": zone})
+        after_time = time.time()
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            if not isinstance(doc, dict) or set(doc) != {"ok", "error", "details"}:
+                raise AssertionError(
+                    f"{label}: native not-open envelope mismatch: {doc!r}"
+                )
+            if doc.get("ok") is not False:
+                raise AssertionError(f"{label}: native not-open ok mismatch: {doc!r}")
+            err = doc.get("error")
+            if (
+                not isinstance(err, dict)
+                or set(err) != {"code", "message"}
+                or err.get("code") != "refused"
+            ):
+                raise AssertionError(f"{label}: native not-open error mismatch: {doc!r}")
+            details = doc.get("details")
+            if not isinstance(details, dict) or set(details) != {
+                "opens_at",
+                "seconds_until_open",
+            }:
+                raise AssertionError(
+                    f"{label}: native not-open details mismatch: {doc!r}"
+                )
+            opens_at_value = details.get("opens_at")
+            seconds = details.get("seconds_until_open")
+            message_value = err.get("message")
+        else:
+            if not isinstance(doc, dict) or set(doc) != {
+                "mode",
+                "course_id",
+                "quiz_id",
+                "error",
+                "opens_at",
+                "seconds_until_open",
+            }:
+                raise AssertionError(f"{label}: reference not-open envelope mismatch: {doc!r}")
+            if (
+                doc.get("mode") != "learner"
+                or doc.get("course_id") != COURSE_ID
+                or doc.get("quiz_id") != QUIZ_ID
+            ):
+                raise AssertionError(f"{label}: reference not-open identity mismatch: {doc!r}")
+            opens_at_value = doc.get("opens_at")
+            seconds = doc.get("seconds_until_open")
+            message_value = doc.get("error")
+        allowed_seconds = {
+            max(0, math.ceil(opens_at - second))
+            for second in range(int(before_time), int(after_time) + 1)
+        }
+        if type(seconds) is not int or seconds not in allowed_seconds:
+            raise AssertionError(
+                f"{label}: seconds_until_open {seconds!r} not in {sorted(allowed_seconds)!r}"
+            )
+        expected_iso = (
+            datetime.fromtimestamp(opens_at, timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+        if opens_at_value != expected_iso:
+            raise AssertionError(
+                f"{label}: opens_at mismatch: {opens_at_value!r} != {expected_iso!r}"
+            )
+        expected_message = _not_open_message(opens_at, seconds, zone)
+        if expect_relative and " (in " not in expected_message:
+            raise AssertionError(f"{label}: expected relative suffix in {expected_message!r}")
+        if not expect_relative and " (in " in expected_message:
+            raise AssertionError(f"{label}: unexpected relative suffix in {expected_message!r}")
+        if message_value != expected_message:
+            raise AssertionError(
+                f"{label}: message mismatch: {message_value!r} != {expected_message!r}"
+            )
+        if result.stderr != expected_message + "\n":
+            raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+            label,
+            cookies=cookies,
+        )
+        if any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{label}: unexpected non-GET request")
+        if (tc.config / "learner-10-20.json").exists():
+            raise AssertionError(f"{label}: learner cursor was created")
+        after_state = _state_without_locks(tc.config)
+        if after_state != before_state:
+            raise AssertionError(
+                f"{label}: config changed: {sorted(after_state)!r} != {sorted(before_state)!r}"
+            )
+        assert_no_secrets_in_result(result, secrets, label)
+        results[name] = {
+            "opens_at": expected_iso,
+            "seconds_until_open": seconds,
+            "message": expected_message,
+        }
+    return {"not_open": results}
