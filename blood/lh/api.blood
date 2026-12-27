@@ -701,7 +701,7 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
         current = resolved
         pages += 1
     }
-    .Err("Pagination exceeded the maximum page count.")
+    .Err(network_message())
 }
 
 priv fn pagination_next(base_path: str, next: str) -> Option<str> {
