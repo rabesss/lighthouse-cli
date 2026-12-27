@@ -3296,3 +3296,498 @@ def create_05_assessment_write_csrf_bootstrap_retry(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("CREATE-05 failed: " + " | ".join(failures))
     return {"scenarios": 10}
+
+
+# ---------------------------------------------------------------------------
+# CREATE-06 — explicit opt-in gate for real assessment creation
+# ---------------------------------------------------------------------------
+
+CREATE06_QUIZ_COURSE = 22985
+CREATE06_ASSIGNMENT_COURSE = 22985
+
+
+@case(
+    "CREATE-06-real-assessment-create-opt-in-gate",
+    "explicit --allow-real-assessment-create gate, env bypasses, dry-run without opt-in, confirmation retained and remote-write help",
+    "CREATE-06",
+)
+def create_06_real_assessment_create_opt_in_gate(tc: Any) -> dict[str, Any]:
+    _, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _assert_config_unchanged(label: str) -> None:
+        after = tree_state(tc.config)
+        if after != config_before:
+            raise AssertionError(f"{label}: config/session tree changed")
+
+    def _assert_no_requests(result: Any, label: str) -> None:
+        if result.requests:
+            raise AssertionError(
+                f"{label}: unexpected fixture requests: {len(result.requests)}"
+            )
+
+    def _assert_clean(result: Any, label: str) -> None:
+        _assert_no_requests(result, label)
+        _assert_no_leaks(result, secrets, label)
+        _assert_config_unchanged(label)
+
+    def _assert_gate_refusal(
+        result: Any, label: str, message: str, *, json_mode: bool
+    ) -> None:
+        if json_mode:
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code="refused",
+                native_details=None,
+                reference_doc={},
+            )
+        else:
+            expect_exit(result, 1, label)
+            if result.stdout != "":
+                raise AssertionError(
+                    f"{label}: expected empty human stdout, got {result.stdout[:300]!r}"
+                )
+            actual = canonical_message(stderr_error_line(result))
+            if actual != canonical_message(message):
+                raise AssertionError(
+                    f"{label}: stderr mismatch: {result.stderr[:300]!r}"
+                )
+        _assert_clean(result, label)
+
+    def _assert_cancelled(result: Any, label: str, *, tty: bool = False) -> None:
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            expected = {
+                "ok": False,
+                "error": {"code": "cancelled", "message": CREATE_NEEDS_YES},
+                "details": {"cancelled": True},
+            }
+        else:
+            expected = {"cancelled": True}
+        if doc != expected:
+            raise AssertionError(
+                f"{label}: cancel document mismatch: {doc!r} != {expected!r}"
+            )
+        if tty:
+            if CREATE_NEEDS_YES not in result.stderr:
+                raise AssertionError(
+                    f"{label}: missing cancellation message: {result.stderr[:300]!r}"
+                )
+        elif canonical_message(stderr_error_line(result)) != canonical_message(
+            CREATE_NEEDS_YES
+        ):
+            raise AssertionError(
+                f"{label}: missing cancellation message: {result.stderr[:300]!r}"
+            )
+        _assert_clean(result, label)
+
+    def _dry_run(leaf: str, *, with_opt_in: bool) -> None:
+        label = (
+            f"dry-run {leaf} {'with' if with_opt_in else 'without'} opt-in"
+        )
+        empty_config = tc.root / f"create06-{label.replace(' ', '-')}"
+        empty_config.mkdir(mode=0o700, exist_ok=True)
+        empty_config.chmod(0o700)
+        env_key = "LH_CONFIG_DIR" if tc.is_native else "LIGHTHOUSE_CONFIG_DIR"
+        if leaf == "quiz":
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                dry_run=True,
+                json_output=True,
+                allow_real_native=with_opt_in,
+            )
+            expected = _expected_dry_run(name="Practice")
+        else:
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                dry_run=True,
+                json_output=True,
+                allow_real_native=with_opt_in,
+            )
+            expected = _expected_assignment_dry_run(
+                course_id=CREATE06_ASSIGNMENT_COURSE, name="Practice"
+            )
+        result = tc.run(argv, extra_env={env_key: str(empty_config)})
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:300]!r}"
+            )
+        data = parse_success(tc, result, label)
+        if data != expected:
+            raise AssertionError(
+                f"{label}: dry-run document mismatch: {data!r} != {expected!r}"
+            )
+        _assert_no_requests(result, label)
+        if list(empty_config.iterdir()):
+            raise AssertionError(f"{label}: dry-run created config files")
+        _assert_no_leaks(result, secrets, label)
+
+    def _cancel_non_tty(leaf: str) -> None:
+        label = f"non-TTY cancel {leaf} with opt-in"
+        if leaf == "quiz":
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                json_output=True,
+                allow_real_native=True,
+            )
+        else:
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                json_output=True,
+                allow_real_native=True,
+            )
+        _assert_cancelled(tc.run(argv), label)
+
+    def _native_gate(leaf: str, *, json_mode: bool) -> None:
+        if not tc.is_native:
+            return
+        message = (
+            CREATE_NEEDS_OPT_IN
+            if leaf == "quiz"
+            else CREATE04_NEEDS_OPT_IN
+        )
+        label = f"native {leaf} missing opt-in {'json' if json_mode else 'human'}"
+        if leaf == "quiz":
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                yes=True,
+                json_output=json_mode,
+            )
+        else:
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                yes=True,
+                json_output=json_mode,
+            )
+        result = tc.run(argv)
+        _assert_gate_refusal(result, label, message, json_mode=json_mode)
+
+    def _native_env_bypass(leaf: str) -> None:
+        if not tc.is_native:
+            return
+        message = (
+            CREATE_NEEDS_OPT_IN
+            if leaf == "quiz"
+            else CREATE04_NEEDS_OPT_IN
+        )
+        label = f"native {leaf} env opt-in bypass"
+        extra_env = {
+            "LH_ALLOW_REAL_ASSESSMENT_CREATE": "1",
+            "LIGHTHOUSE_ALLOW_REAL_ASSESSMENT_CREATE": "true",
+            "LH_ALLOW_REAL_ASSESSMENT_CREATION": "yes",
+            "LIGHTHOUSE_ALLOW_REAL_ASSESSMENT_CREATION": "1",
+            "LH_ALLOW_ASSESSMENT_CREATE": "1",
+            "LIGHTHOUSE_ALLOW_ASSESSMENT_CREATE": "true",
+            "LH_REAL_ASSESSMENT_CREATE": "1",
+            "LIGHTHOUSE_REAL_ASSESSMENT_CREATE": "1",
+        }
+        if leaf == "quiz":
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                yes=True,
+                json_output=True,
+            )
+        else:
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                yes=True,
+                json_output=True,
+            )
+        result = tc.run(argv, extra_env=extra_env)
+        _assert_gate_refusal(result, label, message, json_mode=True)
+
+    def _native_missing_session(leaf: str) -> None:
+        if not tc.is_native:
+            return
+        message = (
+            CREATE_NEEDS_OPT_IN
+            if leaf == "quiz"
+            else CREATE04_NEEDS_OPT_IN
+        )
+        label = f"native {leaf} missing session no opt-in"
+        empty_config = tc.root / f"create06-empty-{leaf}"
+        empty_config.mkdir(mode=0o700, exist_ok=True)
+        empty_config.chmod(0o700)
+        if leaf == "quiz":
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                yes=True,
+                json_output=True,
+            )
+        else:
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                yes=True,
+                json_output=True,
+            )
+        result = tc.run(argv, extra_env={"LH_CONFIG_DIR": str(empty_config)})
+        _assert_gate_refusal(result, label, message, json_mode=True)
+        if list(empty_config.iterdir()):
+            raise AssertionError(f"{label}: gate wrote config files")
+
+    def _native_tty_no_opt_in(leaf: str) -> None:
+        if not tc.is_native:
+            return
+        message = (
+            CREATE_NEEDS_OPT_IN
+            if leaf == "quiz"
+            else CREATE04_NEEDS_OPT_IN
+        )
+        prompt = (
+            f"Create a hidden {leaf} in course "
+            f"{CREATE06_QUIZ_COURSE}? [y/N]:"
+        )
+        label = f"native TTY {leaf} missing opt-in"
+        if leaf == "quiz":
+            install_routes(tc, _quiz_routes())
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                json_output=True,
+            )
+        else:
+            install_routes(tc, _assignment_routes())
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                json_output=True,
+            )
+        result = run_scripted_tty(tc, argv, timeout=10.0)
+        _assert_gate_refusal(result, label, message, json_mode=True)
+        if prompt in result.stderr or prompt in result.stdout:
+            raise AssertionError(f"{label}: prompted before refusing opt-in")
+
+    def _tty_decline(leaf: str) -> None:
+        label = f"TTY {leaf} decline after opt-in"
+        prompt = (
+            f"Create a hidden {leaf} in course "
+            f"{CREATE06_QUIZ_COURSE}? [y/N]:"
+        )
+        if leaf == "quiz":
+            install_routes(tc, _quiz_routes())
+            argv = _quiz_create_argv(
+                tc,
+                str(CREATE06_QUIZ_COURSE),
+                name="Practice",
+                json_output=True,
+                allow_real_native=True,
+            )
+        else:
+            install_routes(tc, _assignment_routes())
+            argv = _assignment_create_argv(
+                tc,
+                str(CREATE06_ASSIGNMENT_COURSE),
+                name="Practice",
+                json_output=True,
+                allow_real_native=True,
+            )
+        result = run_scripted_tty(
+            tc,
+            argv,
+            actions=[TtyAction(prompt, "\n", stream="stderr")],
+            timeout=15.0,
+        )
+        if prompt not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing stderr prompt: {result.stderr[:400]!r}"
+            )
+        if prompt in result.stdout:
+            raise AssertionError(f"{label}: prompt leaked to stdout")
+        _assert_cancelled(result, label, tty=True)
+
+    def _malformed_opt_in(leaf: str) -> None:
+        label = f"malformed opt-in syntax {leaf}"
+        tokens = (
+            "--allow-real-assessment-create=true",
+            "--allow-real-assessment-create=1",
+            "--allow-real-assessment",
+        )
+        for token in tokens:
+            if leaf == "quiz":
+                argv = _quiz_create_argv(
+                    tc,
+                    str(CREATE06_QUIZ_COURSE),
+                    name="Practice",
+                    yes=True,
+                    json_output=True,
+                    extra=(token,),
+                )
+            else:
+                argv = _assignment_create_argv(
+                    tc,
+                    str(CREATE06_ASSIGNMENT_COURSE),
+                    name="Practice",
+                    yes=True,
+                    json_output=True,
+                    extra=(token,),
+                )
+            result = tc.run(argv)
+            expect_exit(result, 1, f"{label} {token}")
+            doc = parse_json_document(result.stdout)
+            if tc.is_native:
+                expected = {
+                    "ok": False,
+                    "error": {"code": "usage", "message": USAGE_MESSAGE},
+                }
+            else:
+                expected = {"error": USAGE_MESSAGE}
+            if doc != expected:
+                raise AssertionError(
+                    f"{label} {token}: usage document mismatch: {doc!r} != {expected!r}"
+                )
+            if "Usage:" not in result.stderr or USAGE_MESSAGE not in result.stderr:
+                raise AssertionError(
+                    f"{label} {token}: missing sanitized usage diagnostics"
+                )
+            _assert_clean(result, f"{label} {token}")
+
+    def _help(leaf: str) -> None:
+        label = f"help {leaf}"
+        if leaf == "quiz":
+            argv = _quiz_create_argv(
+                tc, str(CREATE06_QUIZ_COURSE), extra=("--help",)
+            )
+            expected_option = (
+                "--allow-real-assessment-create  "
+                "Required opt-in for a real remote creation."
+            )
+        else:
+            argv = _assignment_create_argv(
+                tc, str(CREATE06_ASSIGNMENT_COURSE), extra=("--help",)
+            )
+            expected_option = (
+                "--allow-real-assessment-create  "
+                "Required opt-in for a real remote creation."
+            )
+        result = tc.run(argv)
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:300]!r}"
+            )
+        if "Usage:" not in result.stdout:
+            raise AssertionError(f"{label}: help lacks Usage line")
+        if tc.is_native:
+            if (
+                "This remote write requires --allow-real-assessment-create."
+                not in result.stdout
+            ):
+                raise AssertionError(f"{label}: help lacks remote-write label")
+            if expected_option not in result.stdout:
+                raise AssertionError(
+                    f"{label}: help lacks remote-write opt-in option text"
+                )
+            for token in ("--dry-run", "--yes", "--json", "--help"):
+                if token not in result.stdout:
+                    raise AssertionError(f"{label}: help lacks {token}")
+        else:
+            if "--allow-real-assessment-create" in result.stdout:
+                raise AssertionError(
+                    f"{label}: reference help unexpectedly lists native opt-in"
+                )
+            for token in ("--dry-run", "--yes", "--json", "--help"):
+                if token not in result.stdout:
+                    raise AssertionError(f"{label}: help lacks {token}")
+        _assert_clean(result, label)
+
+    _check("dry-run-quiz-no-opt-in", lambda: _dry_run("quiz", with_opt_in=False))
+    _check(
+        "dry-run-assignment-no-opt-in",
+        lambda: _dry_run("assignment", with_opt_in=False),
+    )
+    _check("dry-run-quiz-with-opt-in", lambda: _dry_run("quiz", with_opt_in=True))
+    _check(
+        "dry-run-assignment-with-opt-in",
+        lambda: _dry_run("assignment", with_opt_in=True),
+    )
+    _check("cancel-quiz-with-opt-in", lambda: _cancel_non_tty("quiz"))
+    _check(
+        "cancel-assignment-with-opt-in",
+        lambda: _cancel_non_tty("assignment"),
+    )
+    _check(
+        "native-quiz-missing-opt-in-json",
+        lambda: _native_gate("quiz", json_mode=True),
+    )
+    _check(
+        "native-quiz-missing-opt-in-human",
+        lambda: _native_gate("quiz", json_mode=False),
+    )
+    _check(
+        "native-assignment-missing-opt-in-json",
+        lambda: _native_gate("assignment", json_mode=True),
+    )
+    _check(
+        "native-assignment-missing-opt-in-human",
+        lambda: _native_gate("assignment", json_mode=False),
+    )
+    _check("native-env-bypass-quiz", lambda: _native_env_bypass("quiz"))
+    _check(
+        "native-env-bypass-assignment",
+        lambda: _native_env_bypass("assignment"),
+    )
+    _check(
+        "native-missing-session-no-opt-in-quiz",
+        lambda: _native_missing_session("quiz"),
+    )
+    _check(
+        "native-missing-session-no-opt-in-assignment",
+        lambda: _native_missing_session("assignment"),
+    )
+    _check(
+        "native-tty-no-opt-in-quiz",
+        lambda: _native_tty_no_opt_in("quiz"),
+    )
+    _check(
+        "native-tty-no-opt-in-assignment",
+        lambda: _native_tty_no_opt_in("assignment"),
+    )
+    _check("tty-decline-quiz", lambda: _tty_decline("quiz"))
+    _check("tty-decline-assignment", lambda: _tty_decline("assignment"))
+    _check("malformed-opt-in-quiz", lambda: _malformed_opt_in("quiz"))
+    _check(
+        "malformed-opt-in-assignment",
+        lambda: _malformed_opt_in("assignment"),
+    )
+    _check("help-quiz", lambda: _help("quiz"))
+    _check("help-assignment", lambda: _help("assignment"))
+
+    assert_no_secrets_in_config(tc, secrets)
+    _assert_config_unchanged("final")
+    if failures:
+        raise AssertionError("CREATE-06 failed: " + " | ".join(failures))
+    return {"scenarios": 22}
