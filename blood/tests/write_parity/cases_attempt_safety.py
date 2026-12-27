@@ -854,6 +854,67 @@ def att_02_attempt_start_session_expired_after_identity(tc: Any) -> dict[str, An
     }
 
 
+def _run_pre_post_refusal(
+    tc: Any,
+    summary: bytes,
+    label: str,
+    message: str,
+    *,
+    forbidden: str | None = None,
+) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    routes = _start_routes(summary)
+    install_routes(tc, routes)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, label, ASSERT_PARITY)
+    _assert_refusal(tc, result, tagged, message)
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if any(request.method != "GET" for request in result.requests):
+        raise AssertionError(f"{tagged}: unexpected non-GET request")
+    if (tc.config / CURSOR_NAME).exists():
+        raise AssertionError(f"{tagged}: learner cursor was created")
+    lock_after = _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(result, secrets, tagged)
+    if forbidden is not None and (forbidden in result.stdout or forbidden in result.stderr):
+        raise AssertionError(f"{tagged}: refusal leaked a protected form value")
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "error": message,
+        "cursor_absent": True,
+        "lock_after": lock_after,
+        "exit": result.exit_code,
+    }
+
+
+@case(
+    "ATT-02-attempt-start-browser-hps",
+    "a summary carrying a browser handoff token refuses before POST without touching the cursor",
+    "ATT-02",
+)
+def att_02_attempt_start_browser_hps(tc: Any) -> dict[str, Any]:
+    token = "browser-handoff-token-sentinel"
+    return _run_pre_post_refusal(
+        tc,
+        _summary_page(fields={"hps": token}),
+        "browser-hps",
+        "This quiz needs a browser step (such as LockDown Browser) that the CLI cannot do.",
+        forbidden=token,
+    )
+
+
 @case(
     "ATT-02-attempt-start-malformed-process",
     "a malformed start process response leaves the sealed no-ID uncertain intent and does not replay the POST",
