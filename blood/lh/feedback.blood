@@ -17,6 +17,9 @@ const VISIBILITY: str = "draft: not published, not visible to the learner, no sc
 const SAVE_DRAFT_OPERATION: str = "save-draft-feedback"
 const GET_TIMEOUT_MS: u64 = 30000
 const GET_MAX_RESPONSE_BYTES: u64 = 16777216
+const WRITE_UNKNOWN_MESSAGE: str = "Write outcome unknown. Inspect the assessment before retrying."
+const UNVERIFIED_MESSAGE: str = "Feedback outcome unknown: it may have been saved, but it could not be verified as a draft. Inspect it in Brightspace before retrying."
+const APPEARS_PUBLISHED_MESSAGE: str = "Feedback outcome unknown: the readback shows this feedback as published, graded or scored, so the learner may see it. Check it in Brightspace now; do not retry."
 
 priv struct FeedbackArgs {
     course_id: u64
@@ -55,9 +58,37 @@ priv struct FeedbackTarget {
     fingerprint: str
 }
 
+priv struct PreparedTarget {
+    target: FeedbackTarget
+    csrf_token: str
+}
+
 priv enum PreflightResult {
     Done(FeedbackTarget)
     Failed(str, str)
+}
+
+priv enum PrepareResult {
+    Done(PreparedTarget)
+    Failed(str, str)
+}
+
+priv enum SavePost {
+    Sent
+    Refused(str)
+    Unknown(str)
+}
+
+priv enum SaveResult {
+    Saved
+    Refused(str)
+    Unknown(str)
+}
+
+priv enum DraftCheck {
+    Ok
+    Unverified
+    Published
 }
 
 priv enum ConfirmFeedback {
@@ -384,6 +415,41 @@ priv fn dry_run_value(
     doc.finish()
 }
 
+priv fn saved_value(
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    replaces_draft: bool,
+    characters: u64,
+) -> std.json.Value {
+    let doc = obj()
+    doc.push("course_id", uintv(course_id))
+    doc.push("folder_id", uintv(folder_id))
+    doc.push("user_id", uintv(user_id))
+    doc.push("host", strv(HOST.clone()))
+    doc.push("visibility", strv(VISIBILITY.clone()))
+    doc.push("replaces_draft", boolv(replaces_draft))
+    doc.push("feedback_characters", uintv(characters))
+    doc.push("outcome", strv("saved-draft".clone()))
+    doc.push("is_graded", boolv(false))
+    doc.finish()
+}
+
+priv fn save_outcome_details(
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    outcome: str,
+) -> std.json.Value {
+    let details = obj()
+    details.push("course_id", uintv(course_id))
+    details.push("folder_id", uintv(folder_id))
+    details.push("user_id", uintv(user_id))
+    details.push("data", .Null)
+    details.push("outcome", strv(outcome))
+    details.finish()
+}
+
 priv fn field_value(value: std.json.Value, key: str) -> Option<std.json.Value> {
     match value.get_view(key) {
         .Some(v) => .Some(v.to_owned()),
@@ -467,6 +533,708 @@ priv fn decode_json_body(body: Vec<u8>) -> Option<std.json.Value> {
     } catch {
         std.json.Bad { .. } => .None,
     }
+}
+
+priv fn normalize_feedback_text(text: str) -> str {
+    std.text.replace(std.text.replace(text.clone(), "\r\n", "\n"), "\r", "\n")
+}
+
+priv fn comparable_feedback(text: str) -> str {
+    std.text.replace(text, std.text.from_scalar(160), " ".clone())
+}
+
+priv fn is_html_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == 12
+}
+
+priv fn ascii_lower_byte(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' {
+        byte + 32
+    } else {
+        byte
+    }
+}
+
+priv fn parse_open_p(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || text.byte(start) != '<' {
+        return .None
+    }
+    if start + 1 >= text.len() || ascii_lower_byte(text.byte(start + 1)) != 'p' {
+        return .None
+    }
+    let j = start + 2
+    while j < text.len() && text.byte(j) != '>' {
+        if !is_html_space(text.byte(j)) {
+            return .None
+        }
+        j += 1
+    }
+    if j >= text.len() {
+        return .None
+    }
+    .Some(j + 1)
+}
+
+priv fn parse_close_p(text: str, start: u64) -> Option<u64> {
+    if start + 1 >= text.len() || text.byte(start) != '<' || text.byte(start + 1) != '/' {
+        return .None
+    }
+    if start + 2 >= text.len() || ascii_lower_byte(text.byte(start + 2)) != 'p' {
+        return .None
+    }
+    let j = start + 3
+    while j < text.len() && text.byte(j) != '>' {
+        if !is_html_space(text.byte(j)) {
+            return .None
+        }
+        j += 1
+    }
+    if j >= text.len() {
+        return .None
+    }
+    .Some(j + 1)
+}
+
+priv fn parse_br(text: str, start: u64) -> Option<u64> {
+    if start + 2 >= text.len() {
+        return .None
+    }
+    if text.byte(start) != '<' || ascii_lower_byte(text.byte(start + 1)) != 'b' ||
+        ascii_lower_byte(text.byte(start + 2)) != 'r' {
+        return .None
+    }
+    let j = start + 3
+    let slashes: u32 = 0
+    while j < text.len() && text.byte(j) != '>' {
+        let b = text.byte(j)
+        if b == '/' {
+            slashes += 1
+            if slashes > 1 {
+                return .None
+            }
+        } else if !is_html_space(b) {
+            return .None
+        }
+        j += 1
+    }
+    if j >= text.len() {
+        return .None
+    }
+    .Some(j + 1)
+}
+
+priv fn named_entity(name: str) -> Option<str> {
+    if name == "amp" || name == "AMP" {
+        return .Some("&".clone())
+    }
+    if name == "lt" || name == "LT" {
+        return .Some("<".clone())
+    }
+    if name == "gt" || name == "GT" {
+        return .Some(">".clone())
+    }
+    if name == "quot" || name == "QUOT" {
+        return .Some("\"".clone())
+    }
+    if name == "apos" {
+        return .Some("'".clone())
+    }
+    if name == "nbsp" {
+        return .Some(std.text.from_scalar(160))
+    }
+    if name == "copy" {
+        return .Some(std.text.from_scalar(169))
+    }
+    if name == "reg" {
+        return .Some(std.text.from_scalar(174))
+    }
+    if name == "mdash" {
+        return .Some(std.text.from_scalar(8212))
+    }
+    if name == "ndash" {
+        return .Some(std.text.from_scalar(8211))
+    }
+    if name == "hellip" {
+        return .Some(std.text.from_scalar(8230))
+    }
+    if name == "lsquo" {
+        return .Some(std.text.from_scalar(8216))
+    }
+    if name == "rsquo" {
+        return .Some(std.text.from_scalar(8217))
+    }
+    if name == "ldquo" {
+        return .Some(std.text.from_scalar(8220))
+    }
+    if name == "rdquo" {
+        return .Some(std.text.from_scalar(8221))
+    }
+    .None
+}
+
+priv fn allowed_entity_character(number: u64) -> bool {
+    if number == 9 {
+        return true
+    }
+    if number >= 0x20 && number < 0x7F {
+        return true
+    }
+    if number >= 0xA0 && number <= 0x10FFFF {
+        if number >= 0xD800 && number <= 0xDFFF {
+            return false
+        }
+        if number >= 0xFDD0 && number <= 0xFDEF {
+            return false
+        }
+        if (number & 0xFFFE) == 0xFFFE {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn character_reference(reference: str) -> Option<str> {
+    if reference.len() < 3 || reference.byte(0) != '&' || reference.byte(reference.len() - 1) != ';' {
+        return .None
+    }
+    let body = reference[1..reference.len() - 1].clone()
+    if !body.starts_with("#") {
+        return named_entity(body)
+    }
+    let hex = body.len() >= 2 && (body.byte(1) == 'x' || body.byte(1) == 'X')
+    let start: u64 = if hex { 2 } else { 1 }
+    let digit_count = body.len() - start
+    if digit_count == 0 || digit_count > 8 {
+        return .None
+    }
+    let i = start
+    let number: u64 = 0
+    let base: u64 = if hex { 16 } else { 10 }
+    while i < body.len() {
+        let c = body.byte(i)
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if hex && c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if hex && c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        number = number * base + digit
+        i += 1
+    }
+    if !allowed_entity_character(number) {
+        return .None
+    }
+    .Some(std.text.from_scalar(number.to_u32()))
+}
+
+priv fn is_ascii_alpha(byte: u8) -> bool {
+    (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+}
+
+priv fn is_ascii_alnum(byte: u8) -> bool {
+    is_ascii_alpha(byte) || (byte >= '0' && byte <= '9')
+}
+
+priv fn decode_html_text(raw: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '<' {
+            if i + 1 >= raw.len() {
+                return .None
+            }
+            let next = raw.byte(i + 1)
+            if is_ascii_alpha(next) || next == '/' || next == '!' || next == '?' {
+                return .None
+            }
+            out.push("<")
+            i += 1
+            continue
+        }
+        if b != '&' {
+            let decoded = std.text.decode_char(raw.clone(), i)
+            std.text.push_char(mut out, decoded.c)
+            i += decoded.len
+            continue
+        }
+        let is_reference = false
+        if i + 1 < raw.len() {
+            let next = raw.byte(i + 1)
+            if next == '#' || is_ascii_alnum(next) {
+                is_reference = true
+            }
+        }
+        if !is_reference {
+            out.push("&")
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < raw.len() {
+            let c = raw.byte(end)
+            if is_ascii_alnum(c) || (c == '#' && end == i + 1) {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end >= raw.len() || raw.byte(end) != ';' {
+            return .None
+        }
+        let reference = raw[i..end + 1].clone()
+        match character_reference(reference) {
+            .Some(value) => {
+                out.push(value)
+                i = end + 1
+            },
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+priv fn parsed_html_text(markup: str) -> Option<str> {
+    let normalized = normalize_feedback_text(markup)
+    let length = normalized.len()
+    let first: u64 = 0
+    while first < length && is_html_space(normalized.byte(first)) {
+        first += 1
+    }
+    let content_start = match parse_open_p(normalized.clone(), first) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let lines = Vec.new<str>()
+    let segment_start = content_start
+    let position = content_start
+    while position < length {
+        if normalized.byte(position) == '<' {
+            if position + 1 >= length {
+                return .None
+            }
+            let next = normalized.byte(position + 1)
+            if is_ascii_alpha(next) || next == '/' || next == '!' || next == '?' {
+                let segment = normalized[segment_start..position].clone()
+                let segment_length = segment.len()
+                let begin: u64 = if segment_length > 0 && segment.byte(0) == '\n' { 1 } else { 0 }
+                let finish: u64 = if segment_length > begin && segment.byte(segment_length - 1) == '\n' {
+                    segment_length - 1
+                } else {
+                    segment_length
+                }
+                let trimmed = segment[begin..finish].clone()
+                if std.text.contains(trimmed.clone(), "\n") {
+                    return .None
+                }
+                let decoded = match decode_html_text(trimmed) {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                if std.text.contains(decoded.clone(), "\n") || std.text.contains(decoded.clone(), "\r") {
+                    return .None
+                }
+                lines.push(decoded)
+                if next == '/' {
+                    let after_close = match parse_close_p(normalized.clone(), position) {
+                        .Some(value) => value,
+                        .None => return .None,
+                    }
+                    let tail = after_close
+                    while tail < length {
+                        if !is_html_space(normalized.byte(tail)) {
+                            return .None
+                        }
+                        tail += 1
+                    }
+                    let joined = std.text.join(lines, "\n".clone())
+                    return .Some(comparable_feedback(joined))
+                }
+                if next == '!' || next == '?' {
+                    return .None
+                }
+                let after_br = match parse_br(normalized.clone(), position) {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                position = after_br
+                segment_start = after_br
+                continue
+            }
+        }
+        position += 1
+    }
+    .None
+}
+
+priv fn check_draft_only(feedback: std.json.Value) -> DraftCheck {
+    if !feedback.is_object() {
+        return .Unverified
+    }
+    if field_value(feedback.clone(), "Score") is .None ||
+        field_value(feedback.clone(), "Feedback") is .None ||
+        field_value(feedback.clone(), "RubricAssessments") is .None ||
+        field_value(feedback.clone(), "IsGraded") is .None ||
+        field_value(feedback.clone(), "Files") is .None ||
+        field_value(feedback.clone(), "Links") is .None ||
+        field_value(feedback.clone(), "GradedSymbol") is .None {
+        return .Unverified
+    }
+    let graded = match field_value(feedback.clone(), "IsGraded") {
+        .Some(value) => match value.as_bool() {
+            .Some(flag) => flag,
+            .None => return .Unverified,
+        },
+        .None => return .Unverified,
+    }
+    if graded {
+        return .Published
+    }
+    if !field_or_null(feedback.clone(), "Score").is_null() ||
+        !field_or_null(feedback.clone(), "GradedSymbol").is_null() {
+        return .Published
+    }
+    let rubric = match field_value(feedback.clone(), "RubricAssessments") {
+        .Some(value) => value,
+        .None => return .Unverified,
+    }
+    if !rubric.is_array() || rubric.len() != 0 {
+        return .Unverified
+    }
+    let files = match field_value(feedback.clone(), "Files") {
+        .Some(value) => value,
+        .None => return .Unverified,
+    }
+    if !files.is_array() || files.len() != 0 {
+        return .Unverified
+    }
+    let links = match field_value(feedback.clone(), "Links") {
+        .Some(value) => value,
+        .None => return .Unverified,
+    }
+    if !links.is_array() || links.len() != 0 {
+        return .Unverified
+    }
+    .Ok
+}
+
+priv fn check_saved_comment(feedback: std.json.Value, text: str) -> DraftCheck {
+    match check_draft_only(feedback.clone()) {
+        .Ok => (),
+        .Published => return .Published,
+        .Unverified => return .Unverified,
+    }
+    let rich = field_or_null(feedback.clone(), "Feedback")
+    if !rich.is_null() && !rich.is_object() {
+        return .Unverified
+    }
+    let has_text = false
+    let saved_text = ""
+    let has_html = false
+    let saved_html = ""
+    if !rich.is_null() {
+        match field_value(rich.clone(), "Text") {
+            .Some(value) => {
+                if value.is_null() {
+                } else if value.as_str() is .Some(found) {
+                    has_text = true
+                    saved_text = found.clone()
+                } else {
+                    return .Unverified
+                }
+            },
+            .None => (),
+        }
+        match field_value(rich.clone(), "Html") {
+            .Some(value) => {
+                if value.is_null() {
+                } else if value.as_str() is .Some(found) {
+                    has_html = true
+                    saved_html = found.clone()
+                } else {
+                    return .Unverified
+                }
+            },
+            .None => (),
+        }
+    }
+    if !has_text && !has_html {
+        return .Unverified
+    }
+    if has_text {
+        if normalize_feedback_text(saved_text.clone()) != text {
+            return .Unverified
+        }
+    }
+    if has_html {
+        let sent = feedback_html(text.clone())
+        if saved_html != sent {
+            match parsed_html_text(saved_html.clone()) {
+                .Some(decoded) => {
+                    if decoded != comparable_feedback(text.clone()) {
+                        return .Unverified
+                    }
+                },
+                .None => return .Unverified,
+            }
+        }
+    }
+    .Ok
+}
+
+priv fn readback_json(
+    cfg: lh.transport.Config,
+    cookie: str,
+    path: str,
+) -> Option<std.json.Value> needs { lh.native.Native } {
+    let response = lh.transport.http_get(
+        lh.transport.clone_config(cfg),
+        lh.transport.lighthouse_origin(),
+        path.clone(),
+        cookie.clone(),
+        GET_TIMEOUT_MS,
+        GET_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(_) => .None,
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 {
+                return .None
+            }
+            decode_json_body(resp.body)
+        },
+    }
+}
+
+priv fn verify_saved(
+    cfg: lh.transport.Config,
+    cookie: str,
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    text: str,
+) -> DraftCheck needs { lh.native.Native } {
+    let folder_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
+    let feedback_value = match readback_json(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        "${folder_path}/feedback/user/${user_id}",
+    ) {
+        .Some(value) => value,
+        .None => return .Unverified,
+    }
+    match check_saved_comment(feedback_value, text.clone()) {
+        .Ok => (),
+        .Published => return .Published,
+        .Unverified => return .Unverified,
+    }
+    let submissions_value = match readback_json(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        "${folder_path}/submissions/user/${user_id}",
+    ) {
+        .Some(value) => value,
+        .None => return .Unverified,
+    }
+    let block = if submissions_value.is_object() {
+        submissions_value
+    } else if submissions_value.is_array() && submissions_value.len() == 1 {
+        match submissions_value.at_view(0) {
+            .Some(item) => item.to_owned(),
+            .None => return .Unverified,
+        }
+    } else {
+        return .Unverified
+    }
+    if !block.is_object() {
+        return .Unverified
+    }
+    let entity = match field_value(block.clone(), "Entity") {
+        .Some(value) => value,
+        .None => return .Unverified,
+    }
+    if !entity.is_object() {
+        return .Unverified
+    }
+    let entity_type = match field_value(entity.clone(), "EntityType") {
+        .Some(value) => match value.as_str() {
+            .Some(found) => found.clone(),
+            .None => return .Unverified,
+        },
+        .None => return .Unverified,
+    }
+    if std.text.lower(entity_type) != "user" {
+        return .Unverified
+    }
+    let entity_id = match field_value(entity.clone(), "EntityId") {
+        .Some(value) => match strict_json_u64(value.clone()) {
+            .Some(number) => number,
+            .None => return .Unverified,
+        },
+        .None => return .Unverified,
+    }
+    if entity_id != user_id {
+        return .Unverified
+    }
+    let status = match field_value(block.clone(), "Status") {
+        .Some(value) => match parse_json_status(value.clone()) {
+            .Some(number) => number,
+            .None => return .Unverified,
+        },
+        .None => return .Unverified,
+    }
+    if status == 3 {
+        return .Published
+    }
+    if status != 2 {
+        return .Unverified
+    }
+    let saved_feedback = field_or_null(block.clone(), "Feedback")
+    match check_saved_comment(saved_feedback, text) {
+        .Ok => .Ok,
+        .Published => .Published,
+        .Unverified => .Unverified,
+    }
+}
+
+priv fn send_post_once(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    text: str,
+) -> SavePost needs { lh.native.Native } {
+    let payload = feedback_payload(text)
+    let origin = lh.transport.lighthouse_origin()
+    let path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}/feedback/user/${user_id}"
+    let body_text = std.json.encode(payload)
+    let body = std.bytes.of_str(body_text)
+    let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        origin,
+        path,
+        cookie,
+        headers,
+        body,
+        GET_TIMEOUT_MS,
+        GET_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(_) => .Unknown(WRITE_UNKNOWN_MESSAGE.clone()),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 400 || status == 403 || status == 404 {
+                return .Refused("Brightspace refused the save (HTTP ${status}); the feedback was not saved.".clone())
+            }
+            if status == 200 {
+                return .Sent
+            }
+            if status == 401 || status == 429 || status >= 500 ||
+                status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                return .Unknown(WRITE_UNKNOWN_MESSAGE.clone())
+            }
+            .Unknown(UNVERIFIED_MESSAGE.clone())
+        },
+    }
+}
+
+priv fn guard_interrupted(guard: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match guard {
+        .Some(watcher) => {
+            let received: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(watcher)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match received {
+                .Some(_) => true,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn save_steps(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    text: str,
+    guard: Option<std.sys.SignalWatcher>,
+) -> SaveResult needs { lh.native.Native, std.sys.Signals } {
+    if guard_interrupted(guard) {
+        return .Unknown(UNVERIFIED_MESSAGE.clone())
+    }
+    let sent = send_post_once(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        csrf_token,
+        course_id,
+        folder_id,
+        user_id,
+        text.clone(),
+    )
+    if guard_interrupted(guard) {
+        return .Unknown(UNVERIFIED_MESSAGE.clone())
+    }
+    let result = match sent {
+        .Sent => match verify_saved(
+            lh.transport.clone_config(cfg),
+            cookie,
+            course_id,
+            folder_id,
+            user_id,
+            text,
+        ) {
+            .Ok => .Saved,
+            .Published => .Unknown(APPEARS_PUBLISHED_MESSAGE.clone()),
+            .Unverified => .Unknown(UNVERIFIED_MESSAGE.clone()),
+        },
+        .Refused(message) => .Refused(message),
+        .Unknown(message) => .Unknown(message),
+    }
+    if guard_interrupted(guard) {
+        return .Unknown(UNVERIFIED_MESSAGE.clone())
+    }
+    result
+}
+
+priv fn save_feedback(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    text: str,
+) -> SaveResult needs { lh.native.Native, std.sys.Signals } {
+    let guard = interrupt_guard()
+    let result = save_steps(
+        lh.transport.clone_config(cfg),
+        cookie,
+        csrf_token,
+        course_id,
+        folder_id,
+        user_id,
+        text,
+        guard,
+    )
+    match guard {
+        .Some(value) => { std.sys.Signals.close(move value) ?? () },
+        .None => (),
+    }
+    result
 }
 
 priv fn preflight_read(
@@ -742,16 +1510,17 @@ priv fn prepare_target(
     user_id: u64,
     replace_draft: bool,
     dry_run: bool,
-) -> PreflightResult needs { lh.native.Native, std.sys.Signals, std.sys.Clock } {
+) -> PrepareResult needs { lh.native.Native, std.sys.Signals, std.sys.Clock } {
     // Open a SIGINT watcher before the first network call so GLib worker
     // threads inherit a blocked SIGINT and the prompt watcher receives it.
     let guard = interrupt_guard()
+    let csrf_token = ""
     if !dry_run {
         match lh.assess.bootstrap_csrf(
             lh.transport.clone_config(cfg.clone()),
             cookie.clone(),
         ) {
-            .Ok(_) => (),
+            .Ok(token) => csrf_token = token.clone(),
             .Failed(code, message) => {
                 match guard {
                     .Some(value) => { std.sys.Signals.close(move value) ?? () },
@@ -773,7 +1542,13 @@ priv fn prepare_target(
         .Some(value) => { std.sys.Signals.close(move value) ?? () },
         .None => (),
     }
-    outcome
+    match outcome {
+        .Done(target) => .Done(PreparedTarget {
+            target: target,
+            csrf_token: csrf_token.clone(),
+        }),
+        .Failed(code, message) => .Failed(code, message),
+    }
 }
 
 priv fn preflight(
@@ -966,7 +1741,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok(value) => value,
     }
     let cookie = lh.store.cookie_header(cookies)
-    let target = match prepare_target(
+    let prepared = match prepare_target(
         lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         parsed.course_id,
@@ -981,8 +1756,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             return feedback_failure(code, message, parsed.json_output, details)
         },
     }
+    let target = prepared.target
+    let csrf_token = prepared.csrf_token
     let replaces_draft = target.replaces_draft
-    let _payload = feedback_payload(text.clone())
     if parsed.dry_run {
         let characters = std.text.char_count(text.clone())
         let value = dry_run_value(
@@ -1039,7 +1815,48 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             )
         }
     }
-    // Save and readback are delivered by FB-05.
-    let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
-    return feedback_failure("storage", "Command failed.".clone(), parsed.json_output, details)
+    let characters = std.text.char_count(text.clone())
+    match save_feedback(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        csrf_token.clone(),
+        parsed.course_id,
+        parsed.folder_id,
+        parsed.user_id,
+        text.clone(),
+    ) {
+        .Saved => {
+            let value = saved_value(
+                parsed.course_id,
+                parsed.folder_id,
+                parsed.user_id,
+                replaces_draft,
+                characters,
+            )
+            if parsed.json_output {
+                emit_out("${ok_envelope(value)}\n")
+            } else {
+                emit_out("${std.json.encode_pretty(value)}\n")
+            }
+            0
+        },
+        .Refused(message) => {
+            let details = save_outcome_details(
+                parsed.course_id,
+                parsed.folder_id,
+                parsed.user_id,
+                "refused".clone(),
+            )
+            feedback_failure("refused", message, parsed.json_output, details)
+        },
+        .Unknown(message) => {
+            let details = save_outcome_details(
+                parsed.course_id,
+                parsed.folder_id,
+                parsed.user_id,
+                "unknown".clone(),
+            )
+            feedback_failure("unknown_outcome", message, parsed.json_output, details)
+        },
+    }
 }

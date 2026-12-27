@@ -5805,3 +5805,940 @@ def fb_04_assignment_feedback_confirmation_repreflight(tc: Any) -> dict[str, Any
     if failures:
         raise AssertionError("FB-04 failed: " + " | ".join(failures))
     return {"scenarios": counter}
+
+
+# ---------------------------------------------------------------------------
+# FB-05 — draft feedback save, readback and outcome classification
+# ---------------------------------------------------------------------------
+
+FB05_COURSE = 12
+FB05_FOLDER = 34
+FB05_USER = 56
+FB05_COMMENT = "Synthetic FB05_COMMENT_CANARY note: a&b < c.\nSecond line."
+FB05_REPLACED = "Synthetic FB05_REPLACED_CANARY replacement note."
+FB05_VISIBILITY = "draft: not published, not visible to the learner, no score"
+FB05_HOST = "lighthouse.manipal.edu"
+FB05_ROOT = "/d2l/api/le/1.93"
+FB05_FOLDER_PATH = f"{FB05_ROOT}/{FB05_COURSE}/dropbox/folders/{FB05_FOLDER}"
+FB05_SUBMISSIONS_PATH = f"{FB05_FOLDER_PATH}/submissions/user/{FB05_USER}"
+FB05_FEEDBACK_PATH = f"{FB05_FOLDER_PATH}/feedback/user/{FB05_USER}"
+FB05_HIDDEN = "FB05_HIDDEN_RESPONSE_NEVER_PRINT"
+FB05_WRITE_UNKNOWN = "Write outcome unknown. Inspect the assessment before retrying."
+FB05_UNVERIFIED = (
+    "Feedback outcome unknown: it may have been saved, but it could not be verified as a draft. "
+    "Inspect it in Brightspace before retrying."
+)
+FB05_APPEARS_PUBLISHED = (
+    "Feedback outcome unknown: the readback shows this feedback as published, graded or scored, "
+    "so the learner may see it. Check it in Brightspace now; do not retry."
+)
+FB05_CSRF_NETWORK = "Network error. Check your connection and try again."
+FB05_PREFLIGHT_PATHS = [
+    ("GET", CSRF_HOME),
+    ("GET", FB05_FOLDER_PATH),
+    ("GET", FB05_SUBMISSIONS_PATH),
+]
+FB05_POST_PATH = [("POST", FB05_FEEDBACK_PATH)]
+FB05_READBACK_PATHS = [
+    ("GET", FB05_FEEDBACK_PATH),
+    ("GET", FB05_SUBMISSIONS_PATH),
+]
+FB05_INTERACTIVE_PREFLIGHT_PATHS = [
+    ("GET", CSRF_HOME),
+    ("GET", FB05_FOLDER_PATH),
+    ("GET", FB05_SUBMISSIONS_PATH),
+    ("GET", FB05_FOLDER_PATH),
+    ("GET", FB05_SUBMISSIONS_PATH),
+]
+
+
+def _fb05_html(text: str) -> str:
+    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    escaped = escaped.replace('"', "&quot;").replace("'", "&#x27;").replace("\n", "<br />")
+    return f"<p>{escaped}</p>"
+
+
+@case(
+    "FB-05-assignment-feedback-save-readback",
+    "draft feedback single CSRF-protected POST, documented success and refusals, unknown outcomes, readback verification and comment secrecy",
+    "FB-05",
+)
+def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+    files = tc.root / "fb05-files"
+    files.mkdir(mode=0o700, exist_ok=True)
+    files.chmod(0o700)
+    comment = files / "comment.txt"
+    comment.write_bytes(FB05_COMMENT.encode("utf-8"))
+    comment.chmod(0o600)
+    counter = 0
+
+    def _base() -> list[str]:
+        if tc.is_native:
+            return ["instructor", "assignment", "feedback", "draft"]
+        return ["instructor", "assignment-feedback"]
+
+    def _folder(**overrides: Any) -> dict[str, Any]:
+        value: dict[str, Any] = {
+            "Id": FB05_FOLDER,
+            "Name": "Synthetic assignment",
+            "GroupTypeId": None,
+        }
+        value.update(overrides)
+        return value
+
+    def _base_entity() -> dict[str, Any]:
+        return {
+            "Entity": {
+                "EntityId": FB05_USER,
+                "EntityType": "User",
+                "DisplayName": "Synthetic Learner",
+            },
+            "Status": 1,
+            "Feedback": None,
+            "Submissions": [
+                {
+                    "Id": 901,
+                    "SubmittedBy": {"Id": str(FB05_USER), "DisplayName": "Synthetic Learner"},
+                    "Files": [],
+                }
+            ],
+        }
+
+    def _entity_with(feedback: Any = None, **overrides: Any) -> dict[str, Any]:
+        entity = _base_entity()
+        entity["Feedback"] = feedback
+        entity.update(overrides)
+        return entity
+
+    def _draft_feedback(
+        content: str = FB05_COMMENT,
+        *,
+        rich: Any = None,
+        **overrides: Any,
+    ) -> dict[str, Any]:
+        feedback_value: dict[str, Any] = {
+            "Score": None,
+            "Feedback": (
+                {"Text": content, "Html": _fb05_html(content)}
+                if rich is None
+                else rich
+            ),
+            "RubricAssessments": [],
+            "IsGraded": False,
+            "Files": [],
+            "Links": [],
+            "GradedSymbol": None,
+        }
+        feedback_value.update(overrides)
+        return feedback_value
+
+    def _argv(
+        *,
+        replace_draft: bool = False,
+        yes: bool = False,
+        json_mode: bool = True,
+    ) -> list[str]:
+        argv = [
+            *_base(),
+            str(FB05_COURSE),
+            str(FB05_FOLDER),
+            str(FB05_USER),
+            "--file",
+            str(comment),
+        ]
+        if replace_draft:
+            argv.append("--replace-draft")
+        if yes:
+            argv.append("--yes")
+        if json_mode:
+            argv.append("--json")
+        return argv
+
+    def _install(
+        *,
+        home: Any = None,
+        folder: Any = None,
+        initial: Any = None,
+        post_reply: Any = None,
+        post_override: Any = None,
+        feedback_value: Any = None,
+        feedback_reply: Any = None,
+        readback_entity: Any = None,
+        readback_reply: Any = None,
+    ) -> None:
+        folder_value = _folder() if folder is None else folder
+        first_value = [_base_entity()] if initial is None else initial
+        state = {"posted": False}
+
+        def home_route(_request: Any) -> Any:
+            return _csrf_homepage() if home is None else home
+
+        def folder_route(_request: Any) -> Any:
+            return json_reply(folder_value)
+
+        def submissions_route(_request: Any) -> Any:
+            if state["posted"]:
+                if readback_reply is not None:
+                    return readback_reply
+                saved = _entity_with(
+                    _draft_feedback(FB05_COMMENT) if feedback_value is None else feedback_value,
+                    Status=2,
+                )
+                if readback_entity is not None:
+                    return json_reply(readback_entity)
+                return json_reply([saved])
+            return json_reply(first_value)
+
+        def post_route(request: Any) -> Any:
+            state["posted"] = True
+            if post_override is not None:
+                return post_override(request)
+            if post_reply is not None:
+                return post_reply
+            return json_reply({"Message": FB05_HIDDEN})
+
+        def feedback_route(_request: Any) -> Any:
+            if feedback_reply is not None:
+                return feedback_reply
+            value = _draft_feedback(FB05_COMMENT) if feedback_value is None else feedback_value
+            return json_reply(value)
+
+        install_routes(
+            tc,
+            {
+                ("GET", CSRF_HOME): home_route,
+                ("GET", FB05_FOLDER_PATH): folder_route,
+                ("GET", FB05_SUBMISSIONS_PATH): submissions_route,
+                ("POST", FB05_FEEDBACK_PATH): post_route,
+                ("GET", FB05_FEEDBACK_PATH): feedback_route,
+            },
+        )
+
+    def _details() -> dict[str, Any]:
+        return {
+            "course_id": FB05_COURSE,
+            "folder_id": FB05_FOLDER,
+            "user_id": FB05_USER,
+            "data": None,
+        }
+
+    def _outcome_details(outcome: str) -> dict[str, Any]:
+        return {**_details(), "outcome": outcome}
+
+    def _no_leak(result: Any, label: str) -> None:
+        assert_no_secrets_in_result(result, secrets, label)
+        output = result.stdout + result.stderr
+        for marker in (
+            "FB05_COMMENT_CANARY",
+            FB05_COMMENT,
+            "FB05_REPLACED_CANARY",
+            FB05_REPLACED,
+            "Existing synthetic draft",
+            FB05_HIDDEN,
+            str(comment),
+            CSRF_TOKEN,
+        ):
+            if marker in output:
+                raise AssertionError(f"{label}: output leaked {marker!r}: {output[:400]!r}")
+
+    def _assert_paths(result: Any, label: str, paths: list[tuple[str, str]]) -> None:
+        assert_requests(result, paths, label, cookies=cookies)
+
+    def _assert_post(result: Any, label: str) -> None:
+        posts = [request for request in result.requests if request.method == "POST"]
+        if len(posts) != 1:
+            raise AssertionError(
+                f"{label}: expected exactly one POST, got {len(posts)}: "
+                f"{[(r.method, r.path) for r in result.requests]!r}"
+            )
+        post = posts[0]
+        if post.path != FB05_FEEDBACK_PATH:
+            raise AssertionError(f"{label}: POST path mismatch: {post.path!r}")
+        request_headers = getattr(post, "headers", {})
+        content_type = request_headers.get("content-type", "")
+        if content_type != "application/json":
+            raise AssertionError(f"{label}: unexpected POST Content-Type {content_type!r}")
+        csrf_header = request_headers.get("x-csrf-token", "")
+        if csrf_header != CSRF_TOKEN:
+            raise AssertionError(
+                f"{label}: POST carried wrong/missing X-Csrf-Token header: {csrf_header!r}"
+            )
+        content_length = request_headers.get("content-length", "")
+        if content_length != str(len(post.body)):
+            raise AssertionError(
+                f"{label}: POST Content-Length {content_length!r} != body length {len(post.body)}"
+            )
+        try:
+            body = json.loads(post.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AssertionError(f"{label}: POST body is not JSON: {exc}") from None
+        expected = {
+            "Score": None,
+            "Feedback": {"Text": FB05_COMMENT, "Html": _fb05_html(FB05_COMMENT)},
+            "RubricAssessments": [],
+            "IsGraded": False,
+            "GradedSymbol": None,
+        }
+        if body != expected:
+            raise AssertionError(f"{label}: feedback payload mismatch: {body!r} != {expected!r}")
+        if list(body) != list(expected):
+            raise AssertionError(
+                f"{label}: feedback payload key order mismatch: {list(body)!r}"
+            )
+        rich = body.get("Feedback")
+        if not isinstance(rich, dict) or list(rich) != ["Text", "Html"]:
+            raise AssertionError(f"{label}: rich text key order mismatch: {rich!r}")
+
+    def _run(
+        label: str,
+        *,
+        replace_draft: bool = False,
+        yes: bool = False,
+        json_mode: bool = True,
+        home: Any = None,
+        folder: Any = None,
+        initial: Any = None,
+        post_reply: Any = None,
+        post_override: Any = None,
+        feedback_value: Any = None,
+        feedback_reply: Any = None,
+        readback_entity: Any = None,
+        readback_reply: Any = None,
+        mute: bool = False,
+    ) -> Any:
+        nonlocal counter
+        counter += 1
+        _install(
+            home=home,
+            folder=folder,
+            initial=initial,
+            post_reply=post_reply,
+            post_override=post_override,
+            feedback_value=feedback_value,
+            feedback_reply=feedback_reply,
+            readback_entity=readback_entity,
+            readback_reply=readback_reply,
+        )
+        argv = _argv(replace_draft=replace_draft, yes=yes, json_mode=json_mode)
+        if mute:
+            with mute_fixture_errors(tc.fixture):
+                result = tc.run(argv)
+        else:
+            result = tc.run(argv)
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{label}: config tree changed")
+        _no_leak(result, label)
+        return result
+
+    def _run_tty(
+        label: str,
+        *,
+        replace_draft: bool = False,
+        yes: bool = False,
+        json_mode: bool = True,
+        home: Any = None,
+        folder: Any = None,
+        initial: Any = None,
+        post_reply: Any = None,
+        post_override: Any = None,
+        feedback_value: Any = None,
+        feedback_reply: Any = None,
+        readback_entity: Any = None,
+        readback_reply: Any = None,
+        actions: list[Any] | tuple[Any, ...] = (),
+        mute: bool = False,
+    ) -> Any:
+        nonlocal counter
+        counter += 1
+        _install(
+            home=home,
+            folder=folder,
+            initial=initial,
+            post_reply=post_reply,
+            post_override=post_override,
+            feedback_value=feedback_value,
+            feedback_reply=feedback_reply,
+            readback_entity=readback_entity,
+            readback_reply=readback_reply,
+        )
+        argv = _argv(replace_draft=replace_draft, yes=yes, json_mode=json_mode)
+        if mute:
+            with mute_fixture_errors(tc.fixture):
+                result = run_scripted_tty(tc, argv, actions=list(actions), timeout=15.0)
+                # The synthetic POST handler may still be replying after a reference interrupt.
+                time.sleep(0.4)
+        else:
+            result = run_scripted_tty(tc, argv, actions=list(actions), timeout=15.0)
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{label}: config tree changed")
+        _no_leak(result, label)
+        return result
+
+    def _expected_success(replaces_draft: bool) -> dict[str, Any]:
+        return {
+            "course_id": FB05_COURSE,
+            "folder_id": FB05_FOLDER,
+            "user_id": FB05_USER,
+            "host": FB05_HOST,
+            "visibility": FB05_VISIBILITY,
+            "replaces_draft": replaces_draft,
+            "feedback_characters": len(FB05_COMMENT),
+            "outcome": "saved-draft",
+            "is_graded": False,
+        }
+
+    def _assert_success(
+        result: Any,
+        label: str,
+        replaces_draft: bool,
+        *,
+        json_mode: bool = True,
+        interactive: bool = False,
+    ) -> None:
+        expect_exit(result, 0, label)
+        if interactive:
+            if not result.stdout.startswith(" "):
+                raise AssertionError(
+                    f"{label}: expected Click's prompt space on stdout: {result.stdout[:200]!r}"
+                )
+            prompt = (
+                "Save DRAFT feedback (not published, not visible to the learner, no score) "
+                f"for user {FB05_USER} in assignment {FB05_FOLDER}, course {FB05_COURSE} on "
+                f"{FB05_HOST}?"
+            )
+            if prompt not in result.stderr:
+                raise AssertionError(f"{label}: missing prompt in stderr: {result.stderr[:400]!r}")
+        elif result.stderr != "":
+            raise AssertionError(f"{label}: expected empty stderr, got {result.stderr[:400]!r}")
+        if json_mode:
+            data = parse_success(tc, result, label)
+        else:
+            try:
+                data = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise AssertionError(
+                    f"{label}: human success is not JSON: {exc}: {result.stdout[:400]!r}"
+                ) from None
+        expected = _expected_success(replaces_draft)
+        if data != expected:
+            raise AssertionError(f"{label}: success document mismatch: {data!r} != {expected!r}")
+
+    def _assert_outcome_failure(
+        result: Any,
+        label: str,
+        message: str,
+        outcome: str,
+        *,
+        paths: list[tuple[str, str]],
+    ) -> None:
+        _assert_post(result, label)
+        code = "refused" if outcome == "refused" else "unknown_outcome"
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            message,
+            native_code=code,
+            native_details=_outcome_details(outcome),
+            reference_doc={**_details(), "error": message, "outcome": outcome},
+        )
+        _assert_paths(result, label, paths)
+
+    def _assert_human_failure(
+        result: Any,
+        label: str,
+        message: str,
+        *,
+        paths: list[tuple[str, str]],
+    ) -> None:
+        _assert_post(result, label)
+        expect_exit(result, 1, label)
+        if result.stdout != "":
+            raise AssertionError(f"{label}: expected empty human stdout, got {result.stdout[:300]!r}")
+        actual = canonical_message(stderr_error_line(result))
+        if actual != canonical_message(message):
+            raise AssertionError(f"{label}: stderr message mismatch: {actual!r} != {message!r}")
+        _assert_paths(result, label, paths)
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _yes_success_text_crlf() -> None:
+        label = "yes-success-text-crlf"
+        crlf = FB05_COMMENT.replace("\n", "\r\n")
+        rich = {"Text": crlf, "Html": _fb05_html(FB05_COMMENT)}
+        saved_feedback = _draft_feedback(FB05_COMMENT, rich=rich)
+        result = _run(
+            label,
+            yes=True,
+            feedback_value=saved_feedback,
+            readback_entity=[_entity_with(saved_feedback, Status=2)],
+        )
+        _assert_success(result, label, False)
+        _assert_post(result, label)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _yes_success_human() -> None:
+        label = "yes-success-human"
+        result = _run(label, yes=True, json_mode=False)
+        _assert_success(result, label, False, json_mode=False)
+        _assert_post(result, label)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _tty_accept_success_json() -> None:
+        label = "tty-accept-success-json"
+        result = _run_tty(
+            label,
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_success(result, label, False, interactive=True)
+        _assert_post(result, label)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_INTERACTIVE_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _tty_accept_success_human() -> None:
+        label = "tty-accept-success-human"
+        result = _run_tty(
+            label,
+            json_mode=False,
+            actions=[TtyAction("Save DRAFT feedback", "y\n", stream="stderr")],
+        )
+        _assert_success(result, label, False, json_mode=False, interactive=True)
+        _assert_post(result, label)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_INTERACTIVE_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _yes_success_replace_draft() -> None:
+        label = "yes-success-replace-draft"
+        existing = _entity_with(
+            _draft_feedback("Existing synthetic draft", rich={"Text": "Existing synthetic draft", "Html": None}),
+            Status=2,
+        )
+        result = _run(
+            label,
+            yes=True,
+            replace_draft=True,
+            initial=[existing],
+        )
+        _assert_success(result, label, True)
+        _assert_post(result, label)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _yes_success_html_reformat_only() -> None:
+        label = "yes-success-html-reformat-only"
+        reformatted = (
+            "\n<P>\nSynthetic&nbsp;FB05_COMMENT_CANARY&#32;note:&#32;a&#38;b&#32;&#x3C;&#32;c.\n"
+            "<BR/>\nSecond&#32;line.\n</P>\r\n"
+        )
+        saved_feedback = _draft_feedback(FB05_COMMENT, rich={"Text": None, "Html": reformatted})
+        result = _run(
+            label,
+            yes=True,
+            feedback_value=saved_feedback,
+            readback_entity=[_entity_with(saved_feedback, Status=2)],
+        )
+        _assert_success(result, label, False)
+        _assert_post(result, label)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _csrf_bootstrap_failure() -> None:
+        label = "csrf-bootstrap-failure-no-post"
+        result = _run(
+            label,
+            yes=True,
+            home=text_reply(
+                "<html><body><div>FB05_HIDDEN</div></body></html>",
+                content_type="text/html; charset=utf-8",
+            ),
+        )
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB05_CSRF_NETWORK,
+            native_code="network",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB05_CSRF_NETWORK},
+        )
+        _assert_paths(result, label, [("GET", CSRF_HOME)])
+        if any(request.method == "POST" for request in result.requests):
+            raise AssertionError(f"{label}: POST was sent after CSRF bootstrap failed")
+
+    def _post_refused(status: int) -> None:
+        label = f"post-refused-{status}"
+        result = _run(
+            label,
+            yes=True,
+            post_reply=json_reply({"Message": FB05_HIDDEN}, status=status),
+        )
+        message = f"Brightspace refused the save (HTTP {status}); the feedback was not saved."
+        _assert_outcome_failure(
+            result,
+            label,
+            message,
+            "refused",
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH],
+        )
+
+    def _post_unknown_status(
+        label: str,
+        *,
+        status: int,
+        reply: Any,
+        message: str,
+    ) -> None:
+        result = _run(label, yes=True, post_reply=reply)
+        _assert_outcome_failure(
+            result,
+            label,
+            message,
+            "unknown",
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH],
+        )
+
+    def _post_transport_dropped() -> None:
+        label = "post-transport-dropped"
+
+        def _drop(_request: Any) -> Any:
+            raise DropConnection("synthetic FB05 dropped POST connection")
+
+        result = _run(label, yes=True, post_override=_drop, mute=True)
+        _assert_outcome_failure(
+            result,
+            label,
+            FB05_WRITE_UNKNOWN,
+            "unknown",
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH],
+        )
+
+    def _post_interrupt_sigint() -> None:
+        label = "post-interrupt-sigint"
+        flags = {"posted": False, "killed": False}
+
+        def _post_override(_request: Any) -> Any:
+            flags["posted"] = True
+            deadline = time.monotonic() + 2.0
+            while not flags["killed"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.25)
+            return json_reply({"Message": FB05_HIDDEN})
+
+        def _send_sigint(proc: Any) -> None:
+            os.kill(proc.pid, 2)
+            flags["killed"] = True
+
+        result = _run_tty(
+            label,
+            yes=True,
+            post_override=_post_override,
+            actions=[TtyAction(lambda: flags["posted"], _send_sigint)],
+            mute=True,
+        )
+        _assert_outcome_failure(
+            result,
+            label,
+            FB05_UNVERIFIED,
+            "unknown",
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH],
+        )
+
+    def _readback_feedback_failure(
+        label: str,
+        *,
+        feedback_value: Any = None,
+        feedback_reply: Any = None,
+        message: str,
+        outcome: str = "unknown",
+    ) -> None:
+        result = _run(
+            label,
+            yes=True,
+            feedback_value=feedback_value,
+            feedback_reply=feedback_reply,
+        )
+        _assert_outcome_failure(
+            result,
+            label,
+            message,
+            outcome,
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, ("GET", FB05_FEEDBACK_PATH)],
+        )
+
+    def _readback_submissions_failure(
+        label: str,
+        *,
+        readback_entity: Any = None,
+        readback_reply: Any = None,
+        message: str,
+        outcome: str = "unknown",
+    ) -> None:
+        result = _run(
+            label,
+            yes=True,
+            readback_entity=readback_entity,
+            readback_reply=readback_reply,
+        )
+        _assert_outcome_failure(
+            result,
+            label,
+            message,
+            outcome,
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    _check("yes-success-text-crlf", _yes_success_text_crlf)
+    _check("yes-success-human", _yes_success_human)
+    _check("tty-accept-success-json", _tty_accept_success_json)
+    _check("tty-accept-success-human", _tty_accept_success_human)
+    _check("yes-success-replace-draft", _yes_success_replace_draft)
+    _check("yes-success-html-reformat-only", _yes_success_html_reformat_only)
+    _check("csrf-bootstrap-failure-no-post", _csrf_bootstrap_failure)
+    for _status in (400, 403, 404):
+        _check(f"post-refused-{_status}", lambda status=_status: _post_refused(status))
+    _check(
+        "post-unknown-401",
+        lambda: _post_unknown_status(
+            "post-unknown-401",
+            status=401,
+            reply=json_reply({"Message": FB05_HIDDEN}, status=401),
+            message=FB05_WRITE_UNKNOWN,
+        ),
+    )
+    _check(
+        "post-unknown-429",
+        lambda: _post_unknown_status(
+            "post-unknown-429",
+            status=429,
+            reply=json_reply({"Message": FB05_HIDDEN}, status=429),
+            message=FB05_WRITE_UNKNOWN,
+        ),
+    )
+    _check(
+        "post-unknown-500",
+        lambda: _post_unknown_status(
+            "post-unknown-500",
+            status=500,
+            reply=json_reply({"Message": FB05_HIDDEN}, status=500),
+            message=FB05_WRITE_UNKNOWN,
+        ),
+    )
+    _check(
+        "post-unknown-redirect-302-login",
+        lambda: _post_unknown_status(
+            "post-unknown-redirect-302-login",
+            status=302,
+            reply=json_reply(
+                {"Message": FB05_HIDDEN},
+                status=302,
+                headers={"Location": "/d2l/login"},
+            ),
+            message=FB05_WRITE_UNKNOWN,
+        ),
+    )
+    for _status, _reply in (
+        (201, json_reply({"Message": FB05_HIDDEN}, status=201)),
+        (204, text_reply("", status=204)),
+        (304, text_reply("", status=304)),
+        (409, json_reply({"Message": FB05_HIDDEN}, status=409)),
+    ):
+        _check(
+            f"post-unknown-status-{_status}",
+            lambda status=_status, reply=_reply: _post_unknown_status(
+                f"post-unknown-status-{status}",
+                status=status,
+                reply=reply,
+                message=FB05_UNVERIFIED,
+            ),
+        )
+    _check("post-transport-dropped", _post_transport_dropped)
+    _check("post-interrupt-sigint", _post_interrupt_sigint)
+    _check(
+        "readback-text-mismatch",
+        lambda: _readback_feedback_failure(
+            "readback-text-mismatch",
+            feedback_value=_draft_feedback(
+                FB05_COMMENT,
+                rich={"Text": "Different synthetic text", "Html": _fb05_html(FB05_COMMENT)},
+            ),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-html-attribute",
+        lambda: _readback_feedback_failure(
+            "readback-html-attribute",
+            feedback_value=_draft_feedback(
+                FB05_COMMENT,
+                rich={
+                    "Text": FB05_COMMENT,
+                    "Html": _fb05_html(FB05_COMMENT).replace("<p>", "<p hidden>", 1),
+                },
+            ),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-html-structure",
+        lambda: _readback_feedback_failure(
+            "readback-html-structure",
+            feedback_value=_draft_feedback(
+                FB05_COMMENT,
+                rich={"Text": FB05_COMMENT, "Html": "<p><span>hello</span></p>"},
+            ),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-html-raw-newline",
+        lambda: _readback_feedback_failure(
+            "readback-html-raw-newline",
+            feedback_value=_draft_feedback(
+                FB05_COMMENT,
+                rich={
+                    "Text": FB05_COMMENT,
+                    "Html": _fb05_html(FB05_COMMENT).replace("<br />", "\n"),
+                },
+            ),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-feedback-graded",
+        lambda: _readback_feedback_failure(
+            "readback-feedback-graded",
+            feedback_value=_draft_feedback(FB05_COMMENT, IsGraded=True),
+            message=FB05_APPEARS_PUBLISHED,
+        ),
+    )
+    _check(
+        "readback-feedback-scored",
+        lambda: _readback_feedback_failure(
+            "readback-feedback-scored",
+            feedback_value=_draft_feedback(FB05_COMMENT, Score=4),
+            message=FB05_APPEARS_PUBLISHED,
+        ),
+    )
+    _check(
+        "readback-rich-text-missing",
+        lambda: _readback_feedback_failure(
+            "readback-rich-text-missing",
+            feedback_value={**_draft_feedback(FB05_COMMENT), "Feedback": None},
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-feedback-500",
+        lambda: _readback_feedback_failure(
+            "readback-feedback-500",
+            feedback_reply=json_reply({"Message": FB05_HIDDEN}, status=500),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-submissions-status-published",
+        lambda: _readback_submissions_failure(
+            "readback-submissions-status-published",
+            readback_entity=[_entity_with(_draft_feedback(FB05_COMMENT), Status=3)],
+            message=FB05_APPEARS_PUBLISHED,
+        ),
+    )
+    _check(
+        "readback-submissions-status-submitted",
+        lambda: _readback_submissions_failure(
+            "readback-submissions-status-submitted",
+            readback_entity=[_entity_with(_draft_feedback(FB05_COMMENT), Status=1)],
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-entity-feedback-graded",
+        lambda: _readback_submissions_failure(
+            "readback-entity-feedback-graded",
+            readback_entity=[_entity_with(_draft_feedback(FB05_COMMENT, IsGraded=True), Status=2)],
+            message=FB05_APPEARS_PUBLISHED,
+        ),
+    )
+    _check(
+        "readback-entity-feedback-file",
+        lambda: _readback_submissions_failure(
+            "readback-entity-feedback-file",
+            readback_entity=[
+                _entity_with(_draft_feedback(FB05_COMMENT, Files=[{"FileId": 1}]), Status=2)
+            ],
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-submissions-nonjson",
+        lambda: _readback_submissions_failure(
+            "readback-submissions-nonjson",
+            readback_reply=text_reply(
+                "<html>FB05_HIDDEN</html>",
+                content_type="text/html; charset=utf-8",
+            ),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+    _check(
+        "readback-submissions-404",
+        lambda: _readback_submissions_failure(
+            "readback-submissions-404",
+            readback_reply=json_reply({"Message": FB05_HIDDEN}, status=404),
+            message=FB05_UNVERIFIED,
+        ),
+    )
+
+    def _human_unknown_failure() -> None:
+        label = "yes-human-unknown-readback"
+        result = _run(
+            label,
+            yes=True,
+            json_mode=False,
+            feedback_value=_draft_feedback(
+                FB05_COMMENT,
+                rich={"Text": "Different synthetic text", "Html": _fb05_html(FB05_COMMENT)},
+            ),
+        )
+        _assert_human_failure(
+            result,
+            label,
+            FB05_UNVERIFIED,
+            paths=[*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, ("GET", FB05_FEEDBACK_PATH)],
+        )
+
+    _check("yes-human-unknown-readback", _human_unknown_failure)
+
+    assert_no_secrets_in_config(tc, secrets)
+    if tree_state(tc.config) != config_before:
+        failures.append("final: config tree changed")
+    if failures:
+        raise AssertionError("FB-05 failed: " + " | ".join(failures))
+    return {"scenarios": counter}
