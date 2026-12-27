@@ -272,12 +272,12 @@ pub fn sync_help() -> str {
     "Usage: lh content sync [OPTIONS] [COURSE_ID]\n\n  Incrementally sync course content files and assignment attachments.\n\nOptions:\n  -o, --output-dir PATH\n  --force\n  --types TEXT\n  -s, --semester TEXT\n  --also TEXT\n  --include-assignments\n  --json\n  --help\n"
 }
 
-priv fn take_value(args: Vec<str>, mut i: u64, option: str) -> Option<str> {
+priv fn take_value(args: Vec<str>, i: u64, option: str) -> Option<str> {
+    let _ = option
     if i + 1 >= args.len() {
         return .None
     }
-    i += 1
-    .Some(args[i].clone())
+    .Some(args[i + 1].clone())
 }
 
 priv fn parse_opts(args: Vec<str>, is_sync: bool) -> ParseOutcome {
@@ -740,33 +740,15 @@ priv fn expand_tilde(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn absolute_lexical(raw: str) -> str needs { std.sys.Fs } {
-    let full = if raw.starts_with("/") {
-        raw.clone()
-    } else {
-        let cwd = try {
-            std.sys.cwd()?
-        } catch {
-            std.sys.IoError { .. } => "/",
-        }
-        "${cwd}/${raw}"
+    if raw.starts_with("/") {
+        return std.path.normalize(raw.clone())
     }
-    let out = if full.starts_with("/") { "/" } else { "" }
-    for part in full.split("/") {
-        if part.is_empty() || part == "." {
-            continue
-        }
-        if out.is_empty() {
-            out.push(part.clone())
-        } else if out == "/" {
-            out.push("$part")
-        } else {
-            out.push("/$part")
-        }
+    let resolved = try {
+        std.path.resolve(raw.clone())?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(raw.clone()),
     }
-    if out.is_empty() {
-        return "/"
-    }
-    out
+    std.path.normalize(resolved)
 }
 
 priv fn ascii_alnum(c: u8) -> bool {
@@ -1127,7 +1109,13 @@ priv fn topic_directory(dest: str, raw_path: str, mut warnings: Vec<str>, warnin
     let trimmed = raw_path
     let slash_at: u64 = 0
     let has_slash = false
-    let idx = std.text.rfind(trimmed.clone(), "/")
+    let idx: Option<u64> = .None
+    try {
+        let pos = std.text.rfind(trimmed.clone(), "/")?
+        idx = .Some(pos)
+    } catch {
+        std.NotFound { .. } => (),
+    }
     if idx is .Some(pos) {
         has_slash = true
         slash_at = pos
@@ -1167,8 +1155,6 @@ priv fn topic_directory(dest: str, raw_path: str, mut warnings: Vec<str>, warnin
     if has_symlink_between(mut_dir.clone(), course_root.clone()) {
         return .Err("Topic path contains a symlinked course directory".clone())
     }
-    let lexical_ok = relative_under(course_root.clone(), mut_dir.clone()) is .Some(dummy)
-    let _ = lexical_ok
     if relative_under(course_root.clone(), mut_dir.clone()) is .None {
         if warnings_mut {
             warnings.push("Path for topic was resolved outside the course root; clamped to the course root.".clone())
@@ -1255,7 +1241,7 @@ priv fn read_file_bytes(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { st
     } catch {
         std.sys.IoError { .. } => return .None,
     }
-    .Some(raw.clone())
+    .Some(raw.into_vec())
 }
 
 priv fn mget(manifest: Manifest, key: str) -> Option<std.json.Value> {
@@ -1279,12 +1265,12 @@ priv fn mset(mut manifest: Manifest, key: str, value: std.json.Value) {
     while i < manifest.entries.len() {
         let e = manifest.entries.get(i) ?? break
         if e.key == key {
-            let _ = manifest.entries.set(i, MEntry { key: key.clone(), value: value })
+            manifest.entries.set(i, MEntry { key: key.clone(), value: value.clone() }) ?? ()
             return
         }
         i += 1
     }
-    manifest.entries.push(MEntry { key: key.clone(), value: value })
+    manifest.entries.push(MEntry { key: key.clone(), value: value.clone() })
 }
 
 priv fn mremove(mut manifest: Manifest, key: str) {
@@ -1311,21 +1297,21 @@ priv fn get_entry_str(entry: std.json.Value, key: str) -> Option<str> {
 
 priv fn normalize_entry(entry: std.json.Value) -> std.json.Value {
     if !entry.is_object() {
-        return entry
+        return entry.clone()
     }
-    let keys = match entry {
+    let keys = match entry.clone() {
         .Object { keys, values } => keys.clone(),
-        _ => return entry,
+        _ => return entry.clone(),
     }
     let values = match entry.clone() {
         .Object { values, .. } => values.clone(),
-        _ => return entry,
+        _ => return entry.clone(),
     }
     let out = std.json.object()
     let i: u64 = 0
     while i < keys.len() {
-        let key = keys.get(i) ?? break
-        let val = values.get(i) ?? break
+        let key = keys.get(i)
+        let val = values.get(i)
         if key == "sha256" {
             let raw = if val.as_str() is .Some(t) { t } else { "".clone() }
             out.push("sha256".clone(), jstr(normalize_sha(raw)))
@@ -1341,18 +1327,11 @@ priv fn manifest_entry_valid(entry: std.json.Value) -> bool {
     if !entry.is_object() {
         return false
     }
-    let keys = match entry.clone() {
-        .Object { keys, .. } => keys.clone(),
-        _ => return false,
-    }
-    let has_sha = keys.contains("sha256".clone())
-    let has_filename = keys.contains("filename".clone())
-    let has_size = keys.contains("size".clone())
-    let has_down = keys.contains("downloaded_at".clone())
-    let has_lm = keys.contains("last_modified".clone())
-    if !(has_sha && has_filename && has_size && has_down && has_lm) {
-        return false
-    }
+    if entry.get_view("sha256") is .None { return false }
+    if entry.get_view("filename") is .None { return false }
+    if entry.get_view("size") is .None { return false }
+    if entry.get_view("downloaded_at") is .None { return false }
+    if entry.get_view("last_modified") is .None { return false }
     let filename = get_entry_str(entry.clone(), "filename") ?? return false
     if filename.is_empty() {
         return false
@@ -1481,8 +1460,8 @@ priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
     let entries = Vec.new<MEntry>()
     let i: u64 = 0
     while i < keys.len() {
-        let key = keys.get(i) ?? break
-        let value = values.get(i) ?? break
+        let key = keys.get(i)
+        let value = values.get(i)
         let normalized = normalize_entry(value.clone())
         if !manifest_entry_valid(normalized.clone()) {
             return .Corrupt
@@ -1492,7 +1471,7 @@ priv fn load_manifest(path: str) -> ManifestLoad needs { std.sys.Fs } {
         while j < entries.len() {
             let e = entries.get(j) ?? break
             if e.key == key {
-                let _ = entries.set(j, MEntry { key: key.clone(), value: normalized.clone() })
+                entries.set(j, MEntry { key: key.clone(), value: normalized.clone() }) ?? ()
                 replaced = true
                 break
             }
@@ -1574,4 +1553,357 @@ priv fn file_sha_matches(path: str, expected_size: u64, expected_sha: str) -> bo
     let raw = read_file_bytes(path, 134217728) ?? return false
     let digest = sha256_hex(raw)
     digest == expected_sha
+}
+
+struct DlTopicPlan {
+    topic_id: u64
+    title: str
+    type_name: str
+    last_modified: str
+    module_path: str
+}
+
+priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopicPlan>, depth: u64) {
+    if !value.is_array() || depth > 32 {
+        return
+    }
+    let idx: u64 = 0
+    while idx < value.len() {
+        let item = value.at(idx) ?? break
+        idx += 1
+        if !item.is_object() {
+            continue
+        }
+        let title = if item.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let next_prefix = if prefix.is_empty() { title.clone() } else { "${prefix}/${title}" }
+        let children_opt = item.get_view("Modules")
+        if children_opt is .Some(children) {
+            if children.is_array() && children.len() > 0 {
+                flatten_modules(children.clone(), next_prefix.clone(), mut out, depth + 1)
+            }
+        }
+        let topics_opt = item.get_view("Topics")
+        if topics_opt is .Some(topics) {
+            if topics.is_array() {
+                let ti: u64 = 0
+                while ti < topics.len() {
+                    let t = topics.at(ti) ?? break
+                    ti += 1
+                    if !t.is_object() {
+                        continue
+                    }
+                    let tid: u64 = 0
+                    let has_id = false
+                    if t.get_view("TopicId") is .Some(v) {
+                        if v.as_u64() is .Some(n) {
+                            if n > 0 {
+                                tid = n
+                                has_id = true
+                            }
+                        }
+                    }
+                    if !has_id {
+                        continue
+                    }
+                    let ttitle = if t.get_view("Title") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let ttype = if t.get_view("TypeIdentifier") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let tlm = if t.get_view("LastModifiedDate") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    out.push(DlTopicPlan {
+                        topic_id: tid,
+                        title: ttitle,
+                        type_name: ttype,
+                        last_modified: tlm,
+                        module_path: next_prefix.clone(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn disposition_filename(disp: str, tid: u64) -> str {
+    let fallback = "topic_${tid}"
+    if disp.is_empty() {
+        return fallback
+    }
+    let lower = std.text.lower(disp.clone())
+    let at = std.text.find(lower, "filename=") ?? return fallback
+    let start = at + 9
+    while start < disp.len() && (disp.byte(start) == ' ' || disp.byte(start) == '\t') {
+        start += 1
+    }
+    if start >= disp.len() {
+        return fallback
+    }
+    let raw = if disp.byte(start) == '"' {
+        let content_start = start + 1
+        let rest = disp[content_start..].clone()
+        let end_offset = try {
+            std.text.find(rest.clone(), "\"")?
+        } catch {
+            std.NotFound { .. } => rest.len(),
+        }
+        disp[content_start..content_start + end_offset].clone()
+    } else {
+        let rest = disp[start..].clone()
+        let end_offset = try {
+            std.text.find(rest.clone(), ";")?
+        } catch {
+            std.NotFound { .. } => rest.len(),
+        }
+        rest[..end_offset].trim().clone()
+    }
+    let decoded = lh.display.unquote_percent(raw)
+    let clean = lh.display.sanitize_filename(decoded)
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return fallback
+    }
+    clean
+}
+
+priv fn run_error(json_output: bool, raw_message: str) -> u8 needs { std.sys.Stdio } {
+    let msg = user_error(raw_message)
+    if json_output {
+        emit_out("${fail_envelope(error_code(msg.clone()), msg)}\n")
+    } else {
+        emit_err(msg)
+    }
+    1
+}
+
+priv fn run_success_json(course_id: u64, course_name: str, dest: str, manifest_path: str, downloaded: Vec<EntryRec>, errors: Vec<ErrRec>) -> str {
+    let data = std.json.object()
+    data.push("course_id", jint(course_id))
+    data.push("course_name", jstr(course_name))
+    data.push("folder", jstr(dest))
+    data.push("manifest", jstr(manifest_path))
+    let dl = Vec.new<std.json.Value>()
+    for entry in downloaded {
+        let o = std.json.object()
+        o.push("topic_id", jstr(entry.topic_id.clone()))
+        o.push("filename", jstr(entry.filename.clone()))
+        o.push("size", jint(entry.size))
+        o.push("path", jstr(entry.path.clone()))
+        dl.push(o.finish())
+    }
+    data.push("downloaded", jlist(dl))
+    let errs = Vec.new<std.json.Value>()
+    for err in errors {
+        let o = std.json.object()
+        o.push("error_type", jstr(err.error_type.clone()))
+        o.push("message", jstr(err.message.clone()))
+        if err.topic_id is .Some(tid) {
+            o.push("topic_id", jstr(tid))
+        }
+        errs.push(o.finish())
+    }
+    data.push("errors", jlist(errs))
+    ok_envelope(std.json.encode(data.finish()))
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let is_sync = args.len() >= 2 && args[1] == "sync"
+    let path = if is_sync { "lh content sync" } else { "lh content download" }
+    let opts = match parse_opts(args.clone(), is_sync) {
+        .Help => {
+            let help = if is_sync { sync_help() } else { download_help() }
+            emit_out(help)
+            return 0
+        },
+        .Usage => return usage(args.clone(), path),
+        .Ok(o) => o,
+    }
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return run_error(opts.json_output, msg),
+    }
+    let identifier = match opts.course.clone() {
+        .Some(v) => v,
+        .None => return run_error(opts.json_output, "Course not found. Run: lh course list"),
+    }
+    let course_id = match lh.api.resolve_course(mut api, identifier) {
+        .Ok(v) => v,
+        .Err(msg) => return run_error(opts.json_output, msg),
+    }
+    let toc_path = "/d2l/api/le/1.93/${course_id}/content/toc"
+    let toc = match lh.api.get_value(mut api, toc_path) {
+        .Ok(v) => v,
+        .Err(msg) => return run_error(opts.json_output, msg),
+    }
+    let courses = match lh.api.enrolled_courses(mut api) {
+        .Ok(v) => v,
+        .Err(msg) => return run_error(opts.json_output, msg),
+    }
+    let course_name = ""
+    let found_course = false
+    for c in courses {
+        if c.id == course_id {
+            course_name = if !c.name.is_empty() { c.name.clone() } else { c.raw_name.clone() }
+            found_course = true
+            break
+        }
+    }
+    if !found_course {
+        return run_error(opts.json_output, "Course not found in your enrollments. Run: lh course list")
+    }
+    if !toc.is_object() {
+        return run_error(opts.json_output, "Content response has an invalid shape.")
+    }
+    let mods_val = match toc.get_view("Modules") {
+        .Some(v) => v,
+        .None => return run_error(opts.json_output, "Content response has an invalid shape."),
+    }
+    if !mods_val.is_array() {
+        return run_error(opts.json_output, "Content response has an invalid shape.")
+    }
+    let plans = Vec.new<DlTopicPlan>()
+    flatten_modules(mods_val, "", mut plans, 0)
+    let raw_root = match opts.output_dir.clone() {
+        .Some(v) => v,
+        .None => {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ".".clone()
+            "${home}/Downloads/lh"
+        },
+    }
+    let root = match validate_output_root(raw_root) {
+        .Ok(v) => v,
+        .Err(msg) => return run_error(opts.json_output, msg),
+    }
+    let folder_name = "${course_name}-${course_id}"
+    let dest = std.path.normalize("${root}/${folder_name}")
+    let manifest_path = "${dest}/.lh-manifest.json"
+    if plans.len() == 0 {
+        if opts.json_output {
+            let empty_dl = Vec.new<EntryRec>()
+            let empty_err = Vec.new<ErrRec>()
+            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err)}\n")
+        } else {
+            emit_out("No downloadable files found.\n")
+        }
+        return 0
+    }
+    if validate_course_destination(root.clone(), dest.clone()) is .Some(msg) {
+        return run_error(opts.json_output, msg)
+    }
+    if !make_dir_ok(dest.clone()) {
+        return run_error(opts.json_output, "Command failed.")
+    }
+    let manifest = match load_manifest(manifest_path.clone()) {
+        .Ok(v) => v,
+        .Corrupt => return run_error(opts.json_output, "Command failed."),
+    }
+    let downloaded = Vec.new<EntryRec>()
+    let errors = Vec.new<ErrRec>()
+    let total = plans.len()
+    let index: u64 = 0
+    for plan in plans {
+        index += 1
+        let tid = plan.topic_id
+        let file_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}/file"
+        let raw = match lh.api.get_raw(mut api, file_path, raw_size_limit()) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                errors.push(ErrRec {
+                    message: msg.clone(),
+                    error_type: error_code(msg),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
+        let filename = disposition_filename(disp, tid)
+        let rel_path = if plan.module_path.is_empty() {
+            filename.clone()
+        } else {
+            "${plan.module_path}/${filename}"
+        }
+        if unsafe_path_text(filename.clone()) || unsafe_path_text(rel_path.clone()) {
+            errors.push(ErrRec {
+                message: "Topic path contains unsafe text.".clone(),
+                error_type: "validation".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let warnings = Vec.new<str>()
+        let pair = match topic_directory(dest.clone(), rel_path.clone(), mut warnings, false) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                errors.push(ErrRec {
+                    message: msg.clone(),
+                    error_type: error_code(msg),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        if !make_dir_ok(pair.dir.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let full_path = "${pair.dir}/${filename}"
+        let content = raw.body.clone()
+        if !atomic_write_file(full_path.clone(), content.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        if !manifest_add_topic(mut manifest, "${tid}", content.clone(), filename.clone(), plan.last_modified.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let digest = sha256_hex(content.clone())
+        downloaded.push(EntryRec {
+            topic_id: "${tid}",
+            filename: filename.clone(),
+            path: rel_path.clone(),
+            size: content.len(),
+            sha256: digest,
+            kind: "file".clone(),
+        })
+        if !opts.json_output {
+            let kb = content.len() / 1024
+            emit_out("  [${index}/${total}] ${rel_path} (${kb} KB)\n")
+        }
+    }
+    if !save_manifest(manifest.clone(), manifest_path.clone()) {
+        return run_error(opts.json_output, "Command failed.")
+    }
+    if opts.json_output {
+        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, errors)}\n")
+    } else {
+        let success = downloaded.len()
+        emit_out("Done: ${success}/${total} files downloaded to ${dest}\n")
+    }
+    0
 }

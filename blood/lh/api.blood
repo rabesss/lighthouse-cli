@@ -525,7 +525,8 @@ pub fn parse_decimal_u64(text: str) -> Option<u64> {
         }
         i += 1
     }
-    std.num.parse_u64(trimmed.clone())
+    let value = std.num.parse_u64(trimmed.clone()) ?? return .None
+    .Some(value)
 }
 
 pub fn get_raw(mut api: Api, raw_path: str, max_bytes: u64) -> RawResult needs {
@@ -574,7 +575,7 @@ pub fn get_raw(mut api: Api, raw_path: str, max_bytes: u64) -> RawResult needs {
                     attempts += 1
                     if attempts < 4 {
                         let wait = retry_after_ms(resp.headers)
-                        std.time.sleep(std.time.millis(wait))
+                        std.time.sleep(std.time.millis(wait.to_i64()))
                         continue
                     }
                     return .Err("Rate limited (HTTP 429).")
