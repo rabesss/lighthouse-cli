@@ -539,3 +539,15 @@ error}` shape and exit 1 when any errors exist; destination directories and
 manifests are written lazily only for successful downloads. Both DL-01 and
 DL-02 pass the differential on fixture sha256
 `dfb7269a97e8cbdf91b6587ae5308a9324faf787debcea0efb96ee8336bef2ab`.
+
+## DL-03 dry-run plan contract
+
+`--dry-run` runs through the same TOC/scope reads, validates the course
+destination, and returns the plan without manifest writes, output directories,
+or body fetches. JSON emits the D-06 `ok` envelope wrapping the plan array;
+human output uses `Would download N files to DEST/` with `[id] title` lines and
+the assignments note when requested. A destination path error in dry-run emits
+the command-shaped object with empty `planned` and a projected error (exit 1)
+and human output prints the diagnostic to stderr with exit 1. DL-01..DL-03 pass
+the differential on fixture sha256
+`57a34d43d5faf539a08434467295dc90aeff7affc669c1d8935a13a666bef379`.

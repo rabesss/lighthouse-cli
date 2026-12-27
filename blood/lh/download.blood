@@ -2072,7 +2072,60 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     if validate_course_destination(root.clone(), dest.clone()) is .Some(msg) {
+        if opts.dry_run {
+            let err_msg = user_error(msg.clone())
+            if opts.json_output {
+                let data = std.json.object()
+                data.push("course_id", jint(course_id))
+                data.push("course_name", jstr(course_name.clone()))
+                data.push("folder", jstr(dest.clone()))
+                let no_planned = Vec.new<std.json.Value>()
+                data.push("planned", jlist(no_planned))
+                let errs = Vec.new<std.json.Value>()
+                let err = std.json.object()
+                err.push("error", jstr(err_msg.clone()))
+                errs.push(err.finish())
+                data.push("errors", jlist(errs))
+                emit_out("${ok_envelope(std.json.encode(data.finish()))}\n")
+            } else {
+                emit_out("Would download ${plans.len()} files to ${dest}/\n\n")
+                emit_out("\n")
+                emit_err("  FAILED: ${err_msg}")
+            }
+            return 1
+        }
         return run_error(opts.json_output, msg)
+    }
+    if opts.dry_run {
+        let total_planned = plans.len()
+        let items = Vec.new<std.json.Value>()
+        let lines = ""
+        for plan in plans {
+            if opts.json_output {
+                let rel = if plan.module_path.is_empty() {
+                    plan.title.clone()
+                } else {
+                    "${plan.module_path}/${plan.title}"
+                }
+                let o = std.json.object()
+                o.push("topic_id", jint(plan.topic_id))
+                o.push("title", jstr(plan.title.clone()))
+                o.push("path", jstr(rel))
+                items.push(o.finish())
+            } else {
+                lines.push("  [${plan.topic_id}] ${plan.title}\n")
+            }
+        }
+        if opts.json_output {
+            emit_out("${ok_envelope(std.json.encode(jlist(items)))}\n")
+        } else {
+            emit_out("Would download ${total_planned} files to ${dest}/\n\n")
+            emit_out(lines)
+            if opts.include_assignments {
+                emit_out("\n  (Assignment downloads not shown in dry-run)\n")
+            }
+        }
+        return 0
     }
     let manifest = match load_manifest(manifest_path.clone()) {
         .Ok(v) => v,
