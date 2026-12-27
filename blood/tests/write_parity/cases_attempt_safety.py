@@ -29,6 +29,7 @@ from write_parity.cases_attempt import (
     _attempt_frame_route,
     _check_fresh_cursor,
     _decrypt_cursor,
+    _hidden_inputs,
     _learner_page,
     _page_route,
     _process_page,
@@ -1006,6 +1007,22 @@ def att_02_attempt_start_summary_second_form(tc: Any) -> dict[str, Any]:
         tc,
         _summary_page() + b"<form></form>",
         "summary-second-form",
+        native_code="validation",
+        native_message=NOT_CURRENT_MESSAGE,
+        reference_message=NOT_CURRENT_MESSAGE,
+    )
+
+
+@case(
+    "ATT-02-attempt-start-summary-repeated-hidden",
+    "a summary repeating a hidden field is rejected as an unsupported page before POST",
+    "ATT-02",
+)
+def att_02_attempt_start_summary_repeated_hidden(tc: Any) -> dict[str, Any]:
+    return _run_pre_post_error(
+        tc,
+        _summary_page(extra=_hidden_inputs([("d2l_state", "[]")])),
+        "summary-repeated-hidden",
         native_code="validation",
         native_message=NOT_CURRENT_MESSAGE,
         reference_message=NOT_CURRENT_MESSAGE,
