@@ -680,6 +680,349 @@ def att_13_attempt_parser_invalid_view_state(tc: Any) -> dict[str, Any]:
 
 
 @case(
+    "ATT-13-attempt-parser-review-boundaries",
+    "attempt page enforces token and image-source bounds, one-pass blocks, template forms, Unicode printability and void prompts",
+    "ATT-13",
+)
+def att_13_attempt_parser_review_boundaries(tc: Any) -> dict[str, Any]:
+    path, cookies, _secrets, _ = _start_cursor(tc)
+    before = path.read_bytes()
+
+    def _choices(*ids: str) -> list[dict[str, str]]:
+        return [{"choice_id": cid, "text": f"Option {cid}"} for cid in ids]
+
+    def _question(
+        text: str,
+        kind: str,
+        supported: bool,
+        *,
+        choices: list[dict[str, str]] | None = None,
+        images: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "question_id": 101,
+            "number": 1,
+            "text": text,
+            "kind": kind,
+            "supported": supported,
+            "choices": choices if choices is not None else _choices("o1", "o2"),
+            "selected_choice_ids": [],
+            "blanks": [],
+            "images": images or [],
+            "saved": False,
+        }
+
+    rejections = [
+        (
+            "token-19-digit",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["1234567890123456789", "o2"]),
+                    prompt="Pick.",
+                )
+            ),
+        ),
+        (
+            "template-form",
+            _page_body(
+                _learner_question(1, _radios(1, ["o1", "o2"])),
+                extra="<template><form></form></template>",
+            ),
+        ),
+    ]
+    for name, body in rejections:
+        _install_page_routes(tc, body)
+        result = tc.run(_page_args(json_output=True))
+        tag = _assertion_label(tc, f"parser-review-reject-{name}", ASSERT_PARITY)
+        _assert_start_error(
+            tc,
+            result,
+            f"parser-review-reject-{name}",
+            classification=ASSERT_PARITY,
+            native_code="validation",
+            native_message=NOT_CURRENT_MESSAGE,
+            reference_message=NOT_CURRENT_MESSAGE,
+        )
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+            tag,
+            cookies=cookies,
+        )
+
+    valid: list[tuple[str, bytes, dict[str, Any]]] = [
+        (
+            "token-o18",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o" + "1" * 18, "o2"]),
+                    prompt="Pick.",
+                )
+            ),
+            _question("Pick.", "single-choice", True, choices=_choices("o" + "1" * 18, "o2")),
+        ),
+        (
+            "token-numeric18",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["123456789012345678", "o2"]),
+                    prompt="Pick.",
+                )
+            ),
+            _question(
+                "Pick.",
+                "single-choice",
+                True,
+                choices=_choices("123456789012345678", "o2"),
+            ),
+        ),
+        (
+            "block-nested-one-pass",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o1", "o2"]),
+                    prompt='<d2l-html-block html="Inner text"></d2l-html-block>',
+                )
+            ),
+            _question("", "unsupported", False),
+        ),
+        (
+            "block-fallback-text",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o1", "o2"]),
+                    prompt="<d2l-html-block>Fallback text</d2l-html-block>",
+                )
+            ),
+            _question("Fallback text", "single-choice", True),
+        ),
+        (
+            "unicode-pua",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o1", "o2"]),
+                    prompt="<p>code \ue000</p>",
+                )
+            ),
+            _question("", "unsupported", False),
+        ),
+        (
+            "unicode-noncharacter",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o1", "o2"]),
+                    prompt="<p>a\ufdd0b</p>",
+                )
+            ),
+            _question("", "unsupported", False),
+        ),
+        (
+            "unicode-line-separator",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o1", "o2"]),
+                    prompt="<p>a\u2028b</p>",
+                )
+            ),
+            _question("a b", "single-choice", True),
+        ),
+        (
+            "unicode-printable-emoji",
+            _page_body(
+                _learner_question(
+                    1,
+                    _radios(1, ["o1", "o2"]),
+                    prompt="<p>Smile \U0001f600</p>",
+                )
+            ),
+            _question("Smile \U0001f600", "single-choice", True),
+        ),
+        (
+            "prompt-id-void-image",
+            _page_body(
+                _learner_question(1, _radios(1, ["o1"]), prompt="").replace(
+                    "<fieldset>",
+                    '<img id="d2l_read_element_1" src="/x.png" alt="x"><fieldset>',
+                    1,
+                )
+            ),
+            _question(
+                "[image 1: x]",
+                "single-choice",
+                True,
+                choices=_choices("o1"),
+                images=[{"number": 1, "src": "/x.png", "alt": "x"}],
+            ),
+        ),
+    ]
+    for url_name, url in [
+        ("http-2040", "http://" + "a" * 2040),
+        ("https-2040", "https://" + "a" * 2040),
+        ("root-slash", "/"),
+    ]:
+        valid.append(
+            (
+                f"image-{url_name}",
+                _page_body(
+                    _learner_question(
+                        1,
+                        _radios(1, ["o1", "o2"]),
+                        prompt=f'<p>Hi <img src="{url}" alt="x"></p>',
+                    )
+                ),
+                _question(
+                    "Hi [image 1: x]",
+                    "single-choice",
+                    True,
+                    images=[{"number": 1, "src": url, "alt": "x"}],
+                ),
+            )
+        )
+    invalid_urls = [
+        ("http-empty", "http://"),
+        ("http-2041", "http://" + "a" * 2041),
+        ("https-2041", "https://" + "a" * 2041),
+    ]
+    for url_name, url in invalid_urls:
+        valid.append(
+            (
+                f"image-{url_name}",
+                _page_body(
+                    _learner_question(
+                        1,
+                        _radios(1, ["o1", "o2"]),
+                        prompt=f'<p>Hi <img src="{url}" alt="x"></p>',
+                    )
+                ),
+                _question(
+                    "Hi [image 1: x]",
+                    "unsupported",
+                    False,
+                    images=[{"number": 1, "src": None, "alt": "x"}],
+                ),
+            )
+        )
+
+    for name, body, expected in valid:
+        tag = f"parser-review-{name}"
+        result = _assert_questions(tc, body, [expected], tag)
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+            _assertion_label(tc, tag, ASSERT_PARITY),
+            cookies=cookies,
+        )
+        if path.read_bytes() != before:
+            raise AssertionError(f"{tag}: page read rewrote the cursor")
+    return {"rejections": len(rejections), "variants": len(valid), "requests_each": 2}
+
+
+@case(
+    "ATT-13-attempt-parser-utf8-tag-start-boundaries",
+    "attempt page handles UTF-8 characters after tag starts and whitespace-only prompts without byte-slice traps",
+    "ATT-13",
+)
+def att_13_attempt_parser_utf8_tag_start_boundaries(tc: Any) -> dict[str, Any]:
+    path, cookies, _secrets, _ = _start_cursor(tc)
+    before = path.read_bytes()
+
+    def _direct(markup: str) -> bytes:
+        return _page_body(
+            _learner_question(
+                1,
+                _radios(1, ["o1", "o2"]),
+                prompt="",
+                extra_before=f'<div id="d2l_read_element_1">{markup}</div>',
+            )
+        )
+
+    def _wrapped(markup: str) -> bytes:
+        return _page_body(
+            _learner_question(1, _radios(1, ["o1", "o2"]), prompt=markup)
+        )
+
+    variants: list[tuple[str, bytes, dict[str, Any]]] = []
+
+    def _add(
+        name: str,
+        body: bytes,
+        text: str,
+        kind: str,
+        supported: bool,
+    ) -> None:
+        variants.append(
+            (
+                name,
+                body,
+                {
+                    "question_id": 101,
+                    "number": 1,
+                    "text": text,
+                    "kind": kind,
+                    "supported": supported,
+                    "choices": [
+                        {"choice_id": "o1", "text": "Option o1"},
+                        {"choice_id": "o2", "text": "Option o2"},
+                    ],
+                    "selected_choice_ids": [],
+                    "blanks": [],
+                    "images": [],
+                    "saved": False,
+                },
+            )
+        )
+
+    for name, char, text, kind, supported in (
+        ("acute", "\u00e9", "\u00e9", "single-choice", True),
+        ("cjk", "\u4e00", "\u4e00", "single-choice", True),
+        ("emoji", "\U0001f600", "\U0001f600", "single-choice", True),
+        ("nbsp", "\u00a0", "", "unsupported", False),
+        ("ideographic-space", "\u3000", "", "unsupported", False),
+    ):
+        markup = f"<p>{char}</p>"
+        _add(f"tagstart-{name}", _direct(markup), text, kind, supported)
+        _add(
+            f"tagstart-{name}-wrapped",
+            _wrapped(markup),
+            text,
+            kind,
+            supported,
+        )
+    _add("ws-nbsp-only", _direct("<p>\u00a0</p>"), "", "unsupported", False)
+    _add(
+        "ws-ideographic-only",
+        _direct("<p>\u3000</p>"),
+        "",
+        "unsupported",
+        False,
+    )
+
+    for name, body, expected in variants:
+        tag = f"parser-review-utf8-{name}"
+        result = _assert_questions(tc, body, [expected], tag)
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+            _assertion_label(tc, tag, ASSERT_PARITY),
+            cookies=cookies,
+        )
+        if path.read_bytes() != before:
+            raise AssertionError(f"{tag}: page read rewrote the cursor")
+    return {
+        "variants": [name for name, _body, _expected in variants],
+        "requests_each": 2,
+    }
+
+
+@case(
     "ATT-13-quiz-layout-rules",
     "quiz layout rules round-trip and unknown values never grant backward navigation",
     "ATT-13",
@@ -870,6 +1213,82 @@ def att_14_attempt_parser_mathml(tc: Any) -> dict[str, Any]:
     if path.read_bytes() != before:
         raise AssertionError(f"{tag}: page read rewrote the cursor")
     return {"expressions": len(expressions), "requests": 2}
+
+
+@case(
+    "ATT-14-attempt-parser-math-boundaries",
+    "attempt page validates zero thickness, multibyte MathML separators and trailing backslash annotations",
+    "ATT-14",
+)
+def att_14_attempt_parser_math_boundaries(tc: Any) -> dict[str, Any]:
+    path, cookies, _secrets, _ = _start_cursor(tc)
+    before = path.read_bytes()
+    variants = [
+        (
+            "zero-space",
+            '<p><math><mfrac linethickness="0 px"><mn>1</mn><mn>2</mn></mfrac></math></p>',
+            r"\( \frac{1}{2} \)",
+        ),
+        (
+            "zero-extra",
+            '<p><math><mfrac linethickness="0pxextra"><mn>1</mn><mn>2</mn></mfrac></math></p>',
+            r"\( \frac{1}{2} \)",
+        ),
+        (
+            "fenced-ellipsis",
+            '<p><math><mfenced separators="…"><mn>1</mn><mn>2</mn></mfenced></math></p>',
+            r"\( (1…2) \)",
+        ),
+        (
+            "fenced-a-ellipsis",
+            '<p><math><mfenced separators="a…"><mn>1</mn><mn>2</mn><mn>3</mn></mfenced></math></p>',
+            r"\( (1a2…3) \)",
+        ),
+        (
+            "annotation-trailing-backslash",
+            '<p><math><semantics><mi>x</mi>'
+            '<annotation encoding="application/x-tex">x\\</annotation></semantics></math></p>',
+            r"\( x\ \)",
+        ),
+    ]
+    questions = []
+    expected = []
+    for idx, (name, prompt, text) in enumerate(variants, 1):
+        questions.append(
+            _learner_question(idx, _radios(idx, ["o1", "o2"]), prompt=prompt)
+        )
+        expected.append(
+            {
+                "question_id": 100 + idx,
+                "number": idx,
+                "text": text,
+                "kind": "single-choice",
+                "supported": True,
+                "choices": [
+                    {"choice_id": "o1", "text": "Option o1"},
+                    {"choice_id": "o2", "text": "Option o2"},
+                ],
+                "selected_choice_ids": [],
+                "blanks": [],
+                "images": [],
+                "saved": False,
+            }
+        )
+    result = _assert_questions(
+        tc,
+        _page_body("".join(questions)),
+        expected,
+        "parser-review-math-boundaries",
+    )
+    assert_requests(
+        result,
+        [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+        _assertion_label(tc, "parser-review-math-boundaries", ASSERT_PARITY),
+        cookies=cookies,
+    )
+    if path.read_bytes() != before:
+        raise AssertionError("parser-review-math-boundaries: page read rewrote the cursor")
+    return {"variants": [name for name, _prompt, _text in variants], "requests": 2}
 
 
 def _block(content: str) -> str:
