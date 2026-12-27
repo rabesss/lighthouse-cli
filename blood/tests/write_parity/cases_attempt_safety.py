@@ -932,6 +932,20 @@ def att_02_attempt_start_browser_lockdown(tc: Any) -> dict[str, Any]:
 
 
 @case(
+    "ATT-02-attempt-start-protection-missing",
+    "a summary without session form protection refuses before POST without touching the cursor",
+    "ATT-02",
+)
+def att_02_attempt_start_protection_missing(tc: Any) -> dict[str, Any]:
+    return _run_pre_post_refusal(
+        tc,
+        _summary_page(protected=False),
+        "protection-missing",
+        "Quiz form protection could not be verified. Nothing was started.",
+    )
+
+
+@case(
     "ATT-02-attempt-start-malformed-process",
     "a malformed start process response leaves the sealed no-ID uncertain intent and does not replay the POST",
     "ATT-02",
