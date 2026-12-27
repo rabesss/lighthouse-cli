@@ -3658,7 +3658,12 @@ priv fn run_error(json_output: bool, raw_message: str) -> u8 needs { std.sys.Std
     1
 }
 
-priv fn download_error(json_output: bool, raw_message: str, course_opt: Option<str>) -> u8 needs { std.sys.Stdio } {
+priv fn download_error(
+    json_output: bool,
+    raw_message: str,
+    course_opt: Option<str>,
+    is_sync: bool,
+) -> u8 needs { std.sys.Stdio } {
     let msg = user_error(raw_message)
     emit_err("Error: ${msg}")
     if json_output {
@@ -3674,6 +3679,11 @@ priv fn download_error(json_output: bool, raw_message: str, course_opt: Option<s
         }
         let no_downloads = Vec.new<std.json.Value>()
         payload.push("downloaded", jlist(no_downloads))
+        if is_sync {
+            payload.push("skipped", jlist(Vec.new<std.json.Value>()))
+            payload.push("updated", jlist(Vec.new<std.json.Value>()))
+            payload.push("orphaned", jlist(Vec.new<std.json.Value>()))
+        }
         let no_errors = Vec.new<std.json.Value>()
         payload.push("errors", jlist(no_errors))
         let details = std.json.encode(payload.finish())
@@ -4051,7 +4061,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         has_attachment,
     )
     match option_error {
-        .Some(msg) => return download_error(opts.json_output, msg, opts.course.clone()),
+        .Some(msg) => return download_error(opts.json_output, msg, opts.course.clone(), is_sync),
         .None => (),
     }
     let raw_root = match opts.output_dir.clone() {
@@ -4063,7 +4073,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let root = match validate_output_root(raw_root) {
         .Ok(v) => v,
-        .Err(msg) => return download_error(opts.json_output, msg, opts.course.clone()),
+        .Err(msg) => return download_error(opts.json_output, msg, opts.course.clone(), is_sync),
     }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(v) => v,
