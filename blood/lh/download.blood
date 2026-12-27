@@ -5113,7 +5113,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         } else {
             downloaded.push(record.clone())
         }
-        if !opts.json_output {
+        if !opts.json_output && !is_sync {
             let kb = content.len() / 1024
             emit_out("  [${index}/${total}] ${final_rel} (${kb} KB)\n")
         }
@@ -5150,18 +5150,31 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, run_assignments, a_downloaded, a_errors)}\n")
         }
     } else {
-        if run_assignments && a_downloaded.len() > 0 {
-            emit_out("\nAssignments: ${a_downloaded.len()} attachment(s) downloaded\n")
-        }
-        if run_assignments {
-            for aerr in a_errors.clone() {
-                emit_err("  FAILED assignment: ${user_error(aerr.message.clone())}")
+        if is_sync {
+            let orphan_count = sync_orphan_entries(manifest.clone(), all_plans.clone()).len()
+            let parts = "Synced ${course_name.clone()}: ${downloaded.len()} new"
+            if a_downloaded.len() > 0 {
+                parts = "${parts}, ${a_downloaded.len()} assignment new"
             }
-        }
-        let success = downloaded.len()
-        emit_out("\nDone: ${success}/${total} files downloaded to ${dest}\n")
-        if run_assignments && a_errors.len() > 0 {
-            emit_out("  ${a_errors.len()} assignment error(s)\n")
+            parts = "${parts}, ${updated.len()} updated, ${skipped.len()} skipped, ${orphan_count} orphaned, ${errors.len()} errors"
+            if a_errors.len() > 0 {
+                parts = "${parts}, ${a_errors.len()} assignment errors"
+            }
+            emit_out("${parts}\n")
+        } else {
+            if run_assignments && a_downloaded.len() > 0 {
+                emit_out("\nAssignments: ${a_downloaded.len()} attachment(s) downloaded\n")
+            }
+            if run_assignments {
+                for aerr in a_errors.clone() {
+                    emit_err("  FAILED assignment: ${user_error(aerr.message.clone())}")
+                }
+            }
+            let success = downloaded.len()
+            emit_out("\nDone: ${success}/${total} files downloaded to ${dest}\n")
+            if run_assignments && a_errors.len() > 0 {
+                emit_out("  ${a_errors.len()} assignment error(s)\n")
+            }
         }
     }
     if failed { 1 } else { 0 }
