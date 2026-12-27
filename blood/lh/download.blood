@@ -4795,20 +4795,28 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 file_id: .None,
             })
         }
+        let empty_orphaned = if is_sync {
+            sync_orphan_entries(manifest.clone(), all_plans.clone())
+        } else {
+            Vec.new<EntryRec>()
+        }
         if opts.json_output {
             let empty_dl = Vec.new<EntryRec>()
             let empty_skipped = Vec.new<EntryRec>()
             let empty_updated = Vec.new<EntryRec>()
             if is_sync {
-                let orphaned = manifest_orphan_entries(manifest.clone())
-                emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), empty_dl, empty_skipped, empty_updated, orphaned, empty_err.clone())}\n")
+                emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), empty_dl, empty_skipped, empty_updated, empty_orphaned.clone(), empty_err.clone())}\n")
             } else {
                 let empty_a_dl = Vec.new<AssignmentEntryRec>()
                 let empty_a_err = Vec.new<AssignmentErrRec>()
                 emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err.clone(), false, empty_a_dl, empty_a_err)}\n")
             }
         } else {
-            emit_out("No downloadable files found.\n")
+            if is_sync && empty_orphaned.len() > 0 {
+                emit_out("No downloadable files found; ${empty_orphaned.len()} orphaned.\n")
+            } else {
+                emit_out("No downloadable files found.\n")
+            }
         }
         if manifest_corrupt {
             return 1
