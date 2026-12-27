@@ -2919,7 +2919,10 @@ priv fn role_group_help(group: str) -> str {
         return "Usage: lh instructor quiz [OPTIONS] COMMAND [ARGS]...\n\n  Instructor quiz creation, question and attempt records.\n\nCommands:\n  attempts   List quiz attempts.\n  create     Create a hidden quiz shell.\n  questions  List quiz questions.\n"
     }
     if group == "instructor assignment" {
-        return "Usage: lh instructor assignment [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assignment creation and submission records.\n\nCommands:\n  create       Create a hidden individual assignment.\n  submissions  List assignment submissions.\n"
+        return "Usage: lh instructor assignment [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assignment creation and submission records.\n\nCommands:\n  create       Create a hidden individual assignment.\n  feedback     Save a draft comment for a learner's submission.\n  submissions  List assignment submissions.\n"
+    }
+    if group == "instructor assignment feedback" {
+        return lh.feedback.feedback_help()
     }
     if group == "student assignment" {
         return "Usage: lh student assignment [OPTIONS] COMMAND [ARGS]...\n\n  Student assignment submission records.\n\nCommands:\n  history  Show your submission history for an assignment.\n"
@@ -3254,6 +3257,16 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if sub == "assignment" {
         if args.len() >= 3 && args[2] == "create" {
             return lh.assess.run_assignment_create(args, lh.transport.clone_config(cfg.clone()))
+        }
+        if args.len() >= 3 && args[2] == "feedback" {
+            if args.len() >= 4 && args[3] == "draft" {
+                return lh.feedback.run(args, lh.transport.clone_config(cfg.clone()))
+            }
+            if args.len() == 3 || has_help_flag(args, 3) {
+                emit_out(role_group_help("instructor assignment feedback".clone()))
+                return 0
+            }
+            return usage_error(args, 3, "lh instructor assignment feedback [OPTIONS] COMMAND [ARGS]...", "lh instructor assignment feedback", 2)
         }
         if args.len() >= 3 && args[2] == "submissions" {
             return run_role_leaf(args, 3, cfg, 2, "instructor_submissions".clone(), "lh instructor assignment submissions COURSE FOLDER [OPTIONS]".clone(), "lh instructor assignment submissions".clone())

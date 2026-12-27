@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from auth_parity.harness import parse_json_document
@@ -3791,3 +3792,481 @@ def create_06_real_assessment_create_opt_in_gate(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("CREATE-06 failed: " + " | ".join(failures))
     return {"scenarios": 22}
+
+
+# ---------------------------------------------------------------------------
+# FB-01 — draft assignment feedback file validation and gate order
+# ---------------------------------------------------------------------------
+
+FB01_COURSE = 12
+FB01_FOLDER = 34
+FB01_USER = 56
+FB01_CONTROL = "Synthetic draft note: revisit the second proof.\r\nLine two."
+FB01_UNREADABLE = "Could not read the feedback file."
+FB01_EMPTY = "The feedback file is empty."
+FB01_NUL = "The feedback file contains a NUL character."
+FB01_TOO_LONG = "The feedback is longer than 65536 characters."
+FB01_BAD_UTF8 = "The feedback file is not valid UTF-8."
+FB01_CANCEL = "Feedback cancelled. Use --yes for non-interactive saving."
+FB01_SESSION = "Session expired. Run: lh auth login"
+
+
+@case(
+    "FB-01-assignment-feedback-file-validation",
+    "draft feedback file validation, plain --file path, cancellation and no-request failure gates",
+    "FB-01",
+)
+def fb_01_assignment_feedback_file_validation(tc: Any) -> dict[str, Any]:
+    failures: list[str] = []
+    config_before = tree_state(tc.config)
+    files = tc.root / "fb01-files"
+    files.mkdir(mode=0o700, exist_ok=True)
+    files.chmod(0o700)
+    counter = 0
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _run(tag: str, argv: list[str]) -> Any:
+        nonlocal counter
+        counter += 1
+        config_dir = tc.root / f"fb01-config-{counter:02d}-{tag}"
+        config_dir.mkdir(mode=0o700, exist_ok=True)
+        config_dir.chmod(0o700)
+        env_key = "LH_CONFIG_DIR" if tc.is_native else "LIGHTHOUSE_CONFIG_DIR"
+        result = tc.run(argv, extra_env={env_key: str(config_dir)})
+        if result.requests:
+            raise AssertionError(f"{tag}: unexpected fixture requests: {len(result.requests)}")
+        if list(config_dir.iterdir()):
+            raise AssertionError(f"{tag}: config directory changed")
+        return result
+
+    def _base() -> list[str]:
+        if tc.is_native:
+            return ["instructor", "assignment", "feedback", "draft"]
+        return ["instructor", "assignment-feedback"]
+
+    def _argv(
+        *,
+        course: str = str(FB01_COURSE),
+        folder: str = str(FB01_FOLDER),
+        user: str = str(FB01_USER),
+        file_path: str | None = None,
+        equals: bool = False,
+        replace_draft: bool = False,
+        yes: bool = False,
+        dry_run: bool = False,
+        json_output: bool = False,
+        extra: tuple[str, ...] = (),
+    ) -> list[str]:
+        argv = [*_base(), course, folder, user]
+        if file_path is not None:
+            if equals:
+                argv.append(f"--file={file_path}")
+            else:
+                argv.extend(["--file", file_path])
+        if replace_draft:
+            argv.append("--replace-draft")
+        if yes:
+            argv.append("--yes")
+        if dry_run:
+            argv.append("--dry-run")
+        if json_output:
+            argv.append("--json")
+        argv.extend(extra)
+        return argv
+
+    def _write(name: str, content: bytes) -> Any:
+        path = files / name
+        path.write_bytes(content)
+        path.chmod(0o600)
+        return path
+
+    def _assert_no_echo(result: Any, label: str) -> None:
+        output = result.stdout + result.stderr
+        for marker in (
+            "NEVER_PRINT",
+            "revisit the second proof",
+            "Line two.",
+            "Synthetic draft note",
+        ):
+            if marker in output:
+                raise AssertionError(f"{label}: output leaked {marker!r}: {output[:400]!r}")
+
+    def _assert_human_failure(result: Any, label: str, message: str) -> None:
+        expect_exit(result, 1, label)
+        if result.stdout != "":
+            raise AssertionError(
+                f"{label}: expected empty human stdout, got {result.stdout[:300]!r}"
+            )
+        actual = canonical_message(stderr_error_line(result))
+        if actual != canonical_message(message):
+            raise AssertionError(
+                f"{label}: stderr message mismatch: {actual!r} != {message!r}"
+            )
+        _assert_no_echo(result, label)
+
+    def _assert_validation(result: Any, label: str, message: str, *, json_mode: bool = True) -> None:
+        details = {
+            "course_id": FB01_COURSE,
+            "folder_id": FB01_FOLDER,
+            "user_id": FB01_USER,
+            "data": None,
+        }
+        if json_mode:
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code="validation",
+                native_details=details,
+                reference_doc={**details, "error": message},
+            )
+            _assert_no_echo(result, label)
+        else:
+            _assert_human_failure(result, label, message)
+
+    def _assert_cancelled(result: Any, label: str, *, json_mode: bool = True) -> None:
+        if json_mode:
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                FB01_CANCEL,
+                native_code="cancelled",
+                native_details={"cancelled": True},
+                reference_doc={"cancelled": True},
+            )
+            _assert_no_echo(result, label)
+        else:
+            _assert_human_failure(result, label, FB01_CANCEL)
+
+    def _assert_session_expired(result: Any, label: str, *, json_mode: bool = True) -> None:
+        details = {
+            "course_id": FB01_COURSE,
+            "folder_id": FB01_FOLDER,
+            "user_id": FB01_USER,
+            "data": None,
+        }
+        if json_mode:
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                FB01_SESSION,
+                native_code="session_expired",
+                native_details=details,
+                reference_doc={**details, "error": FB01_SESSION},
+            )
+            _assert_no_echo(result, label)
+        else:
+            _assert_human_failure(result, label, FB01_SESSION)
+
+    def _assert_usage(
+        result: Any,
+        label: str,
+        *,
+        json_mode: bool,
+        forbidden: tuple[str, ...] = (),
+    ) -> None:
+        expect_exit(result, 1 if json_mode else 2, label)
+        if "Usage:" not in result.stderr or USAGE_MESSAGE not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing sanitized usage diagnostics: {result.stderr[:300]!r}"
+            )
+        if json_mode:
+            doc = parse_json_document(result.stdout)
+            expected = (
+                {"ok": False, "error": {"code": "usage", "message": USAGE_MESSAGE}}
+                if tc.is_native
+                else {"error": USAGE_MESSAGE}
+            )
+            if doc != expected:
+                raise AssertionError(
+                    f"{label}: usage document mismatch: {doc!r} != {expected!r}"
+                )
+        elif result.stdout != "":
+            raise AssertionError(
+                f"{label}: expected empty human stdout, got {result.stdout[:300]!r}"
+            )
+        for marker in forbidden:
+            if marker in result.stdout or marker in result.stderr:
+                raise AssertionError(f"{label}: rejected value echoed: {marker!r}")
+
+    good = _write("good.txt", FB01_CONTROL.encode("utf-8"))
+    empty = _write("empty.txt", b"")
+    blank = _write("blank.txt", b"  \n\t")
+    bad_utf8 = _write("bad-utf8.txt", b"\xff\xfe bad")
+    nul = _write("nul.txt", b"a\x00b")
+    over_bytes = _write("over-bytes.txt", b"x" * (4 * 65536 + 8))
+    over_bytes_bad = _write("over-bytes-bad.txt", b"\xff" * (4 * 65536 + 8))
+    over_chars = _write("over-chars.txt", b"x" * 65537)
+    over_norm_chars = _write("over-norm-chars.txt", b"x" * 65536 + b"\r\n")
+    bom_only = _write("bom-only.txt", b"\xef\xbb\xbf")
+    bom_max = _write("bom-max.txt", b"\xef\xbb\xbf" + b"x" * 65536)
+    crlf_max = _write("crlf-max.txt", b"x" * 65535 + b"\r\n")
+    cr_max = _write("cr-max.txt", b"x" * 65535 + b"\r")
+    multi_max = _write("multi-max.txt", ("é" * 65536).encode("utf-8"))
+    missing = files / "NEVER_PRINT-missing"
+    directory = files / "NEVER_PRINT-dir"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    fifo = files / "fb01-pipe"
+    os.mkfifo(fifo, 0o600)
+    symlink_good = files / "good-link.txt"
+    symlink_good.symlink_to(good)
+    symlink_dangling = files / "NEVER_PRINT-dangling"
+    symlink_dangling.symlink_to(files / "NEVER_PRINT-target")
+
+    def _valid_dry_run_json() -> None:
+        label = "valid dry-run JSON session gate"
+        result = _run(
+            "valid-dry-json",
+            _argv(file_path=str(good), dry_run=True, json_output=True),
+        )
+        _assert_session_expired(result, label)
+
+    def _valid_dry_run_human() -> None:
+        label = "valid dry-run human session gate"
+        result = _run("valid-dry-human", _argv(file_path=str(good), dry_run=True))
+        _assert_session_expired(result, label, json_mode=False)
+
+    def _valid_dry_run_flags() -> None:
+        label = "valid dry-run with yes and replace-draft"
+        result = _run(
+            "valid-dry-flags",
+            _argv(
+                file_path=str(good),
+                dry_run=True,
+                yes=True,
+                replace_draft=True,
+                json_output=True,
+            ),
+        )
+        _assert_session_expired(result, label)
+
+    def _valid_yes() -> None:
+        label = "valid --yes JSON session gate"
+        result = _run(
+            "valid-yes",
+            _argv(file_path=str(good), yes=True, json_output=True),
+        )
+        _assert_session_expired(result, label)
+
+    def _valid_cancel_json() -> None:
+        label = "valid non-TTY cancel JSON"
+        result = _run("valid-cancel-json", _argv(file_path=str(good), json_output=True))
+        _assert_cancelled(result, label)
+
+    def _valid_cancel_human() -> None:
+        label = "valid non-TTY cancel human"
+        result = _run("valid-cancel-human", _argv(file_path=str(good)))
+        _assert_cancelled(result, label, json_mode=False)
+
+    def _valid_cancel_replace() -> None:
+        label = "valid replace-draft without yes cancels"
+        result = _run(
+            "valid-cancel-replace",
+            _argv(file_path=str(good), replace_draft=True, json_output=True),
+        )
+        _assert_cancelled(result, label)
+
+    def _missing_cases() -> None:
+        cases = (
+            ("missing-json", str(missing), True),
+            ("missing-human", str(missing), False),
+            ("directory", str(directory), True),
+            ("fifo", str(fifo), True),
+            ("symlink-dangling", str(symlink_dangling), True),
+            ("empty", str(empty), True),
+            ("blank", str(blank), True),
+            ("bom-only", str(bom_only), True),
+            ("bad-utf8", str(bad_utf8), True),
+            ("nul", str(nul), True),
+            ("over-bytes", str(over_bytes), True),
+            ("over-bytes-bad-utf8", str(over_bytes_bad), True),
+            ("over-chars", str(over_chars), True),
+            ("over-normalized-chars", str(over_norm_chars), True),
+        )
+        messages = {
+            "missing-json": FB01_UNREADABLE,
+            "missing-human": FB01_UNREADABLE,
+            "directory": FB01_UNREADABLE,
+            "fifo": FB01_UNREADABLE,
+            "symlink-dangling": FB01_UNREADABLE,
+            "empty": FB01_EMPTY,
+            "blank": FB01_EMPTY,
+            "bom-only": FB01_EMPTY,
+            "bad-utf8": FB01_BAD_UTF8,
+            "nul": FB01_NUL,
+            "over-bytes": FB01_TOO_LONG,
+            "over-bytes-bad-utf8": FB01_TOO_LONG,
+            "over-chars": FB01_TOO_LONG,
+            "over-normalized-chars": FB01_TOO_LONG,
+        }
+        for tag, path, json_mode in cases:
+            label = f"validation {tag}"
+            argv = _argv(file_path=path, yes=True, json_output=json_mode)
+            result = _run(tag, argv)
+            _assert_validation(result, label, messages[tag], json_mode=json_mode)
+
+    def _accepted_files() -> None:
+        cases = (
+            ("bom-max", str(bom_max)),
+            ("crlf-max", str(crlf_max)),
+            ("lone-cr-max", str(cr_max)),
+            ("multibyte-max", str(multi_max)),
+            ("symlink-good", str(symlink_good)),
+        )
+        for tag, path in cases:
+            label = f"accepted file {tag}"
+            result = _run(tag, _argv(file_path=path, json_output=True))
+            _assert_cancelled(result, label)
+
+    def _file_value_edges() -> None:
+        label = "equals file valid"
+        result = _run(
+            "file-equals",
+            _argv(file_path=str(good), equals=True, json_output=True),
+        )
+        _assert_cancelled(result, label)
+
+        label = "equals file empty"
+        result = _run(
+            "file-equals-empty",
+            _argv(file_path="", equals=True, yes=True, json_output=True),
+        )
+        _assert_validation(result, label, FB01_UNREADABLE)
+
+        label = "file consumes --json as path"
+        result = _run("file-swallows-json", [*_base(), "12", "34", "56", "--file", "--json"])
+        _assert_human_failure(result, label, FB01_UNREADABLE)
+
+        label = "file consumes option-shaped path"
+        result = _run(
+            "file-option-shaped",
+            [*_base(), "12", "34", "56", "--file", "--NEVER_PRINT-path", "--json"],
+        )
+        _assert_validation(result, label, FB01_UNREADABLE)
+
+    def _usage_cases() -> None:
+        label = "usage missing --file JSON"
+        result = _run(
+            "usage-no-file-json",
+            [*_base(), "12", "34", "56", "--json"],
+        )
+        _assert_usage(result, label, json_mode=True)
+
+        label = "usage missing --file human"
+        result = _run("usage-no-file-human", [*_base(), "12", "34", "56"])
+        _assert_usage(result, label, json_mode=False)
+
+        label = "usage missing --file value"
+        result = _run("usage-file-end", [*_base(), "12", "34", "56", "--file"])
+        _assert_usage(result, label, json_mode=False)
+
+        label = "usage missing --file value JSON"
+        result = _run("usage-file-end-json", [*_base(), "12", "34", "56", "--json", "--file"])
+        _assert_usage(result, label, json_mode=True)
+
+        for tag, ids in (
+            ("zero", ("0", "34", "56")),
+            ("negative", ("12", "-1", "56")),
+            ("nonnumeric", ("12", "34", "abc")),
+            ("folder-zero", ("12", "0", "56")),
+        ):
+            label = f"usage invalid ids {tag}"
+            result = _run(
+                f"usage-{tag}",
+                _argv(course=ids[0], folder=ids[1], user=ids[2], file_path=str(good), yes=True, json_output=True),
+            )
+            _assert_usage(result, label, json_mode=True, forbidden=("abc",))
+
+        label = "usage invalid id human"
+        result = _run(
+            "usage-invalid-human",
+            _argv(course="0", file_path=str(good), yes=True),
+        )
+        _assert_usage(result, label, json_mode=False)
+
+        label = "usage extra positional"
+        result = _run(
+            "usage-extra-pos",
+            _argv(file_path=str(good), yes=True, json_output=True, extra=("99",)),
+        )
+        _assert_usage(result, label, json_mode=True)
+
+        for option in (
+            ("score", ("--score", "1")),
+            ("publish", ("--publish",)),
+            ("save-published", ("--save-published",)),
+        ):
+            tag, extra = option
+            label = f"usage forbidden option {tag}"
+            result = _run(
+                f"usage-forbidden-{tag}",
+                _argv(file_path=str(good), yes=True, json_output=True, extra=extra),
+            )
+            _assert_usage(result, label, json_mode=True, forbidden=(tag,))
+
+        label = "usage forbidden option human"
+        result = _run(
+            "usage-forbidden-human",
+            _argv(file_path=str(good), yes=True, extra=("--publish",)),
+        )
+        _assert_usage(result, label, json_mode=False)
+
+        label = "usage does not echo --file value"
+        result = _run(
+            "usage-path-echo",
+            _argv(
+                file_path=str(missing),
+                yes=True,
+                json_output=True,
+                extra=("--not-a-real-option-SECRETCANARY",),
+            ),
+        )
+        _assert_usage(
+            result,
+            label,
+            json_mode=True,
+            forbidden=("NEVER_PRINT", "SECRETCANARY"),
+        )
+
+    def _help() -> None:
+        label = "draft feedback help"
+        result = _run("help", [*_base(), "--help"])
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(f"{label}: expected empty stderr, got {result.stderr[:300]!r}")
+        for token in ("Usage:", "--file", "--replace-draft", "--yes", "--dry-run", "--json", "--help"):
+            if token not in result.stdout:
+                raise AssertionError(f"{label}: help lacks {token}")
+        for token in ("--publish", "--score", "--save-published"):
+            if token in result.stdout:
+                raise AssertionError(f"{label}: help unexpectedly lists {token}")
+        if "draft" not in result.stdout.lower():
+            raise AssertionError(f"{label}: help does not state draft-only behavior")
+
+    _check("valid-dry-run-json", _valid_dry_run_json)
+    _check("valid-dry-run-human", _valid_dry_run_human)
+    _check("valid-dry-run-flags", _valid_dry_run_flags)
+    _check("valid-yes", _valid_yes)
+    _check("valid-cancel-json", _valid_cancel_json)
+    _check("valid-cancel-human", _valid_cancel_human)
+    _check("valid-cancel-replace", _valid_cancel_replace)
+    _check("validation-cases", _missing_cases)
+    _check("accepted-files", _accepted_files)
+    _check("file-value-edges", _file_value_edges)
+    _check("usage-cases", _usage_cases)
+    _check("help", _help)
+
+    if tree_state(tc.config) != config_before:
+        failures.append("final: default config tree changed")
+    if failures:
+        raise AssertionError("FB-01 failed: " + " | ".join(failures))
+    return {"scenarios": counter}

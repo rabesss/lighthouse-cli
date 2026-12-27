@@ -1,0 +1,430 @@
+namespace lh.feedback
+
+const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
+const MAX_FEEDBACK_CHARS: u64 = 65536
+const MAX_FILE_BYTES: u64 = 262147
+const UNREADABLE_MESSAGE: str = "Could not read the feedback file."
+const EMPTY_MESSAGE: str = "The feedback file is empty."
+const NUL_MESSAGE: str = "The feedback file contains a NUL character."
+const TOO_LONG_MESSAGE: str = "The feedback is longer than 65536 characters."
+const INVALID_UTF8_MESSAGE: str = "The feedback file is not valid UTF-8."
+const CANCEL_MESSAGE: str = "Feedback cancelled. Use --yes for non-interactive saving."
+const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+
+priv struct FeedbackArgs {
+    course_id: u64
+    folder_id: u64
+    user_id: u64
+    file_path: str
+    replace_draft: bool
+    yes: bool
+    dry_run: bool
+    json_output: bool
+}
+
+priv enum ParseOutcome {
+    Help
+    Usage
+    Ok(FeedbackArgs)
+}
+
+priv enum FileOutcome {
+    Ok(str)
+    Err(str)
+}
+
+priv enum SessionLoad {
+    Ok(lh.store.CookieSet)
+    Failed
+}
+
+pub fn draft_help() -> str {
+    "Usage: lh instructor assignment feedback draft COURSE FOLDER USER [OPTIONS]\n\n  Save a draft comment on one learner's assignment submission.\n\n  The feedback stays a draft: it is not published, the learner cannot see\n  it and no score is set. It refuses published, scored, rubric or attached\n  feedback, and group assignments. The comment text is read from --file and\n  never printed. --dry-run checks the target without saving.\n\nOptions:\n  --file PATH      UTF-8 text file holding the comment (required).\n  --replace-draft  Replace an existing text-only draft comment.\n  --yes            Skip the interactive confirmation prompt.\n  --dry-run        Check the target without saving.\n  --json           Output this command's JSON result.\n  --help           Show this message and exit.\n"
+}
+
+pub fn feedback_help() -> str {
+    "Usage: lh instructor assignment feedback [OPTIONS] COMMAND [ARGS]...\n\n  Draft assignment feedback; never publishes or scores.\n\nCommands:\n  draft  Save a draft comment on one learner's submission.\n"
+}
+
+priv fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn strv(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn boolv(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn uintv(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn parse_positive_id(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value == 0 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn parse_args(args: Vec<str>) -> ParseOutcome {
+    let positionals = Vec.new<str>()
+    let file_given = false
+    let file_path = ""
+    let replace_draft = false
+    let yes = false
+    let dry_run = false
+    let json_output = false
+    let options = true
+    let i: u64 = 4
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--replace-draft" {
+            replace_draft = true
+            i += 1
+            continue
+        }
+        if options && arg == "--file" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            file_given = true
+            file_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--file=") {
+            file_given = true
+            file_path = arg[7..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if !file_given || positionals.len() != 3 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let folder_id = match parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let user_id = match parse_positive_id(positionals[2].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(FeedbackArgs {
+        course_id: course_id,
+        folder_id: folder_id,
+        user_id: user_id,
+        file_path: file_path.clone(),
+        replace_draft: replace_draft,
+        yes: yes,
+        dry_run: dry_run,
+        json_output: json_output,
+    })
+}
+
+priv fn args_request_json(args: Vec<str>) -> bool {
+    let i: u64 = 4
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fail_envelope(code: str, message: str) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    std.json.encode(doc.finish())
+}
+
+priv fn usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: lh instructor assignment feedback draft COURSE FOLDER USER [OPTIONS]\nTry 'lh instructor assignment feedback draft --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if args_request_json(args) {
+        emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
+        return 1
+    }
+    2
+}
+
+priv fn feedback_details(course_id: u64, folder_id: u64, user_id: u64) -> std.json.Value {
+    let details = obj()
+    details.push("course_id", uintv(course_id))
+    details.push("folder_id", uintv(folder_id))
+    details.push("user_id", uintv(user_id))
+    details.push("data", .Null)
+    details.finish()
+}
+
+priv fn cancelled_details() -> std.json.Value {
+    let details = obj()
+    details.push("cancelled", boolv(true))
+    details.finish()
+}
+
+priv fn feedback_failure(
+    code: str,
+    message: str,
+    json_output: bool,
+    details: std.json.Value,
+) -> u8 needs { std.sys.Stdio } {
+    emit_err(message)
+    if json_output {
+        let err = obj()
+        err.push("code", strv(code))
+        err.push("message", strv(message))
+        let doc = obj()
+        doc.push("ok", boolv(false))
+        doc.push("error", err.finish())
+        doc.push("details", details)
+        emit_out("${std.json.encode(doc.finish())}\n")
+    }
+    1
+}
+
+priv fn is_blank(text: str) -> bool {
+    if text.is_empty() {
+        return true
+    }
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_text(raw: std.bytes.Bytes) -> FileOutcome {
+    let text_opt: Option<str> = if raw.len() >= 3 && raw.byte(0) == 0xEF &&
+        raw.byte(1) == 0xBB && raw.byte(2) == 0xBF {
+        try {
+            .Some(std.text.from_utf8_slice(raw.view_range(3, raw.len()))?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    } else {
+        try {
+            .Some(std.text.from_utf8_slice(raw.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    let text = match text_opt {
+        .Some(value) => value,
+        .None => return .Err(INVALID_UTF8_MESSAGE.clone()),
+    }
+    let normalized = std.text.replace(std.text.replace(text.clone(), "\r\n", "\n"), "\r", "\n")
+    if is_blank(normalized.clone()) {
+        return .Err(EMPTY_MESSAGE.clone())
+    }
+    if std.text.char_count(normalized.clone()) > MAX_FEEDBACK_CHARS {
+        return .Err(TOO_LONG_MESSAGE.clone())
+    }
+    if std.text.contains(normalized.clone(), std.text.from_scalar(0)) {
+        return .Err(NUL_MESSAGE.clone())
+    }
+    .Ok(normalized)
+}
+
+priv fn read_feedback_file(path: str) -> FileOutcome needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path.clone(), .ReadNonBlock)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match fd_opt {
+        .Some(value) => value,
+        .None => return .Err(UNREADABLE_MESSAGE.clone()),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let st = match st_opt {
+        .Some(value) => value,
+        .None => return .Err(UNREADABLE_MESSAGE.clone()),
+    }
+    if !(st.kind is .File) {
+        return .Err(UNREADABLE_MESSAGE.clone())
+    }
+    if st.len > MAX_FILE_BYTES {
+        return .Err(TOO_LONG_MESSAGE.clone())
+    }
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Fs.read_some(fd, mut buf)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let n = match n_opt {
+            .Some(value) => value,
+            .None => return .Err(UNREADABLE_MESSAGE.clone()),
+        }
+        if n == 0 {
+            break
+        }
+        if buf.len() > MAX_FILE_BYTES {
+            return .Err(TOO_LONG_MESSAGE.clone())
+        }
+    }
+    validate_text(buf)
+}
+
+priv fn load_session_for_feedback(dry_run: bool) -> SessionLoad needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    if dry_run {
+        match lh.store.read_session(origin) {
+            .Ok(secret) => .Ok(secret.cookies),
+            .Missing => .Failed,
+            .LegacyIgnored => {
+                emit_err("Warning: legacy plaintext cookies are ignored in read-only mode. Run: lh auth login")
+                .Failed
+            },
+            .Locked | .Corrupt | .Unsafe => .Failed,
+        }
+    } else {
+        match lh.store.load_session_status(origin) {
+            .Ok(secret) => .Ok(secret.cookies),
+            .LegacyIgnored => {
+                emit_err("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")
+                .Failed
+            },
+            .Locked | .Corrupt | .Unsafe => {
+                emit_err("Warning: ignoring unreadable stored cookies.")
+                .Failed
+            },
+            .Missing => .Failed,
+        }
+    }
+}
+
+pub fn run(args: Vec<str>, _cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let parsed = match parse_args(args.clone()) {
+        .Help => {
+            emit_out(draft_help())
+            return 0
+        },
+        .Usage => return usage_failure(args),
+        .Ok(value) => value,
+    }
+    let _text = match read_feedback_file(parsed.file_path.clone()) {
+        .Ok(value) => value,
+        .Err(message) => {
+            let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+            return feedback_failure("validation", message, parsed.json_output, details)
+        },
+    }
+    if !(parsed.dry_run || parsed.yes || lh.native.Native.isatty(0) != 0) {
+        let details = cancelled_details()
+        return feedback_failure("cancelled", CANCEL_MESSAGE.clone(), parsed.json_output, details)
+    }
+    let session = load_session_for_feedback(parsed.dry_run)
+    match session {
+        .Failed => {
+            let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+            return feedback_failure(
+                "session_expired",
+                SESSION_EXPIRED_MESSAGE.clone(),
+                parsed.json_output,
+                details,
+            )
+        },
+        .Ok(_) => (),
+    }
+    // Preflight, confirmation, save and readback are delivered by later feedback rows.
+    let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+    feedback_failure("storage", "Command failed.".clone(), parsed.json_output, details)
+}
