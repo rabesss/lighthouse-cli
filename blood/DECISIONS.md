@@ -817,3 +817,62 @@ opened. Source archive `rewrite/att-01-start-limit.zip`; guard3 evidence
 `rewrite/att-01-evidence/write-parity-limit.json` and
 `rewrite/att-01-evidence/write-parity-slice2-recheck.json`; integrated
 evidence `rewrite/att-01-evidence/write-parity-slice2-integrated.json`.
+
+## Learner attempt graded start opt-in guard slice checkpoint
+
+Added a standalone tests-only ATT-19 graded start opt-in comparison in
+`blood/tests/write_parity/cases_attempt_guard.py` (sha256
+`7e6a439ff83b9f300ff29c65b633f1b23119e53a83537ef0b4aa14a0cb1f9aa1`) with
+minimal case registration in
+`blood/tests/write_parity/run_write_differential.py` (sha256
+`e51a62889b8e20175494bd10f16a205ee6ae9ba5fd2a4b717ac076587c065d49`). No
+application, CLI, auth, shared edge or coverage changes were made; `ATT-19`
+and `ATT-01` remain not started in `coverage.md` (100 done / 59 not started /
+159) because this is a partial start-guard slice only.
+
+The new differential case covers the real integrated fixture and the actual
+Python reference two-sided:
+
+- reference/native offline dry-run parity without opt-in (empty config
+  directory, no network, no writes, no prompt on TTY) and native dry-run with
+  `--allow-real-graded-attempt`;
+- native help labels the graded remote write and
+  `--allow-real-graded-attempt` option clearly, while reference help does not
+  list the native flag;
+- explicit opt-in still requires `--yes`: non-TTY JSON and human runs cancel
+  with the exact cancellation documents/message;
+- reference interactive TTY decline cancels without network; reference
+  interactive TTY acceptance performs the confirmed preflight against an
+  impersonated-role safe refusal with exact loopback GET
+  `whoami`/quiz detail/summary requests, cookies, no POST, no cursor and no
+  real-account or external access;
+- native missing opt-in refuses with the exact `refused` envelope and message
+  before credentials/network/cursor mutation: human `--yes` with a synthetic
+  cursor sentinel and lookalike config, missing session/config directory,
+  env/config opt-in lookalikes with a copied sealed session and cursor, TTY
+  no-opt-in no-prompt refusal, and malformed `--allow-real-graded-attempt=...`
+  tokens rejected as usage failures;
+- native explicit `--yes --allow-real-graded-attempt --json` reaches the same
+  impersonated-role safe refusal with the same exact loopback GET sequence and
+  config/cursor safety.
+
+The case passed both targets on fixture sha256
+`b470e64dcd4be4fac0b9bad6c244bff8eae680135fe0c3fa8b54c981877f5119`:
+`--filter ATT-19` 1/1 case (8 reference / 12 native checks), JSON
+`/tmp/lh-att-19-start-guard.json` (sha256
+`3a980f936f24c746efc6e98f7840cbdadfb5992f09758a4857552e70cbdcb7d3`);
+regression `--filter ATT-01` 2/2 both targets, JSON
+`/tmp/lh-att-01-regression.json` (sha256
+`725eeec89ca357502d2f8265ed8cd1c82d0df75bcc9b3a7f123594715934ed7a`).
+
+Gap surfaced for worker handoff (not covered as passing): the current
+integrated `blood/lh/attempt.blood` `run_start` has no interactive TTY
+confirmation prompt. With a real PTY, `--allow-real-graded-attempt --json` and
+no `--yes`, native skips the prompt and immediately issues credentials and
+preflight GETs (`whoami`, quiz detail, summary) before refusing; the reference
+prompts on stderr and cancels on default decline. ATT-12/ATT-19 confirmation
+preservation requires the learner worker to add the TTY confirmation prompt
+(stderr, graded risk text, decline cancel, accept proceed) before this slice
+can be expanded to native interactive confirmation. Positive start/continue
+POST, answer/next/previous/submit gate tests, read-only/forget not-gated
+checks and full ATT-19/ATT-01 eligibility remain not started.
