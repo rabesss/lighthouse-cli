@@ -59,6 +59,10 @@ CASES, case = case_registry()
 CURSOR_NAME = "learner-10-20.json"
 LOCK_NAME = "learner-10-20.lock"
 START_UNKNOWN_MESSAGE = "Quiz start could not be verified. Read the quiz state before starting again."
+REFUSE_START_LEARNER_FORM = (
+    "This quiz page is not one the CLI can send as a browser would, so nothing was sent. "
+    "Answer it in Brightspace in a browser."
+)
 NOT_CURRENT_MESSAGE = (
     "Brightspace did not return a supported current page of this attempt. "
     "If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
@@ -1027,6 +1031,55 @@ def att_02_attempt_start_summary_repeated_hidden(tc: Any) -> dict[str, Any]:
         native_message=NOT_CURRENT_MESSAGE,
         reference_message=NOT_CURRENT_MESSAGE,
     )
+
+
+@case(
+    "ATT-02-attempt-start-malformed-learner-form",
+    "summary forms the browser would post differently are refused before POST without touching the cursor",
+    "ATT-02",
+)
+def att_02_attempt_start_malformed_learner_form(tc: Any) -> dict[str, Any]:
+    seeded = seed_cookies(tc)
+    missing_control = _summary_page().replace(
+        b'name="d2l_controlMapPrev"', b'name="d2l_unknown_control"'
+    )
+    missing_page_id = _summary_page().replace(
+        b'<script>D2L.Serialization.JsonDeserializerMin.Deserialize(["abababababababababababababababab",77,1,[]])</script>',
+        b"",
+    )
+    scenarios: list[tuple[str, bytes]] = [
+        ("missing-control-map-prev", missing_control),
+        (
+            "extra-checkbox",
+            _summary_page(extra='<input type="checkbox" name="extra_check" value="on">'),
+        ),
+        (
+            "invalid-state",
+            _summary_page(fields={"d2l_state": "not-json"}),
+        ),
+        ("missing-page-id-script", missing_page_id),
+        (
+            "extra-state-scopes",
+            _summary_page(
+                extra=_hidden_inputs([("d2l_stateScopes", '{"1":["pagenum"]}')])
+            ),
+        ),
+    ]
+    results: dict[str, Any] = {}
+    for name, summary in scenarios:
+        result = _run_pre_post_error(
+            tc,
+            summary,
+            f"malformed-form-{name}",
+            native_code="refused",
+            native_message=REFUSE_START_LEARNER_FORM,
+            reference_message=REFUSE_START_LEARNER_FORM,
+            seeded=seeded,
+        )
+        results[name] = {"error": result["error"], "requests": len(result["requests"])}
+        if len(result["requests"]) != 3 or result["cursor_absent"] is not True:
+            raise AssertionError(f"malformed-form-{name}: unexpected pre-POST state")
+    return {"scenarios": results}
 
 
 @case(
