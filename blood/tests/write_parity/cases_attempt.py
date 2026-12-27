@@ -1,7 +1,9 @@
 """Differential cases for learner quiz attempts (ATT-01 summary/dry-run)."""
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
 from html import escape
 from typing import Any
@@ -67,6 +69,13 @@ OTHER_ATTEMPT_MESSAGE = (
     "not take it over. Run attempt verify to check whether the CLI's attempt was submitted, "
     "or attempt forget to drop the CLI's record of it."
 )
+BUSY_LOCK_MESSAGE = "Another operation is using this quiz attempt."
+NO_KEY_MESSAGE = (
+    "No encryption key source is available. Set LH_SECRETS_PASSPHRASE or configure a system keyring backend."
+)
+STORE_ERROR_MESSAGE = "Local sign-in data could not be read or written."
+REFERENCE_GENERIC_ERROR = "Command failed."
+NEW_PASSPHRASE = "auth-parity-passphrase-v2"
 
 
 def _bootstrap() -> bytes:
@@ -398,18 +407,50 @@ def _install_attempt_flow(
     }
 
 
-def _decrypt_cursor(tc: Any, path: Any) -> dict[str, Any]:
+def _decrypt_cursor(
+    tc: Any, path: Any, *, passphrase: str = DEFAULT_PASSPHRASE
+) -> dict[str, Any]:
     if tc.is_native:
-        envelope, state = native_decrypt_artifact(path, DEFAULT_PASSPHRASE)
+        envelope, state = native_decrypt_artifact(path, passphrase)
         if envelope.get("purpose") != "learner_attempt" or envelope.get("origin") != ORIGIN:
             raise AssertionError(f"cursor: native envelope mismatch: {envelope!r}")
     else:
-        metadata, state = reference_decrypt_artifact(path, DEFAULT_PASSPHRASE)
+        metadata, state = reference_decrypt_artifact(path, passphrase)
         if metadata != {}:
             raise AssertionError(f"cursor: reference metadata is not empty: {metadata!r}")
     if not isinstance(state, dict):
         raise AssertionError(f"cursor: decrypted state is not an object: {state!r}")
     return state
+
+
+def _assert_start_error(
+    tc: Any,
+    result: Any,
+    label: str,
+    *,
+    native_code: str,
+    native_message: str,
+    reference_message: str,
+) -> None:
+    expect_exit(result, 1, label)
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        expected = {"ok": False, "error": {"code": native_code, "message": native_message}}
+        if doc != expected:
+            raise AssertionError(f"{label}: native error mismatch: {doc!r} != {expected!r}")
+        stderr_message = native_message
+    else:
+        expected = {
+            "mode": "learner",
+            "course_id": 10,
+            "quiz_id": 20,
+            "error": reference_message,
+        }
+        if doc != expected:
+            raise AssertionError(f"{label}: reference error mismatch: {doc!r} != {expected!r}")
+        stderr_message = reference_message
+    if stderr_error_line(result) != stderr_message:
+        raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
 
 
 def _assert_refusal(tc: Any, result: Any, label: str, message: str) -> None:
@@ -1008,6 +1049,312 @@ def att_01_attempt_start_different_attempt(tc: Any) -> dict[str, Any]:
         ],
         "refusal": OTHER_ATTEMPT_MESSAGE,
         "kept_attempt_id": state["attempt_id"],
+    }
+
+
+@case(
+    "ATT-01-attempt-start-corrupt-cursor-replaced",
+    "learner attempt start replaces a corrupt saved cursor with a verified fresh attempt",
+    "ATT-01",
+)
+def att_01_attempt_start_corrupt_cursor_replaced(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    cursor_path = tc.config / "learner-10-20.json"
+    cursor_path.write_text("not a sealed checkpoint", encoding="utf-8")
+    cursor_path.chmod(0o600)
+    paths = _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(result, 0, "corrupt-cursor")
+    if result.stderr != "":
+        raise AssertionError(f"corrupt-cursor: unexpected stderr: {result.stderr[:500]!r}")
+    data = parse_success(tc, result, "corrupt-cursor")
+    if (
+        data.get("attempt_id") != 30
+        or data.get("page") != 1
+        or data.get("resumed") is not False
+    ):
+        raise AssertionError(f"corrupt-cursor: unexpected data: {data!r}")
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        "corrupt-cursor",
+        cookies=cookies,
+    )
+    _check_fresh_cursor(tc, cookies, secrets)
+    return {
+        "replaced_attempt_id": data["attempt_id"],
+        "replaced_page": data["page"],
+    }
+
+
+@case(
+    "ATT-01-attempt-start-locked-cursor",
+    "learner attempt start refuses to overwrite a cursor its current key cannot open",
+    "ATT-01",
+)
+def att_01_attempt_start_locked_cursor(tc: Any) -> dict[str, Any]:
+    cookies, _secrets = seed_cookies(tc)
+    cursor_path = _create_uncertain_start_cursor(tc)
+    before = cursor_path.read_bytes()
+    old_state = _decrypt_cursor(tc, cursor_path)
+    seed_cookies(tc, cookies, passphrase=NEW_PASSPHRASE)
+    if cursor_path.read_bytes() != before:
+        raise AssertionError("locked-cursor: resealing the session changed the cursor")
+    config_before = _state_without_locks(tc.config)
+    paths = _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=31,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    result = tc.run(
+        start_argv(tc, yes=True, json_output=True, allow_real_native=True),
+        passphrase=NEW_PASSPHRASE,
+    )
+    if tc.is_native:
+        _assert_start_error(
+            tc,
+            result,
+            "locked-cursor",
+            native_code="storage",
+            native_message=STORE_ERROR_MESSAGE,
+            reference_message=REFERENCE_GENERIC_ERROR,
+        )
+        if result.requests:
+            raise AssertionError(
+                f"locked-cursor: native contacted the fixture: {len(result.requests)}"
+            )
+        if cursor_path.read_bytes() != before:
+            raise AssertionError("locked-cursor: native changed the locked cursor")
+        if _decrypt_cursor(tc, cursor_path) != old_state:
+            raise AssertionError("locked-cursor: native altered the old sealed state")
+        if _state_without_locks(tc.config) != config_before:
+            raise AssertionError("locked-cursor: native changed config storage")
+        return {
+            "native_outcome": "storage-refusal",
+            "requests": [],
+            "cursor_preserved": True,
+        }
+    expect_exit(result, 0, "locked-cursor-reference")
+    if result.stderr != "":
+        raise AssertionError(
+            f"locked-cursor-reference: unexpected stderr: {result.stderr[:500]!r}"
+        )
+    data = parse_success(tc, result, "locked-cursor-reference")
+    if (
+        data.get("attempt_id") != 31
+        or data.get("page") != 1
+        or data.get("resumed") is not False
+    ):
+        raise AssertionError(f"locked-cursor-reference: unexpected data: {data!r}")
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        "locked-cursor-reference",
+        cookies=cookies,
+    )
+    if cursor_path.read_bytes() == before:
+        raise AssertionError("locked-cursor-reference: cursor was not replaced")
+    new_state = _decrypt_cursor(tc, cursor_path, passphrase=NEW_PASSPHRASE)
+    if (
+        new_state.get("status") != "active"
+        or new_state.get("attempt_id") != 31
+        or new_state.get("page") != 1
+    ):
+        raise AssertionError(
+            f"locked-cursor-reference: unexpected replacement cursor: {new_state!r}"
+        )
+    return {
+        "reference_outcome": "replaced-locked-cursor-and-posted",
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "replacement_attempt_id": new_state["attempt_id"],
+    }
+
+
+@case(
+    "ATT-01-attempt-start-cursor-without-key",
+    "learner attempt start refuses before reading a cursor when no storage key source is available",
+    "ATT-01",
+)
+def att_01_attempt_start_cursor_without_key(tc: Any) -> dict[str, Any]:
+    _cookies, _secrets = seed_cookies(tc)
+    cursor_path = _create_uncertain_start_cursor(tc)
+    before = cursor_path.read_bytes()
+    old_state = _decrypt_cursor(tc, cursor_path)
+    install_routes(tc, _start_routes(_summary_page()))
+    config_before = _state_without_locks(tc.config)
+    result = tc.run(
+        start_argv(tc, yes=True, json_output=True, allow_real_native=True),
+        passphrase=None,
+    )
+    _assert_start_error(
+        tc,
+        result,
+        "no-key-cursor",
+        native_code="storage",
+        native_message=NO_KEY_MESSAGE,
+        reference_message=REFERENCE_GENERIC_ERROR,
+    )
+    if result.requests:
+        raise AssertionError(
+            f"no-key-cursor: contacted the fixture without a key: {len(result.requests)}"
+        )
+    if cursor_path.read_bytes() != before:
+        raise AssertionError("no-key-cursor: cursor bytes changed")
+    if _decrypt_cursor(tc, cursor_path) != old_state:
+        raise AssertionError("no-key-cursor: sealed cursor state changed")
+    if _state_without_locks(tc.config) != config_before:
+        raise AssertionError("no-key-cursor: config tree changed")
+    return {
+        "outcome": "storage-refusal-before-network",
+        "requests": [],
+        "cursor_preserved": True,
+    }
+
+
+@case(
+    "ATT-01-attempt-start-unsafe-cursor-path",
+    "learner attempt start refuses an unsafe cursor path without following or replacing it",
+    "ATT-01",
+)
+def att_01_attempt_start_unsafe_cursor_path(tc: Any) -> dict[str, Any]:
+    cookies, _secrets = seed_cookies(tc)
+    cursor_path = _create_uncertain_start_cursor(tc)
+    before = cursor_path.read_bytes()
+    old_state = _decrypt_cursor(tc, cursor_path)
+    outside = tc.root / "outside-cursor.json"
+    outside.write_bytes(before)
+    outside.chmod(0o600)
+    cursor_path.unlink()
+    cursor_path.symlink_to(outside)
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=31,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    config_before = _state_without_locks(tc.config)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_start_error(
+        tc,
+        result,
+        "unsafe-cursor",
+        native_code="storage",
+        native_message=STORE_ERROR_MESSAGE,
+        reference_message=REFERENCE_GENERIC_ERROR,
+    )
+    if tc.is_native:
+        if result.requests:
+            raise AssertionError(
+                f"unsafe-cursor: native contacted the fixture: {len(result.requests)}"
+            )
+    else:
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+            "unsafe-cursor",
+            cookies=cookies,
+        )
+    if not cursor_path.is_symlink() or os.readlink(cursor_path) != str(outside):
+        raise AssertionError("unsafe-cursor: cursor symlink was replaced")
+    if cursor_path.read_bytes() != before or outside.read_bytes() != before:
+        raise AssertionError("unsafe-cursor: linked cursor bytes changed")
+    if _decrypt_cursor(tc, outside) != old_state:
+        raise AssertionError("unsafe-cursor: linked cursor state changed")
+    if _state_without_locks(tc.config) != config_before:
+        raise AssertionError("unsafe-cursor: config tree changed")
+    return {
+        "outcome": "storage-refusal" if tc.is_native else "reference-failed-before-post",
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "symlink_preserved": True,
+    }
+
+
+@case(
+    "ATT-01-attempt-start-busy-lock",
+    "learner attempt start refuses while another process holds the quiz attempt lock",
+    "ATT-01",
+)
+def att_01_attempt_start_busy_lock(tc: Any) -> dict[str, Any]:
+    _cookies, _secrets = seed_cookies(tc)
+    cursor_path = _create_uncertain_start_cursor(tc)
+    before = cursor_path.read_bytes()
+    old_state = _decrypt_cursor(tc, cursor_path)
+    install_routes(tc, _start_routes(_summary_page()))
+    config_before = _state_without_locks(tc.config)
+    lock_path = tc.config / "learner-10-20.lock"
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+    _assert_start_error(
+        tc,
+        result,
+        "busy-lock",
+        native_code="refused",
+        native_message=BUSY_LOCK_MESSAGE,
+        reference_message=BUSY_LOCK_MESSAGE,
+    )
+    if result.requests:
+        raise AssertionError(f"busy-lock: contacted the fixture: {len(result.requests)}")
+    if cursor_path.read_bytes() != before:
+        raise AssertionError("busy-lock: cursor bytes changed")
+    if _decrypt_cursor(tc, cursor_path) != old_state:
+        raise AssertionError("busy-lock: cursor state changed")
+    if _state_without_locks(tc.config) != config_before:
+        raise AssertionError("busy-lock: config tree changed")
+    return {
+        "outcome": "refused-while-locked",
+        "requests": [],
+        "cursor_preserved": True,
     }
 
 

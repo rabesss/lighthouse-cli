@@ -2910,6 +2910,8 @@ priv struct LearnerCursor {
 priv enum CursorLoad {
     Absent
     Invalid
+    Locked
+    Unsafe
     Ok(LearnerCursor)
 }
 
@@ -2984,7 +2986,9 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     let text = match outcome {
         .Ok(value) => value,
         .Missing => return .Absent,
-        _ => return .Invalid,
+        .Corrupt => return .Invalid,
+        .Locked => return .Locked,
+        .Unsafe => return .Unsafe,
     }
     let doc = try {
         std.json.Value.parse(text)?
@@ -3799,7 +3803,13 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     defer release_attempt_lock(lock_fd)
     let previous: Option<LearnerCursor> = match load_learner_cursor(parsed.course_id, parsed.quiz_id) {
         .Ok(value) => .Some(value),
-        _ => .None,
+        .Invalid | .Absent => .None,
+        .Locked | .Unsafe => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
     }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(value) => value,
