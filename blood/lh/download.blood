@@ -1582,6 +1582,163 @@ priv fn manifest_add_assignment(mut manifest: Manifest, key: str, content: Vec<u
     true
 }
 
+priv fn manifest_char_printable(cp: u32) -> bool {
+    if cp == 32 { return true }
+    if cp < 32 || cp == 127 { return false }
+    if cp >= 0x80 && cp <= 0x9f { return false }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_whitespace(ch) { return false }
+    }
+    if cp >= 0x200b && cp <= 0x200f { return false }
+    if cp >= 0x202a && cp <= 0x202e { return false }
+    if cp >= 0x2060 && cp <= 0x206f { return false }
+    if cp == 0xfeff { return false }
+    true
+}
+
+priv fn manifest_component_printable(text: str) -> bool {
+    for c in text.chars() {
+        let cp: u32 = c
+        if !manifest_char_printable(cp) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn safe_manifest_component(component: str) -> bool {
+    if component.is_empty() || component == "." || component == ".." {
+        return false
+    }
+    if !manifest_component_printable(component.clone()) {
+        return false
+    }
+    if lh.display.contains_secret_shaped_assignment(component.clone()) {
+        return false
+    }
+    lh.display.sanitize_filename(component.clone()) == component
+}
+
+priv fn join_under(base: str, relative: str) -> str {
+    if base == "/" {
+        "/${relative}"
+    } else {
+        "${base}/${relative}"
+    }
+}
+
+priv fn manifest_attachment_path(
+    course_root: str,
+    entry: std.json.Value,
+    expected_parent: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if !entry.is_object() {
+        return .None
+    }
+    let raw_path = get_entry_str(entry.clone(), "path") ?? "".clone()
+    if raw_path.is_empty() {
+        if expected_parent is .Some(parent) {
+            let legacy_filename = get_entry_str(entry.clone(), "filename") ?? return .None
+            if !safe_manifest_component(legacy_filename.clone()) {
+                return .None
+            }
+            let candidate = "${parent}/${legacy_filename}"
+            if relative_under(course_root.clone(), candidate.clone()) is .None {
+                return .None
+            }
+            if has_symlink_between(candidate.clone(), course_root.clone()) ||
+               (lstat_opt(candidate.clone()) is .Some(st) && st.kind is .Symlink) {
+                return .None
+            }
+            let resolved_root = resolve_path(course_root.clone()) ?? return .None
+            let resolved_candidate = resolve_path(candidate.clone()) ?? return .None
+            if relative_under(resolved_root, resolved_candidate) is .None {
+                return .None
+            }
+            return .Some(candidate)
+        }
+        return .None
+    }
+    let parts = Vec.new<str>()
+    for part in raw_path.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return .None
+        }
+        parts.push(part.clone())
+    }
+    let first = parts.get(0) ?? return .None
+    if first != "Assignments" {
+        return .None
+    }
+    let idx: u64 = 1
+    while idx < parts.len() {
+        let part = parts.get(idx) ?? break
+        if !safe_manifest_component(part.clone()) {
+            return .None
+        }
+        idx += 1
+    }
+    let candidate = join_under(course_root.clone(), raw_path.clone())
+    if relative_under(course_root.clone(), candidate.clone()) is .None {
+        return .None
+    }
+    if has_symlink_between(candidate.clone(), course_root.clone()) ||
+       (lstat_opt(candidate.clone()) is .Some(st) && st.kind is .Symlink) {
+        return .None
+    }
+    let resolved_root = resolve_path(course_root.clone()) ?? return .None
+    let resolved_candidate = resolve_path(candidate.clone()) ?? return .None
+    let canonical_rel = relative_under(resolved_root, resolved_candidate) ?? return .None
+    if canonical_rel.is_empty() {
+        return .None
+    }
+    let canonical_parts = canonical_rel.split("/")
+    let canonical_first = canonical_parts.get(0) ?? return .None
+    if canonical_first != "Assignments" {
+        return .None
+    }
+    let canonical = join_under(course_root.clone(), canonical_rel.clone())
+    if expected_parent is .Some(parent) {
+        let actual_parent = std.path.parent(canonical.clone()) ?? return .None
+        if actual_parent != parent {
+            return .None
+        }
+    }
+    .Some(canonical)
+}
+
+priv fn assignment_entry_is_owner(
+    manifest: Manifest,
+    course_root: str,
+    self_key: str,
+    target_path: str,
+) -> bool needs { std.sys.Fs } {
+    let found_self = false
+    let contested = false
+    for entry in manifest.entries.clone() {
+        if !entry.key.starts_with("assignment_") || !entry.value.is_object() {
+            continue
+        }
+        let prior = manifest_attachment_path(course_root.clone(), entry.value.clone(), .None) ?? continue
+        if prior == target_path {
+            if entry.key == self_key {
+                found_self = true
+            } else {
+                contested = true
+            }
+        }
+    }
+    found_self && !contested
+}
+
+priv fn format_kb_tenths(size: u64) -> str {
+    let tenths_f = std.f64.round_ties_even((size.to_f64() / 1024.0) * 10.0)
+    let tenths = tenths_f.to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}"
+}
+
 priv fn file_sha_matches(path: str, expected_size: u64, expected_sha: str) -> bool needs { lh.native.Native, std.sys.Fs } {
     let st = lstat_opt(path.clone()) ?? return false
     if !(st.kind is .File) || st.len != expected_size {
@@ -3576,6 +3733,246 @@ priv fn render_assignment_selector_error(
     1
 }
 
+priv fn single_attachment_error(
+    json_output: bool,
+    raw_message: str,
+    error_type: Option<str>,
+) -> u8 needs { std.sys.Stdio } {
+    let msg = user_error(raw_message)
+    emit_err("Error: ${msg}")
+    if json_output {
+        if error_type is .Some(kind) {
+            let details = std.json.object()
+            details.push("type", jstr(kind.clone()))
+            let details_json = std.json.encode(details.finish())
+            emit_out("${fail_envelope_details(error_code(msg.clone()), msg, details_json)}\n")
+        } else {
+            emit_out("${fail_envelope(error_code(msg.clone()), msg)}\n")
+        }
+    }
+    1
+}
+
+priv fn run_single_attachment(
+    mut api: lh.api.Api,
+    course_id: u64,
+    folder_id: u64,
+    attachment_id: u64,
+    root: str,
+    json_output: bool,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let courses = match lh.api.enrolled_courses(mut api) {
+        .Ok(v) => v,
+        .Err(msg) => return single_attachment_error(json_output, msg, .None),
+    }
+    let course_name = "Course-${course_id}".clone()
+    for c in courses {
+        if c.id == course_id {
+            let candidate = if !c.name.is_empty() { c.name.clone() } else { c.raw_name.clone() }
+            course_name = lh.display.safe_display_text_str(candidate, "Course-${course_id}".clone(), 512)
+            break
+        }
+    }
+    let detail_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
+    let detail = match lh.api.get_value(mut api, detail_path) {
+        .Ok(v) => v,
+        .Err(msg) => return single_attachment_error(json_output, msg, .None),
+    }
+    if !detail.is_object() {
+        return single_attachment_error(
+            json_output,
+            "Assignment folders have an invalid response shape.",
+            .Some("assignment_data".clone()),
+        )
+    }
+    let detail_id: Option<u64> = if detail.get_view("Id") is .Some(value) {
+        assignment_strict_id(value.clone())
+    } else {
+        .None
+    }
+    let normalized_id = match detail_id {
+        .Some(v) => v,
+        .None => return single_attachment_error(
+            json_output,
+            "Assignment record has an invalid identifier.",
+            .Some("assignment_data".clone()),
+        ),
+    }
+    if normalized_id != folder_id {
+        return single_attachment_error(
+            json_output,
+            "Assignment record has an invalid identifier.",
+            .Some("assignment_data".clone()),
+        )
+    }
+    let folder_suffix = "-${course_id}"
+    let folder_base = lh.display.sanitize_filename(course_name.clone())
+    let folder_budget = if folder_suffix.len() < 255 { 255 - folder_suffix.len() } else { 0 }
+    let folder_fitted = lh.display.fit_filename(folder_base, folder_budget)
+    let folder_name = "${folder_fitted}${folder_suffix}"
+    let dest = std.path.normalize("${root}/${folder_name}")
+    let manifest_path = "${dest}/.lh-manifest.json"
+    let course_root = match course_boundary(dest.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: ${user_error(msg.clone())}",
+            .None,
+        ),
+    }
+    let raw_folder_name = assignment_folder_name(detail.clone(), .Null, false)
+    let safe_folder = lh.display.safe_assignment_folder_name(raw_folder_name, folder_id, true)
+    let assignments_root = "${course_root}/Assignments"
+    let folder_dir = "${assignments_root}/${safe_folder}"
+    if has_symlink_between(assignments_root.clone(), course_root.clone()) ||
+       (lstat_opt(assignments_root.clone()) is .Some(st) && !(st.kind is .Dir)) ||
+       has_symlink_between(folder_dir.clone(), course_root.clone()) ||
+       (lstat_opt(folder_dir.clone()) is .Some(st) && !(st.kind is .Dir)) {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Assignment folder is a symlink or escapes the course root.",
+            .None,
+        )
+    }
+    let manifest = match load_manifest(manifest_path.clone()) {
+        .Ok(v) => v,
+        .Corrupt => return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Manifest is corrupt or unreadable.",
+            .None,
+        ),
+    }
+    let att_key = "assignment_${folder_id}_${attachment_id}"
+    let owned_path: Option<str> = .None
+    if mget(manifest.clone(), att_key.clone()) is .Some(existing_entry) {
+        if manifest_attachment_path(
+            course_root.clone(),
+            existing_entry.clone(),
+            .Some(folder_dir.clone()),
+        ) is .Some(candidate) {
+            if assignment_entry_is_owner(
+                manifest.clone(),
+                course_root.clone(),
+                att_key.clone(),
+                candidate.clone(),
+            ) {
+                owned_path = .Some(candidate)
+            }
+        }
+    }
+    let att_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}/attachments/${attachment_id}"
+    let raw = match lh.api.get_raw(mut api, att_path, raw_size_limit()) {
+        .Ok(v) => v,
+        .Err(msg) => return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: ${user_error(msg.clone())}",
+            .None,
+        ),
+    }
+    if !make_dir_ok(folder_dir.clone()) {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Could not create assignment folder.",
+            .None,
+        )
+    }
+    let chosen = ""
+    let full_path = ""
+    let rel_path = ""
+    if owned_path is .Some(existing_path) {
+        full_path = existing_path.clone()
+        chosen = std.path.file_name(full_path.clone()) ?? "".clone()
+        rel_path = relative_under(course_root.clone(), full_path.clone()) ?? "".clone()
+        if chosen.is_empty() || rel_path.is_empty() {
+            return single_attachment_error(
+                json_output,
+                "FAILED attachment ${attachment_id}: Assignment manifest path is invalid.",
+                .None,
+            )
+        }
+    } else {
+        let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
+        let raw_name = attachment_disposition_filename(disp, attachment_id)
+        let sanitized_name = lh.display.safe_attachment_filename(raw_name.clone(), attachment_id, true)
+        chosen = disambiguate_attachment_filename(folder_dir.clone(), sanitized_name.clone())
+        full_path = "${folder_dir}/${chosen}"
+        rel_path = "Assignments/${safe_folder}/${chosen}"
+    }
+    if relative_under(course_root.clone(), full_path.clone()) is .None ||
+       has_symlink_between(full_path.clone(), course_root.clone()) ||
+       (lstat_opt(full_path.clone()) is .Some(st) && st.kind is .Symlink) {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Assignment attachment path is symlinked or escapes the course root.",
+            .None,
+        )
+    }
+    let resolved_root = resolve_path(course_root.clone()) ?? return single_attachment_error(
+        json_output,
+        "FAILED attachment ${attachment_id}: Unable to validate assignment attachment path.",
+        .None,
+    )
+    let resolved_file = resolve_path(full_path.clone()) ?? return single_attachment_error(
+        json_output,
+        "FAILED attachment ${attachment_id}: Unable to validate assignment attachment path.",
+        .None,
+    )
+    if relative_under(resolved_root, resolved_file) is .None {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Assignment attachment path is symlinked or escapes the course root.",
+            .None,
+        )
+    }
+    if !atomic_write_file(full_path.clone(), raw.body.clone()) {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Could not write attachment.",
+            .None,
+        )
+    }
+    if !manifest_add_assignment(
+        mut manifest,
+        att_key.clone(),
+        raw.body.clone(),
+        chosen.clone(),
+        rel_path.clone(),
+    ) {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Could not update manifest.",
+            .None,
+        )
+    }
+    if !save_manifest(manifest.clone(), manifest_path.clone()) {
+        return single_attachment_error(
+            json_output,
+            "FAILED attachment ${attachment_id}: Could not save manifest.",
+            .None,
+        )
+    }
+    let kb = std.f64.round_ties_even((raw.body.len().to_f64() / 1024.0) * 10.0) / 10.0
+    if json_output {
+        let data = std.json.object()
+        data.push("course_id", jint(course_id))
+        data.push("folder_id", jint(folder_id))
+        data.push("file_id", jint(attachment_id))
+        data.push("path", jstr(full_path.clone()))
+        data.push("size_kb", std.json.Value.from_f64(kb))
+        data.push("filename", jstr(chosen.clone()))
+        emit_out("${ok_envelope(std.json.encode(data.finish()))}\n")
+    } else {
+        emit_out("Downloaded: ${full_path} (${format_kb_tenths(raw.body.len())} KB)\n")
+    }
+    0
+}
+
 priv fn run_success_json(
     course_id: u64,
     course_name: str,
@@ -3696,6 +4093,17 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let assignment_id: u64 = 0
     if opts.assignment is .Some(value) { assignment_id = value }
+    if has_assignment && has_attachment {
+        let attachment_id: u64 = if opts.attachment is .Some(value) { value } else { 0 }
+        return run_single_attachment(
+            mut api,
+            course_id,
+            assignment_id,
+            attachment_id,
+            root.clone(),
+            opts.json_output,
+        )
+    }
     let selected_assignment = has_assignment && !has_attachment
     let preflight_folders = Vec.new<std.json.Value>()
     let has_preflight_folders = false
