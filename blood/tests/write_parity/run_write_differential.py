@@ -59,6 +59,7 @@ from auth_parity.harness import (  # noqa: E402
 from write_parity import (  # noqa: E402
     cases_assessment_create,
     cases_attempt,
+    cases_attempt_answer,
     cases_attempt_forget,
     cases_attempt_headers,
     cases_attempt_images,
@@ -86,6 +87,7 @@ def _all_cases() -> list[Case]:
         cases_submit,
         cases_assessment_create,
         cases_attempt,
+        cases_attempt_answer,
         cases_attempt_headers,
         cases_attempt_guard,
         cases_attempt_preflight,

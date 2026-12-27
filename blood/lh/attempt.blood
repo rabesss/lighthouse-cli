@@ -186,7 +186,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  next  Move to the next page, keeping this page's answers.\n  previous  Move back to the previous page where the quiz allows it.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  answer  Save answers on the current page, one request per changed answer, keeping the others.\n  next  Move to the next page, keeping this page's answers.\n  previous  Move back to the previous page where the quiz allows it.\n  images  Download the current page's question images.\n  verify  Check that the attempt was submitted, from its receipt and the submissions list.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -5622,10 +5622,12 @@ pub fn valid_answer_document(doc: std.json.Value) -> Option<()> {
             .Str { .. } => true,
             .List { items } => {
                 let list_ok = true
-                for item in items {
-                    if !item.is_str() {
+                let j: u64 = 0
+                while j < items.len() {
+                    if !items[j].is_str() {
                         list_ok = false
                     }
+                    j += 1
                 }
                 list_ok
             },
@@ -5664,9 +5666,10 @@ pub fn json_question_flag_name(model: std.json.Value, qid: u64) -> Option<str> {
         },
         .None => return .None,
     }
-    let index: u64 = 0
-    while index < flags.len() {
-        let item = flags[index].clone()
+    let fi: u64 = 0
+    while fi < flags.len() {
+        let item = flags[fi].clone()
+        fi += 1
         let id = match item.get_view("question_id") {
             .Some(v) => v.as_u64() ?? 0,
             .None => 0,
@@ -5677,14 +5680,13 @@ pub fn json_question_flag_name(model: std.json.Value, qid: u64) -> Option<str> {
                 .None => return .None,
             }
         }
-        index += 1
     }
     .None
 }
 
 pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
     let public_page = match model.get_view("page") {
-        .Some(value) => value.clone(),
+        .Some(value) => value.to_owned(),
         .None => return .None,
     };
     let course_id = match public_page.get_view("course_id") {
@@ -5718,14 +5720,10 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
         },
         .None => return .None,
     }
-    let question_items = Vec.new<std.json.Value>()
-    let question_index: u64 = 0
-    while question_index < model_questions.len() {
-        question_items.push(model_questions[question_index].clone())
-        question_index += 1
-    }
     let questions = Vec.new<SnapQuestion>()
-    for item in question_items {
+    let qi: u64 = 0
+    while qi < model_questions.len() {
+        let item = model_questions[qi].clone()
         let qid = match item.get_view("question_id") {
             .Some(v) => v.as_u64() ?? return .None,
             .None => return .None,
@@ -5762,14 +5760,13 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
         if item.get_view("choices") is .Some(choice_value) {
             match choice_value {
                 .List { items } => {
-                    let choice_index: u64 = 0
-                    while choice_index < items.len() {
-                        let choice = items[choice_index].clone()
-                        match choice.get_view("choice_id") {
+                    let ci: u64 = 0
+                    while ci < items.len() {
+                        match items[ci].clone().get_view("choice_id") {
                             .Some(v) => choices.push(v.as_str()?.clone()),
                             .None => return .None,
                         }
-                        choice_index += 1
+                        ci += 1
                     }
                 },
                 _ => return .None,
@@ -5781,9 +5778,9 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
             match item.get_view("blanks") {
                 .Some(blank_value) => match blank_value {
                     .List { items } => {
-                        let blank_index: u64 = 0
-                        while blank_index < items.len() {
-                            let blank = items[blank_index].clone()
+                        let bi: u64 = 0
+                        while bi < items.len() {
+                            let blank = items[bi].clone()
                             match blank.get_view("blank_id") {
                                 .Some(v) => blank_ids.push(v.as_str()?.clone()),
                                 .None => return .None,
@@ -5792,7 +5789,7 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
                                 .Some(v) => current.push(v.as_str()?.clone()),
                                 .None => return .None,
                             }
-                            blank_index += 1
+                            bi += 1
                         }
                     },
                     _ => return .None,
@@ -5803,11 +5800,10 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
             match item.get_view("selected_choice_ids") {
                 .Some(selected_value) => match selected_value {
                     .List { items } => {
-                        let selected_index: u64 = 0
-                        while selected_index < items.len() {
-                            let selected = items[selected_index].clone()
-                            current.push(selected.as_str()?.clone())
-                            selected_index += 1
+                        let si: u64 = 0
+                        while si < items.len() {
+                            current.push(items[si].as_str()?.clone())
+                            si += 1
                         }
                     },
                     _ => return .None,
@@ -5835,6 +5831,7 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
             saved: saved,
             flag_name: flag_name,
         })
+        qi += 1
     }
     let flags = Vec.new<lh.html.Field>()
     if model.get_view("flag_values") is .Some(flag_value) {
@@ -5860,7 +5857,7 @@ pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
     }
     .Some(SnapPage {
         model: model.clone(),
-        page_json: public_page.to_owned(),
+        page_json: public_page,
         course_id: course_id,
         quiz_id: quiz_id,
         attempt_id: attempt_id,
@@ -5903,7 +5900,7 @@ pub fn snap_set_flag(mut snap: SnapPage, name: str, value: str) {
         }
         i += 1
     }
-    snap.flags.push(lh.html.Field { name: name, value: value })
+    snap.flags.push(lh.html.Field { name: name.clone(), value: value.clone() })
 }
 
 pub fn snap_values_any(value: Vec<str>) -> bool {
@@ -6011,8 +6008,9 @@ pub fn snap_apply_answers(mut snap: SnapPage, doc: std.json.Value) -> AnswerAppl
                 _ => return .Shape,
             }
             let picked = Vec.new<str>()
-            for item in requested.clone() {
-                let text = match item.as_str() {
+            let ri: u64 = 0
+            while ri < requested.len() {
+                let text = match requested[ri].as_str() {
                     .Some(value) => value.clone(),
                     .None => return .Shape,
                 }
@@ -6031,11 +6029,12 @@ pub fn snap_apply_answers(mut snap: SnapPage, doc: std.json.Value) -> AnswerAppl
                     return .NotChoice
                 }
                 picked.push(text)
+                ri += 1
             }
             let ordered = Vec.new<str>()
             for choice in question.choices.clone() {
                 if picked.contains(choice.clone()) {
-                    ordered.push(choice)
+                    ordered.push(choice.clone())
                 }
             }
             snap.questions[index].current = ordered
@@ -6048,8 +6047,9 @@ pub fn snap_apply_answers(mut snap: SnapPage, doc: std.json.Value) -> AnswerAppl
                 return .Shape
             }
             let cleaned = Vec.new<str>()
-            for item in requested {
-                let text = match item.as_str() {
+            let fi: u64 = 0
+            while fi < requested.len() {
+                let text = match requested[fi].as_str() {
                     .Some(value) => value.clone(),
                     .None => return .Shape,
                 }
@@ -6057,6 +6057,7 @@ pub fn snap_apply_answers(mut snap: SnapPage, doc: std.json.Value) -> AnswerAppl
                     return .BlankText
                 }
                 cleaned.push(trim_blank_outer_spaces(text))
+                fi += 1
             }
             snap.questions[index].current = cleaned
         } else {
@@ -6356,7 +6357,11 @@ pub fn active_success_patch(page: Option<u64>, page_state: Option<std.json.Value
     patch.finish()
 }
 
-pub fn restore_active_cursor(course_id: u64, quiz_id: u64) {
+pub fn restore_active_cursor(course_id: u64, quiz_id: u64) needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
     let _ = patch_learner_cursor(
         course_id,
         quiz_id,
@@ -6593,6 +6598,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if args.len() >= 3 && args[2] == "page" {
         return run_page(args, cfg)
+    }
+    if args.len() >= 3 && args[2] == "answer" {
+        return lh.attempt_answer.run_answer(args, cfg)
     }
     if args.len() >= 3 && args[2] == "next" {
         return lh.attempt_next.run_next(args, cfg)
