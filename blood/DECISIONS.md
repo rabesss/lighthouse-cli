@@ -915,3 +915,25 @@ read-only/forget not-gated checks and full eligibility remain open. Evidence:
 `rewrite/att-19-evidence/write-parity-tty-confirmation-integrated.json`,
 `rewrite/att-19-evidence/write-parity-tty-confirmation-before-proof.json` and
 `rewrite/att-19-evidence/write-parity-tty-confirmation-after-proof.json`.
+
+## Learner attempt start negative eligibility comparisons checkpoint
+
+Added standalone `blood/tests/write_parity/cases_attempt_preflight.py` and
+minimal runner registration in `blood/tests/write_parity/run_write_differential.py`;
+no application, `attempt.blood`, CLI, coverage, manifest, or existing test
+files changed. Four new two-sided ATT-01 cases pass on the reference and the
+native fixture (`316ed7ec3358876df1dd8a27f8ea56d59a375d090b02322d32a279b48c50b79f`):
+`ATT-01-attempt-start-refuses-processing` (attempt 777 processed marker),
+`ATT-01-attempt-start-invalid-settings` (attempts zero, timed missing limit,
+missing unlimited flag, backward string), `ATT-01-attempt-start-inconsistent-summary`
+(missing `hasPass`, continue without marker, processing with Start, two
+actions, two markers), and `ATT-01-attempt-start-password-and-role` (`hasPass`
+flag, password input, role over password, processing over role/password).
+Each runs explicit `--yes --json` (native also `--allow-real-graded-attempt`),
+asserts the exact per-target refusal JSON shape and stderr line, exact fixture
+GET sequence, zero non-GET requests, no learner cursor, unchanged config
+without lock files, and no secrets. The full `--filter ATT-01` group is 6/6 on
+both targets and `check_coverage.py` passes 100 done / 59 not started / 159.
+`ATT-01` and `ATT-19` remain not started: not-open (`opens_at` UTC plus
+relative/local representation), button/browser/protection refusals, and
+positive Start/Continue remain open.

@@ -1,0 +1,543 @@
+"""Differential cases for ATT-01 attempt-start negative eligibility preflights."""
+from __future__ import annotations
+
+import json
+from html import escape
+from pathlib import Path
+from typing import Any
+
+from auth_parity.harness import parse_json_document
+from write_parity.support import (
+    assert_no_secrets_in_result,
+    assert_requests,
+    case_registry,
+    expect_exit,
+    install_routes,
+    json_reply,
+    seed_cookies,
+    text_reply,
+    tree_state,
+)
+
+CASES, case = case_registry()
+
+COURSE_ID = 10
+QUIZ_ID = 20
+WHOAMI_PATH = "/d2l/api/lp/1.47/users/whoami"
+QUIZ_DETAIL_PATH = "/d2l/api/le/1.93/10/quizzes/20"
+SUMMARY_ROUTE = "/d2l/lms/quizzing/user/quiz_summary.d2l"
+SUMMARY_PATH = f"{SUMMARY_ROUTE}?qi={QUIZ_ID}&ou={COURSE_ID}"
+QUIZ_SETTINGS = {
+    "Name": "Week 3",
+    "PreventMovingBackwards": False,
+    "SubmissionTimeLimit": {"IsEnforced": False},
+    "AttemptsAllowed": {"IsUnlimited": False, "NumberOfAttemptsAllowed": 2},
+}
+SETTINGS_MESSAGE = "The quiz settings could not be read, so nothing was started."
+NOT_CURRENT_MESSAGE = (
+    "Brightspace did not return a supported current page of this attempt. "
+    "If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
+)
+REFUSE_START_PROCESSING = (
+    "Brightspace is still submitting attempt {} after its time ran out, so nothing was started. "
+    "Run attempt start again in a few minutes, or attempt verify if the CLI was taking that attempt."
+)
+REFUSE_START_PASSWORD = "This quiz needs a password, which the CLI does not support."
+REFUSE_START_ROLE = "Brightspace does not let an impersonated role take a quiz."
+
+
+def _bootstrap() -> bytes:
+    record = json.dumps(
+        {
+            "_type": "func",
+            "N": "D2L.LP.Web.Authentication.Xsrf.Init",
+            "P": ["d2l_referrer", "SESSION_SENTINEL", 1234567890],
+        }
+    )
+    return f'<script>const graph={{"1":{json.dumps(record)}}};</script>'.encode()
+
+
+def _hidden_inputs(pairs: list[tuple[str, str]]) -> str:
+    return "".join(
+        f'<input type="hidden" name="{escape(key, quote=True)}" value="{escape(value, quote=True)}">'
+        for key, value in pairs
+    )
+
+
+def _summary_page(
+    *,
+    impersonating: str = "false",
+    can_take: str = "true",
+    start: str = "true",
+    resume: str = "false",
+    password: str = "false",
+    button: str | None = "Start Quiz!",
+    disabled: bool = False,
+    progress: str = "",
+    processing: str = "",
+    fields: dict[str, str] | None = None,
+    protected: bool = True,
+    extra: str = "",
+    countdown: str = "",
+    flag_lines: str | None = None,
+    action_html: str | None = None,
+) -> bytes:
+    hidden = {
+        "d2l_action": "",
+        "d2l_actionparam": "",
+        "d2l_hitCode": "",
+        "d2l_rf": "",
+        "d2l_controlMapPrev": "",
+        "hps": "",
+        "drc": "0",
+        "LockDownBrowserUrl": "0",
+        "LockDownBrowserLaunchTimeout": "0",
+        "d2l_controlMap": "[{},{}]",
+        "d2l_state": '[{"1":["pagenum"]},[]]',
+        "d2l_referrer": "SESSION_SENTINEL",
+        **(fields or {}),
+    }
+    if flag_lines is None:
+        flag_lines = "\n".join(
+            (
+                f"var isImpersonatingRole = {impersonating};",
+                f"var canTakeQuiz = {can_take};",
+                f"var startQuiz = {start};",
+                f"var continueQuiz = {resume};",
+                f"var hasPass = {password};",
+            )
+        )
+    script = (
+        "<script>function StartCountdown(startDateTicks) {\n\tUI.GetControl('BTN_action');\n}</script>"
+        f"<script>{countdown}\n\t{flag_lines}</script>"
+        '<script>D2L.Serialization.JsonDeserializerMin.Deserialize(["abababababababababababababababab",77,1,[]])</script>'
+    )
+    if action_html is not None:
+        action = action_html
+    else:
+        action = (
+            f'<button type="button" primary="" class="d2l-button"{" disabled" if disabled else ""}>{button}</button>'
+            if button
+            else ""
+        )
+    body = (
+        f"<h1>Summary - Quiz</h1><p>{progress}{processing}</p>{script}{action}"
+        f"<form>{_hidden_inputs(list(hidden.items()))}{extra}</form>"
+    ).encode()
+    return body + (_bootstrap() if protected else b"")
+
+
+def _state_without_locks(root: Path) -> dict[str, tuple[Any, ...]]:
+    return {
+        name: state
+        for name, state in tree_state(root).items()
+        if not name.endswith(".lock")
+    }
+
+
+def _routes(
+    summary: bytes,
+    *,
+    settings: dict[str, Any] | None = None,
+) -> dict[tuple[str, str], Any]:
+    return {
+        ("GET", WHOAMI_PATH): json_reply({"Identifier": 4242}),
+        ("GET", QUIZ_DETAIL_PATH): json_reply(
+            QUIZ_SETTINGS if settings is None else settings
+        ),
+        ("GET", SUMMARY_ROUTE): text_reply(
+            summary.decode("utf-8"), content_type="text/html; charset=utf-8"
+        ),
+    }
+
+
+def _start_argv(
+    tc: Any,
+    *,
+    yes: bool = True,
+    json_output: bool = True,
+    allow_real: bool = True,
+    extra: tuple[str, ...] = (),
+) -> list[str]:
+    argv = ["student", "attempt", "start", str(COURSE_ID), str(QUIZ_ID)]
+    if yes:
+        argv.append("--yes")
+    if tc.is_native and allow_real:
+        argv.append("--allow-real-graded-attempt")
+    if json_output:
+        argv.append("--json")
+    argv.extend(extra)
+    return argv
+
+
+@case(
+    "ATT-01-attempt-start-refuses-processing",
+    "learner attempt start refuses while Brightspace is still submitting an attempt without writes or state change",
+    "ATT-01",
+)
+def att_01_attempt_start_refuses_processing(tc: Any) -> dict[str, Any]:
+    label = "processing"
+    cookies, secrets = seed_cookies(tc)
+    summary = _summary_page(
+        can_take="true",
+        start="false",
+        resume="true",
+        password="false",
+        button=None,
+        processing="(Attempt 777 is being processed)",
+    )
+    install_routes(tc, _routes(summary))
+    before = _state_without_locks(tc.config)
+    result = tc.run(_start_argv(tc))
+    expect_exit(result, 1, label)
+    message = REFUSE_START_PROCESSING.format(777)
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        expected = {"ok": False, "error": {"code": "refused", "message": message}}
+    else:
+        expected = {
+            "mode": "learner",
+            "course_id": COURSE_ID,
+            "quiz_id": QUIZ_ID,
+            "error": message,
+        }
+    if doc != expected:
+        raise AssertionError(f"{label}: refusal document mismatch: {doc!r} != {expected!r}")
+    if result.stderr != message + "\n":
+        raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        label,
+        cookies=cookies,
+    )
+    if any(request.method != "GET" for request in result.requests):
+        raise AssertionError(f"{label}: unexpected non-GET request")
+    if (tc.config / "learner-10-20.json").exists():
+        raise AssertionError(f"{label}: learner cursor was created")
+    after = _state_without_locks(tc.config)
+    if after != before:
+        raise AssertionError(
+            f"{label}: config changed: {sorted(after)!r} != {sorted(before)!r}"
+        )
+    assert_no_secrets_in_result(result, secrets, label)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "refusal": message,
+    }
+
+
+@case(
+    "ATT-01-attempt-start-invalid-settings",
+    "learner attempt start rejects unreadable quiz settings before summary fetch without writes or state change",
+    "ATT-01",
+)
+def att_01_attempt_start_invalid_settings(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    valid_summary = _summary_page()
+    cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "attempts-zero",
+            {
+                **QUIZ_SETTINGS,
+                "AttemptsAllowed": {"IsUnlimited": False, "NumberOfAttemptsAllowed": 0},
+            },
+        ),
+        (
+            "timed-missing-limit",
+            {
+                **QUIZ_SETTINGS,
+                "SubmissionTimeLimit": {"IsEnforced": True},
+            },
+        ),
+        (
+            "missing-unlimited-flag",
+            {
+                **QUIZ_SETTINGS,
+                "AttemptsAllowed": {"NumberOfAttemptsAllowed": 2},
+            },
+        ),
+        (
+            "backward-string",
+            {
+                **QUIZ_SETTINGS,
+                "PreventMovingBackwards": "false",
+            },
+        ),
+    ]
+    results: dict[str, Any] = {}
+    for name, settings in cases:
+        label = f"invalid-settings-{name}"
+        install_routes(tc, _routes(valid_summary, settings=settings))
+        before = _state_without_locks(tc.config)
+        result = tc.run(_start_argv(tc))
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            expected = {
+                "ok": False,
+                "error": {"code": "validation", "message": SETTINGS_MESSAGE},
+            }
+        else:
+            expected = {
+                "mode": "learner",
+                "course_id": COURSE_ID,
+                "quiz_id": QUIZ_ID,
+                "error": SETTINGS_MESSAGE,
+            }
+        if doc != expected:
+            raise AssertionError(
+                f"{label}: refusal document mismatch: {doc!r} != {expected!r}"
+            )
+        if result.stderr != SETTINGS_MESSAGE + "\n":
+            raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+            ],
+            label,
+            cookies=cookies,
+        )
+        if any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{label}: unexpected non-GET request")
+        if (tc.config / "learner-10-20.json").exists():
+            raise AssertionError(f"{label}: learner cursor was created")
+        after = _state_without_locks(tc.config)
+        if after != before:
+            raise AssertionError(
+                f"{label}: config changed: {sorted(after)!r} != {sorted(before)!r}"
+            )
+        assert_no_secrets_in_result(result, secrets, label)
+        results[name] = SETTINGS_MESSAGE
+    return {"refusals": results}
+
+
+@case(
+    "ATT-01-attempt-start-inconsistent-summary",
+    "learner attempt start rejects inconsistent summary start state with the current-page message and no writes",
+    "ATT-01",
+)
+def att_01_attempt_start_inconsistent_summary(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    button_html = '<button type="button" primary="" class="d2l-button">{}</button>'
+    summaries: list[tuple[str, bytes]] = [
+        (
+            "missing-hasPass-flag",
+            _summary_page(
+                flag_lines="\n".join(
+                    (
+                        "var isImpersonatingRole = false;",
+                        "var canTakeQuiz = true;",
+                        "var startQuiz = true;",
+                        "var continueQuiz = false;",
+                    )
+                )
+            ),
+        ),
+        (
+            "continue-without-marker",
+            _summary_page(start="false", resume="true", button=None),
+        ),
+        (
+            "processing-with-start",
+            _summary_page(
+                start="true",
+                resume="true",
+                button="Start Quiz!",
+                processing="(Attempt 777 is being processed)",
+            ),
+        ),
+        (
+            "two-actions",
+            _summary_page(
+                button=None,
+                action_html=button_html.format("Start Quiz!") * 2,
+            ),
+        ),
+        (
+            "two-markers",
+            _summary_page(
+                start="false",
+                resume="true",
+                button=None,
+                progress="(Attempt 1 in progress) ",
+                processing="(Attempt 777 is being processed)",
+            ),
+        ),
+    ]
+    results: dict[str, Any] = {}
+    for name, summary in summaries:
+        label = f"inconsistent-summary-{name}"
+        install_routes(tc, _routes(summary))
+        before = _state_without_locks(tc.config)
+        result = tc.run(_start_argv(tc))
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            expected = {
+                "ok": False,
+                "error": {"code": "validation", "message": NOT_CURRENT_MESSAGE},
+            }
+        else:
+            expected = {
+                "mode": "learner",
+                "course_id": COURSE_ID,
+                "quiz_id": QUIZ_ID,
+                "error": NOT_CURRENT_MESSAGE,
+            }
+        if doc != expected:
+            raise AssertionError(
+                f"{label}: refusal document mismatch: {doc!r} != {expected!r}"
+            )
+        if result.stderr != NOT_CURRENT_MESSAGE + "\n":
+            raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+            label,
+            cookies=cookies,
+        )
+        if any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{label}: unexpected non-GET request")
+        if (tc.config / "learner-10-20.json").exists():
+            raise AssertionError(f"{label}: learner cursor was created")
+        after = _state_without_locks(tc.config)
+        if after != before:
+            raise AssertionError(
+                f"{label}: config changed: {sorted(after)!r} != {sorted(before)!r}"
+            )
+        assert_no_secrets_in_result(result, secrets, label)
+        results[name] = NOT_CURRENT_MESSAGE
+    return {"refusals": results}
+
+
+def _assert_refusal_result(
+    tc: Any,
+    result: Any,
+    label: str,
+    message: str,
+    *,
+    code: str,
+    cookies: dict[str, str],
+    secrets: dict[str, str],
+    before: dict[str, tuple[Any, ...]],
+    requests: list[tuple[str, str]],
+) -> None:
+    expect_exit(result, 1, label)
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        expected = {"ok": False, "error": {"code": code, "message": message}}
+    else:
+        expected = {
+            "mode": "learner",
+            "course_id": COURSE_ID,
+            "quiz_id": QUIZ_ID,
+            "error": message,
+        }
+    if doc != expected:
+        raise AssertionError(f"{label}: refusal document mismatch: {doc!r} != {expected!r}")
+    if result.stderr != message + "\n":
+        raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+    assert_requests(result, requests, label, cookies=cookies)
+    if any(request.method != "GET" for request in result.requests):
+        raise AssertionError(f"{label}: unexpected non-GET request")
+    if (tc.config / "learner-10-20.json").exists():
+        raise AssertionError(f"{label}: learner cursor was created")
+    after = _state_without_locks(tc.config)
+    if after != before:
+        raise AssertionError(
+            f"{label}: config changed: {sorted(after)!r} != {sorted(before)!r}"
+        )
+    assert_no_secrets_in_result(result, secrets, label)
+
+
+@case(
+    "ATT-01-attempt-start-password-and-role",
+    "learner attempt start refuses password, role, and processing precedence without writes or state change",
+    "ATT-01",
+)
+def att_01_attempt_start_password_and_role(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    scenarios: list[tuple[str, bytes, str]] = [
+        (
+            "hasPass-flag",
+            _summary_page(
+                start="true",
+                resume="false",
+                password="true",
+                button="Start Quiz!",
+            ),
+            REFUSE_START_PASSWORD,
+        ),
+        (
+            "password-input",
+            _summary_page(
+                start="true",
+                resume="false",
+                password="false",
+                button="Start Quiz!",
+                extra='<input type="password" name="quiz_pass">',
+            ),
+            REFUSE_START_PASSWORD,
+        ),
+        (
+            "role-over-password",
+            _summary_page(
+                impersonating="true",
+                start="true",
+                resume="false",
+                password="true",
+                button="Start Quiz!",
+            ),
+            REFUSE_START_ROLE,
+        ),
+        (
+            "processing-over-role-password",
+            _summary_page(
+                impersonating="true",
+                start="false",
+                resume="true",
+                password="true",
+                button=None,
+                processing="(Attempt 42 is being processed)",
+            ),
+            REFUSE_START_PROCESSING.format(42),
+        ),
+    ]
+    results: dict[str, Any] = {}
+    for name, summary, message in scenarios:
+        label = f"password-role-{name}"
+        install_routes(tc, _routes(summary))
+        before = _state_without_locks(tc.config)
+        result = tc.run(_start_argv(tc))
+        _assert_refusal_result(
+            tc,
+            result,
+            label,
+            message,
+            code="refused",
+            cookies=cookies,
+            secrets=secrets,
+            before=before,
+            requests=[
+                ("GET", WHOAMI_PATH),
+                ("GET", QUIZ_DETAIL_PATH),
+                ("GET", SUMMARY_PATH),
+            ],
+        )
+        results[name] = message
+    return {"refusals": results}

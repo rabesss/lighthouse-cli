@@ -53,6 +53,7 @@ from write_parity import (  # noqa: E402
     cases_assessment_create,
     cases_attempt,
     cases_attempt_guard,
+    cases_attempt_preflight,
     cases_submit,
 )
 from write_parity.support import Case  # noqa: E402
@@ -61,7 +62,13 @@ from write_parity.support import Case  # noqa: E402
 def _all_cases() -> list[Case]:
     selected: list[Case] = []
     seen: set[str] = set()
-    for module in (cases_submit, cases_assessment_create, cases_attempt, cases_attempt_guard):
+    for module in (
+        cases_submit,
+        cases_assessment_create,
+        cases_attempt,
+        cases_attempt_guard,
+        cases_attempt_preflight,
+    ):
         for item in module.CASES:
             if item.id in seen:
                 raise RuntimeError(f"duplicate write-parity case id: {item.id}")
