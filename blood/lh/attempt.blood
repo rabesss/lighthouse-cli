@@ -14,8 +14,10 @@ const REFUSE_START_BROWSER: str = "This quiz needs a browser step (such as LockD
 const REFUSE_START_PROCESSING: str = "Brightspace is still submitting attempt {} after its time ran out, so nothing was started. Run attempt start again in a few minutes, or attempt verify if the CLI was taking that attempt."
 const REFUSE_START_PROTECTION: str = "Quiz form protection could not be verified. Nothing was started."
 const REFUSE_START_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
-const REFUSE_START_CONTINUE: str = "Continuing an attempt is not implemented yet. Nothing was started."
-const REFUSE_START_CURSOR: str = "The attempt the CLI was taking is no longer in progress, so no new attempt was started. Run attempt verify to check whether it was submitted, or attempt forget to drop the CLI's record of it."
+const NOT_CONTINUABLE_MESSAGE: str = "The attempt the CLI was taking is no longer in progress, so no new attempt was started. Run attempt verify to check whether it was submitted, or attempt forget to drop the CLI's record of it."
+const START_NO_ID_MESSAGE: str = "The last quiz start could not be verified, and its attempt ID is unknown. If Brightspace offers Continue, run attempt start. Otherwise check the quiz in Brightspace before using attempt forget to allow a new graded attempt."
+const OTHER_UNSETTLED_MESSAGE: str = "A change by a different signed-in account to this quiz could not be verified. Sign in as that account and run attempt start to settle it."
+const OTHER_ATTEMPT_MESSAGE: str = "Brightspace has a different attempt in progress than the one the CLI was taking, so the CLI did not take it over. Run attempt verify to check whether the CLI's attempt was submitted, or attempt forget to drop the CLI's record of it."
 const START_UNKNOWN_MESSAGE: str = "Quiz start could not be verified. Read the quiz state before starting again."
 const BUSY_LOCK_MESSAGE: str = "Another operation is using this quiz attempt."
 const STORE_ERROR_MESSAGE: str = "Local sign-in data could not be read or written."
@@ -2891,6 +2893,312 @@ priv fn cursor_active(
     doc.finish()
 }
 
+priv struct LearnerCursor {
+    actor_id: u64
+    status: str
+    operation: str
+    has_attempt: bool
+    attempt_id: u64
+    has_page: bool
+    page: u64
+    view_kind: u64
+    tab_id: str
+    frame_page: u64
+    show_incorrect_only: str
+}
+
+priv enum CursorLoad {
+    Absent
+    Invalid
+    Ok(LearnerCursor)
+}
+
+priv enum IdField {
+    Absent
+    Bad
+    Ok(u64)
+}
+
+priv fn json_has_key(doc: std.json.Value, key: str) -> bool {
+    let keys = match doc {
+        .Object { keys, .. } => keys.clone(),
+        _ => return false,
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn json_uint_field(doc: std.json.Value, key: str) -> Option<u64> {
+    let value = doc.get_view(key) ?? return .None
+    value.as_u64()
+}
+
+priv fn parse_optional_id_field(doc: std.json.Value, key: str) -> IdField {
+    let value = match doc.get_view(key) {
+        .None => return .Absent,
+        .Some(found) => found,
+    }
+    if value.is_null() {
+        return .Absent
+    }
+    let raw = value.as_u64() ?? return .Bad
+    if raw == 0 || raw >= 1000000000000000000 {
+        return .Bad
+    }
+    .Ok(raw)
+}
+
+priv fn cursor_tab_valid(text: str) -> bool {
+    if text.len() > 20 {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let name = learner_cursor_name(course_id, quiz_id)
+    let outcome = lh.store.read_blob(
+        name,
+        "learner_attempt".clone(),
+        lh.transport.lighthouse_origin(),
+        SUMMARY_MAX_BYTES,
+    )
+    let text = match outcome {
+        .Ok(value) => value,
+        .Missing => return .Absent,
+        _ => return .Invalid,
+    }
+    let doc = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Invalid,
+    }
+    if !doc.is_object() {
+        return .Invalid
+    }
+    let version = json_uint_field(doc, "version".clone()) ?? return .Invalid
+    if version != 1 {
+        return .Invalid
+    }
+    let origin_value = doc.get_view("origin") ?? return .Invalid
+    let origin_text = origin_value.as_str() ?? return .Invalid
+    if origin_text != lh.transport.lighthouse_origin() {
+        return .Invalid
+    }
+    let mode_value = doc.get_view("mode") ?? return .Invalid
+    let mode_text = mode_value.as_str() ?? return .Invalid
+    if mode_text != "learner" {
+        return .Invalid
+    }
+    let stored_course = json_uint_field(doc, "course_id".clone()) ?? return .Invalid
+    if stored_course != course_id {
+        return .Invalid
+    }
+    let stored_quiz = json_uint_field(doc, "quiz_id".clone()) ?? return .Invalid
+    if stored_quiz != quiz_id {
+        return .Invalid
+    }
+    let actor_value = doc.get_view("actor_id") ?? return .Invalid
+    let actor_id = actor_value.as_u64() ?? return .Invalid
+    if actor_id == 0 {
+        return .Invalid
+    }
+    let status_value = doc.get_view("status") ?? return .Invalid
+    let status = status_value.as_str() ?? return .Invalid
+    if status != "active" && status != "uncertain" && status != "submitted" {
+        return .Invalid
+    }
+    let operation = ""
+    let has_operation = false
+    match doc.get_view("operation") {
+        .None => (),
+        .Some(value) => {
+            if !value.is_null() {
+                let text_value = value.as_str() ?? return .Invalid
+                if text_value != "start" && text_value != "answer" &&
+                   text_value != "next" && text_value != "previous" &&
+                   text_value != "submit" {
+                    return .Invalid
+                }
+                operation = text_value.clone()
+                has_operation = true
+            }
+        },
+    }
+    if status == "uncertain" {
+        if !has_operation {
+            return .Invalid
+        }
+    } else {
+        if has_operation {
+            return .Invalid
+        }
+    }
+    match doc.get_view("timer") {
+        .None => (),
+        .Some(value) => {
+            if !value.is_null() {
+                return .Invalid
+            }
+        },
+    }
+    match doc.get_view("forward_only") {
+        .None => (),
+        .Some(value) => {
+            if !value.is_null() && value.as_bool() is .None {
+                return .Invalid
+            }
+        },
+    }
+    let attempt_id: u64 = 0
+    let has_attempt = false
+    match parse_optional_id_field(doc, "attempt_id".clone()) {
+        .Absent => (),
+        .Bad => return .Invalid,
+        .Ok(value) => {
+            attempt_id = value
+            has_attempt = true
+        },
+    }
+    let page: u64 = 0
+    let has_page = false
+    match parse_optional_id_field(doc, "page".clone()) {
+        .Absent => (),
+        .Bad => return .Invalid,
+        .Ok(value) => {
+            page = value
+            has_page = true
+        },
+    }
+    if operation != "start" || has_attempt || has_page {
+        if !has_attempt || !has_page {
+            return .Invalid
+        }
+    }
+    let has_tab_key = json_has_key(doc, "tab_id".clone())
+    let has_frame_key = json_has_key(doc, "frame_page".clone())
+    let has_show_key = json_has_key(doc, "show_incorrect_only".clone())
+    let has_state_key = json_has_key(doc, "page_state".clone())
+    let view_kind: u64 = 0
+    if has_tab_key || has_frame_key || has_show_key || has_state_key {
+        if has_tab_key && has_frame_key && !has_show_key && !has_state_key {
+            view_kind = 1
+        } else if has_tab_key && has_frame_key && has_show_key && has_state_key {
+            view_kind = 2
+        } else {
+            return .Invalid
+        }
+    }
+    let tab_id = ""
+    let frame_page: u64 = 0
+    let shown = ""
+    if view_kind != 0 {
+        if !has_attempt {
+            return .Invalid
+        }
+        let tab_value = doc.get_view("tab_id") ?? return .Invalid
+        if !tab_value.is_str() {
+            return .Invalid
+        }
+        let tab_text = tab_value.as_str() ?? return .Invalid
+        if !cursor_tab_valid(tab_text) {
+            return .Invalid
+        }
+        tab_id = tab_text.clone()
+        let frame_value = doc.get_view("frame_page") ?? return .Invalid
+        let frame_raw = frame_value.as_u64() ?? return .Invalid
+        if frame_raw == 0 || frame_raw >= 1000000 {
+            return .Invalid
+        }
+        frame_page = frame_raw
+        if view_kind == 1 && operation != "start" && status != "submitted" {
+            return .Invalid
+        }
+        if view_kind == 2 {
+            let show_value = doc.get_view("show_incorrect_only") ?? return .Invalid
+            if !show_value.is_str() {
+                return .Invalid
+            }
+            let show_text = show_value.as_str() ?? return .Invalid
+            if show_text != "true" && show_text != "false" {
+                return .Invalid
+            }
+            shown = show_text.clone()
+            let state_value = doc.get_view("page_state") ?? return .Invalid
+            if !state_value.is_null() {
+                return .Invalid
+            }
+            if !has_page || page != frame_page {
+                return .Invalid
+            }
+        }
+    }
+    .Ok(LearnerCursor {
+        actor_id: actor_id,
+        status: status.clone(),
+        operation: operation.clone(),
+        has_attempt: has_attempt,
+        attempt_id: attempt_id,
+        has_page: has_page,
+        page: page,
+        view_kind: view_kind,
+        tab_id: tab_id,
+        frame_page: frame_page,
+        show_incorrect_only: shown,
+    })
+}
+
+priv fn cursor_kept_intent(
+    actor_id: u64,
+    course_id: u64,
+    quiz_id: u64,
+    forward_only: bool,
+    kept: LearnerCursor,
+) -> std.json.Value {
+    let doc = cursor_prefix(actor_id, course_id, quiz_id)
+    doc.push("status", strv("uncertain"))
+    doc.push("operation", strv("start"))
+    if kept.has_attempt {
+        doc.push("attempt_id", uintv(kept.attempt_id))
+    } else {
+        doc.push("attempt_id", .Null)
+    }
+    if kept.has_page {
+        doc.push("page", uintv(kept.page))
+    } else {
+        doc.push("page", .Null)
+    }
+    doc.push("timer", .Null)
+    doc.push("forward_only", boolv(forward_only))
+    if kept.view_kind >= 1 {
+        doc.push("tab_id", strv(kept.tab_id.clone()))
+        doc.push("frame_page", uintv(kept.frame_page))
+    }
+    if kept.view_kind == 2 {
+        doc.push("show_incorrect_only", strv(kept.show_incorrect_only.clone()))
+        doc.push("page_state", .Null)
+    }
+    doc.finish()
+}
+
 priv fn learner_page_route(course_id: u64, quiz_id: u64, attempt_id: u64, page: u64) -> str {
     "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou=${course_id}&isprv=&impcf=&pg=${page}&qi=${quiz_id}&ai=${attempt_id}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=1&cft=&d2l_body_type=3"
 }
@@ -3302,6 +3610,7 @@ priv fn follow_pre_ok(
 priv fn start_success_data(
     page_value: std.json.Value,
     quiz_info: QuizInfo,
+    resumed: bool,
 ) -> Option<std.json.Value> {
     let keys = match page_value.clone() {
         .Object { keys, .. } => keys,
@@ -3317,7 +3626,7 @@ priv fn start_success_data(
         out.push(keys[i].clone(), values[i].clone())
         i += 1
     }
-    out.push("resumed", boolv(false))
+    out.push("resumed", boolv(resumed))
     let quiz = obj()
     match quiz_info.name {
         .Some(value) => quiz.push("name", strv(value)),
@@ -3445,6 +3754,53 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             },
         }
     }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return attempt_failure(
+            "refused",
+            BUSY_LOCK_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer release_attempt_lock(lock_fd)
+    let previous: Option<LearnerCursor> = match load_learner_cursor(parsed.course_id, parsed.quiz_id) {
+        .Ok(value) => .Some(value),
+        _ => .None,
+    }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(value) => value,
         .Err(message) => {
@@ -3495,6 +3851,71 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         )
     }
+    let same_actor = false
+    match previous.clone() {
+        .Some(prev) => {
+            if prev.actor_id == actor {
+                same_actor = true
+            }
+        },
+        .None => (),
+    }
+    match previous.clone() {
+        .Some(prev) => {
+            if !same_actor && prev.status == "uncertain" {
+                return attempt_failure(
+                    "refused",
+                    OTHER_UNSETTLED_MESSAGE,
+                    parsed.json_output,
+                    .None,
+                )
+            }
+        },
+        .None => (),
+    }
+    let own: Option<LearnerCursor> = match previous.clone() {
+        .Some(prev) => {
+            if same_actor {
+                .Some(prev)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let kept: Option<LearnerCursor> = match own.clone() {
+        .Some(prev) => {
+            if prev.status != "submitted" && prev.has_attempt {
+                .Some(prev)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let recovering_start = false
+    match own.clone() {
+        .Some(prev) => {
+            if prev.status == "uncertain" && prev.operation == "start" {
+                recovering_start = true
+            }
+        },
+        .None => (),
+    }
+    let has_kept = false
+    let kept_attempt: u64 = 0
+    let known_tab = ""
+    match kept.clone() {
+        .Some(prev) => {
+            has_kept = true
+            kept_attempt = prev.attempt_id
+            if prev.view_kind >= 1 {
+                known_tab = prev.tab_id.clone()
+            }
+        },
+        .None => (),
+    }
+    let continue_only = recovering_start || has_kept
     let quiz_path = "/d2l/api/le/1.93/${parsed.course_id}/quizzes/${parsed.quiz_id}"
     let quiz = match lh.api.get_value(mut api, quiz_path) {
         .Ok(value) => value,
@@ -3549,6 +3970,22 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         )
         return attempt_failure("refused", message, parsed.json_output, .None)
     }
+    if continue_only && !summary.can_continue {
+        if has_kept {
+            return attempt_failure(
+                "refused",
+                NOT_CONTINUABLE_MESSAGE,
+                parsed.json_output,
+                .None,
+            )
+        }
+        return attempt_failure(
+            "refused",
+            START_NO_ID_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
     if summary.impersonating {
         return attempt_failure(
             "refused",
@@ -3590,14 +4027,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         )
     }
-    if summary.can_continue {
-        return attempt_failure(
-            "refused",
-            REFUSE_START_CONTINUE,
-            parsed.json_output,
-            .None,
-        )
-    }
+    let resume = summary.can_continue
     let hps = field_value(summary.hidden.clone(), "hps") ?? ""
     let ldb = field_value(summary.hidden.clone(), "LockDownBrowserUrl") ?? "0"
     if !hps.is_empty() || ldb != "0" {
@@ -3654,78 +4084,22 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    match lh.store.preflight_key(true) {
-        .Ok(_) => (),
-        .NoKey => return attempt_failure(
-            "storage",
-            lh.sso.no_key_message(),
-            parsed.json_output,
-            .None,
+    let intent = match kept.clone() {
+        .Some(prev) => cursor_kept_intent(
+            actor,
+            parsed.course_id,
+            parsed.quiz_id,
+            quiz_info.forward_only,
+            prev,
         ),
-        .UnsafePath => return attempt_failure(
-            "storage",
-            STORE_ERROR_MESSAGE,
-            parsed.json_output,
-            .None,
-        ),
-    }
-    if !lh.store.ensure_dir_ready() {
-        return attempt_failure(
-            "storage",
-            STORE_ERROR_MESSAGE,
-            parsed.json_output,
-            .None,
-        )
-    }
-    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
-    let lock_path_bytes = std.bytes.of_str(lock_path)
-    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
-    if lock_fd == -2 {
-        return attempt_failure(
-            "refused",
-            BUSY_LOCK_MESSAGE,
-            parsed.json_output,
-            .None,
-        )
-    }
-    if lock_fd < 0 {
-        return attempt_failure(
-            "storage",
-            STORE_ERROR_MESSAGE,
-            parsed.json_output,
-            .None,
-        )
-    }
-    defer release_attempt_lock(lock_fd)
-    let cursor_path = lh.store.config_path(learner_cursor_name(parsed.course_id, parsed.quiz_id))
-    let cursor_exists = try {
-        std.sys.Fs.exists(cursor_path)?
-    } catch {
-        std.sys.IoError { .. } => return attempt_failure(
-            "storage",
-            STORE_ERROR_MESSAGE,
-            parsed.json_output,
-            .None,
-        ),
-    }
-    if cursor_exists {
-        return attempt_failure(
-            "refused",
-            REFUSE_START_CURSOR,
-            parsed.json_output,
-            .None,
-        )
-    }
-    match save_learner_cursor(
-        parsed.course_id,
-        parsed.quiz_id,
-        cursor_intent(
+        .None => cursor_intent(
             actor,
             parsed.course_id,
             parsed.quiz_id,
             quiz_info.forward_only,
         ),
-    ) {
+    }
+    match save_learner_cursor(parsed.course_id, parsed.quiz_id, intent) {
         .Ok => (),
         .NoKey => return attempt_failure(
             "storage",
@@ -3741,8 +4115,9 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         ),
     }
     let summary_path = "/d2l/lms/quizzing/user/quiz_summary.d2l?qi=${parsed.quiz_id}&ou=${parsed.course_id}"
+    let progress_value = if resume { "true" } else { "false" }
     // Deliberately no status/session check after the POST: any failure is an unknown outcome.
-    let post_path = "/d2l/lms/quizzing/user/quiz_summary.d2l?qi=${parsed.quiz_id}&ou=${parsed.course_id}&cfql=0&inProgress=false"
+    let post_path = "/d2l/lms/quizzing/user/quiz_summary.d2l?qi=${parsed.quiz_id}&ou=${parsed.course_id}&cfql=0&inProgress=${progress_value}"
     let post_headers = learner_form_headers(boundary.clone(), summary_path.clone())
     let post_cookie = lh.store.cookie_header(api.cookies.clone())
     let post_response = lh.transport.http_send(
@@ -3776,7 +4151,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         "quiz_start_frame_auto.d2l".clone(),
         parsed.course_id,
         parsed.quiz_id,
-        false,
+        resume,
     ) ?? return start_unknown_result(parsed.json_output)
     let outer = follow_pre_ok(
         lh.transport.clone_config(cfg.clone()),
@@ -3790,7 +4165,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         "quiz_start_iframe_2_auto.d2l".clone(),
         parsed.course_id,
         parsed.quiz_id,
-        false,
+        resume,
     ) ?? return start_unknown_result(parsed.json_output)
     let inner = follow_pre_ok(
         lh.transport.clone_config(cfg.clone()),
@@ -3804,7 +4179,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         "quiz_start_process_auto.d2l".clone(),
         parsed.course_id,
         parsed.quiz_id,
-        false,
+        resume,
     ) ?? return start_unknown_result(parsed.json_output)
     let process = follow_pre_ok(
         lh.transport.clone_config(cfg.clone()),
@@ -3815,10 +4190,15 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let started = started_attempt_from_process(process.clone()) ?? return start_unknown_result(parsed.json_output)
     let attempt_id = started.0
     let page = started.1
-    if attempt_id == 0 || attempt_id >= 1000000000000000000 || page == 0 || page != 1 {
+    let page_invalid = if resume {
+        page == 0
+    } else {
+        page == 0 || page != 1
+    }
+    if attempt_id == 0 || attempt_id >= 1000000000000000000 || page_invalid {
         return start_unknown_result(parsed.json_output)
     }
-    let tab_value = ""
+    let tab_value = if resume { known_tab.clone() } else { "".clone() }
     let unclear_tab = false
     match tab_id_of(process) {
         .None => (),
@@ -3829,21 +4209,24 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             unclear_tab = true
         },
     }
-    match save_learner_cursor(
-        parsed.course_id,
-        parsed.quiz_id,
-        cursor_identity(
-            actor,
+    let identity_allowed = !has_kept || attempt_id == kept_attempt
+    if identity_allowed {
+        match save_learner_cursor(
             parsed.course_id,
             parsed.quiz_id,
-            quiz_info.forward_only,
-            attempt_id,
-            page,
-            tab_value.clone(),
-        ),
-    ) {
-        .Ok => (),
-        _ => return start_unknown_result(parsed.json_output),
+            cursor_identity(
+                actor,
+                parsed.course_id,
+                parsed.quiz_id,
+                quiz_info.forward_only,
+                attempt_id,
+                page,
+                tab_value.clone(),
+            ),
+        ) {
+            .Ok => (),
+            _ => return start_unknown_result(parsed.json_output),
+        }
     }
     if unclear_tab {
         return start_unknown_result(parsed.json_output)
@@ -3916,6 +4299,14 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok(value) => value,
         .Invalid => return start_unknown_result(parsed.json_output),
     }
+    if has_kept && attempt_id != kept_attempt {
+        return attempt_failure(
+            "refused",
+            OTHER_ATTEMPT_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
     match save_learner_cursor(
         parsed.course_id,
         parsed.quiz_id,
@@ -3933,7 +4324,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok => (),
         _ => return start_unknown_result(parsed.json_output),
     }
-    let data = match start_success_data(page_value, quiz_info) {
+    let data = match start_success_data(page_value, quiz_info, resume) {
         .Some(value) => value,
         .None => return start_unknown_result(parsed.json_output),
     }

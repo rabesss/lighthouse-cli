@@ -49,6 +49,24 @@ QUIZ_SETTINGS = {
 REFUSE_START_UNAVAILABLE = (
     "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
 )
+NOT_CONTINUABLE_MESSAGE = (
+    "The attempt the CLI was taking is no longer in progress, so no new attempt was started. "
+    "Run attempt verify to check whether it was submitted, or attempt forget to drop the CLI's record of it."
+)
+START_NO_ID_MESSAGE = (
+    "The last quiz start could not be verified, and its attempt ID is unknown. "
+    "If Brightspace offers Continue, run attempt start. Otherwise check the quiz in Brightspace "
+    "before using attempt forget to allow a new graded attempt."
+)
+OTHER_UNSETTLED_MESSAGE = (
+    "A change by a different signed-in account to this quiz could not be verified. "
+    "Sign in as that account and run attempt start to settle it."
+)
+OTHER_ATTEMPT_MESSAGE = (
+    "Brightspace has a different attempt in progress than the one the CLI was taking, so the CLI did "
+    "not take it over. Run attempt verify to check whether the CLI's attempt was submitted, "
+    "or attempt forget to drop the CLI's record of it."
+)
 
 
 def _bootstrap() -> bytes:
@@ -165,17 +183,27 @@ POST_SUMMARY = f"{SUMMARY_ROUTE}?qi=20&ou=10&cfql=0&inProgress=false"
 TAB_ID = "1234567890123"
 
 
-def _process_page() -> bytes:
+def _process_page(
+    *,
+    attempt_id: int = 30,
+    page: int = 1,
+    tab_id: str | None = TAB_ID,
+) -> bytes:
+    tab_script = ""
+    if tab_id is not None:
+        tab_script = (
+            "try {\r\n"
+            f" sessionStorage.setItem( 'D2L_BROWSER_TAB_ID', '{tab_id}' );\r\n"
+            "} catch( err ) {}\r\n"
+        )
     return (
-        "<script>try {\r\n"
-        f" sessionStorage.setItem( 'D2L_BROWSER_TAB_ID', '{TAB_ID}' );\r\n"
-        "} catch( err ) {}\r\n"
-        " parent.GoToAttemptQuizAuto( 30,1,0 );\r\n"
+        f"<script>{tab_script}"
+        f" parent.GoToAttemptQuizAuto( {attempt_id},{page},0 );\r\n"
         "</script>"
     ).encode()
 
 
-def _timer_header() -> bytes:
+def _timer_header(*, attempt_id: int = 30) -> bytes:
     ticks = 621_355_968_000_000_000 + 1_791_000_000 * 10**7
     return (
         "<script>function OnTimeUp() {\n"
@@ -187,7 +215,7 @@ def _timer_header() -> bytes:
         "\t\tvar isPreview = false;\n"
         f"\t\tvar timeStartedTicks = {ticks};\n"
         "\t\tvar attemptTimeLoggingQuizId = 20;\n"
-        "\t\tvar attemptTimeLoggingAttemptId = 30;\n"
+        f"\t\tvar attemptTimeLoggingAttemptId = {attempt_id};\n"
         "\t\tvar timeLimit = 240;\n"
         "\t\tvar enforceTimeLimit = false;\n"
         "\t\tvar timeExceeded = false;\n"
@@ -199,21 +227,27 @@ def _timer_header() -> bytes:
     ).encode()
 
 
-def _learner_page() -> bytes:
+def _learner_page(
+    *,
+    page: int = 1,
+    attempt_id: int = 30,
+    question_id: int = 101,
+    ordinal: int = 1,
+) -> bytes:
     hidden = {
         "ou": "10",
         "qi": "20",
-        "ai": "30",
-        "pg": "1",
+        "ai": str(attempt_id),
+        "pg": str(page),
         "isprv": "",
         "d2l_referrer": "SESSION_SENTINEL",
         "d2l_controlMap": json.dumps([{"hdn_resp_101": ["z_r1"]}, {}]),
         "z_r1": "0",
     }
     metadata = {
-        "object-id": "101",
-        "autosave-question-num": "1",
-        "autosave-page": "1",
+        "object-id": str(question_id),
+        "autosave-question-num": str(ordinal),
+        "autosave-page": str(page),
         "autosave-tid": "201",
         "autosave-tvid": "300",
         "autosave-is-saved": "False",
@@ -280,6 +314,157 @@ def _multipart_fields(request: Any) -> list[tuple[str, str]]:
         fields.append((disposition.group(1), value))
         pos = next_at + 2 + len(delimiter)
     return fields
+
+
+def _attempt_frame_route(page: int, attempt_id: int) -> str:
+    return (
+        "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l"
+        f"?qi=20&ai={attempt_id}&isprv=&dnb=0&drc=&pg={page}&cfql=0&rldbsv=1&fromQB=0"
+        "&cft=&d2l_body_type=1&ou=10"
+    )
+
+
+def _timer_route(attempt_id: int = 30) -> str:
+    return (
+        "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l"
+        f"?ou=10&isprv=&impcf=&qi=20&ai={attempt_id}&dnb=0&cfql=0&fromQB=0&cft=&d2l_body_type=3"
+    )
+
+
+def _page_route(page: int, attempt_id: int = 30) -> str:
+    return (
+        "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l"
+        f"?ou=10&isprv=&impcf=&pg={page}&qi=20&ai={attempt_id}&dnb=0&cfql=0&fromQB=0"
+        "&showIncorrectOnly=1&cft=&d2l_body_type=3"
+    )
+
+
+def _install_attempt_flow(
+    tc: Any,
+    summary: bytes,
+    *,
+    page: int = 1,
+    attempt_id: int = 30,
+    resume: bool = False,
+    process_tab_id: str | None = TAB_ID,
+) -> dict[str, str]:
+    query = f"ou=10&qi=20&isprv=&fromQB=0&inProgress={1 if resume else 0}"
+    outer = f"/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l?{query}"
+    inner = f"/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l?{query}"
+    process = f"/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l?{query}"
+    frame = _attempt_frame_route(page, attempt_id)
+    timer = _timer_route(attempt_id)
+    learner_page = _page_route(page, attempt_id)
+    routes = _start_routes(summary)
+    routes[("POST", SUMMARY_ROUTE)] = Reply(status=302, headers={"Location": outer})
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = text_reply(
+        f'<iframe src="{escape(inner, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l")] = text_reply(
+        f'<iframe name="hiddenFrame" src="{escape(process, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l")] = text_reply(
+        _process_page(attempt_id=attempt_id, page=page, tab_id=process_tab_id).decode(),
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = text_reply(
+        f'<iframe name="headerFrame" src="{escape(timer, quote=True)}"></iframe>'
+        f'<iframe name="pageFrame" src="{escape(learner_page, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = text_reply(
+        _timer_header(attempt_id=attempt_id).decode(), content_type="text/html; charset=utf-8"
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l")] = text_reply(
+        _learner_page(
+            page=page,
+            attempt_id=attempt_id,
+            question_id=101 if page == 1 else 101 + page,
+            ordinal=page,
+        ).decode(),
+        content_type="text/html; charset=utf-8",
+    )
+    install_routes(tc, routes)
+    return {
+        "post": f"{SUMMARY_ROUTE}?qi=20&ou=10&cfql=0&inProgress={'true' if resume else 'false'}",
+        "outer": outer,
+        "inner": inner,
+        "process": process,
+        "frame": frame,
+        "timer": timer,
+        "learner_page": learner_page,
+    }
+
+
+def _decrypt_cursor(tc: Any, path: Any) -> dict[str, Any]:
+    if tc.is_native:
+        envelope, state = native_decrypt_artifact(path, DEFAULT_PASSPHRASE)
+        if envelope.get("purpose") != "learner_attempt" or envelope.get("origin") != ORIGIN:
+            raise AssertionError(f"cursor: native envelope mismatch: {envelope!r}")
+    else:
+        metadata, state = reference_decrypt_artifact(path, DEFAULT_PASSPHRASE)
+        if metadata != {}:
+            raise AssertionError(f"cursor: reference metadata is not empty: {metadata!r}")
+    if not isinstance(state, dict):
+        raise AssertionError(f"cursor: decrypted state is not an object: {state!r}")
+    return state
+
+
+def _assert_refusal(tc: Any, result: Any, label: str, message: str) -> None:
+    expect_exit(result, 1, label)
+    doc = parse_json_document(result.stdout)
+    if tc.is_native:
+        if (
+            not isinstance(doc, dict)
+            or doc.get("ok") is not False
+            or not isinstance(doc.get("error"), dict)
+            or doc["error"].get("code") != "refused"
+            or doc["error"].get("message") != message
+        ):
+            raise AssertionError(f"{label}: native refusal mismatch: {doc!r}")
+    elif doc != {
+        "mode": "learner",
+        "course_id": 10,
+        "quiz_id": 20,
+        "error": message,
+    }:
+        raise AssertionError(f"{label}: reference refusal mismatch: {doc!r}")
+    if stderr_error_line(result) != message:
+        raise AssertionError(f"{label}: stderr mismatch: {result.stderr!r}")
+
+
+def _create_uncertain_start_cursor(tc: Any) -> Any:
+    routes = _start_routes(_summary_page())
+    routes[("POST", SUMMARY_ROUTE)] = Reply(status=302, headers={"Location": START_OUTER})
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = text_reply(
+        "<html>no start frame</html>", content_type="text/html; charset=utf-8"
+    )
+    install_routes(tc, routes)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(result, 1, "uncertain-setup")
+    path = tc.config / "learner-10-20.json"
+    if not path.is_file():
+        raise AssertionError("uncertain-setup: learner cursor was not written")
+    state = _decrypt_cursor(tc, path)
+    expected = {
+        "version": 1,
+        "origin": ORIGIN,
+        "mode": "learner",
+        "actor_id": 4242,
+        "course_id": 10,
+        "quiz_id": 20,
+        "status": "uncertain",
+        "operation": "start",
+        "attempt_id": None,
+        "page": None,
+        "timer": None,
+        "forward_only": False,
+    }
+    if state != expected:
+        raise AssertionError(f"uncertain-setup: cursor state mismatch: {state!r} != {expected!r}")
+    return path
 
 
 def _check_fresh_cursor(tc: Any, cookies: dict[str, str], _secrets: dict[str, str]) -> None:
@@ -483,6 +668,346 @@ def att_01_attempt_start_fresh(tc: Any) -> dict[str, Any]:
         ],
         "attempt_id": data["attempt_id"],
         "page": data["page"],
+    }
+
+
+@case(
+    "ATT-01-attempt-start-continue",
+    "learner attempt start continues the saved attempt on its current page without starting another",
+    "ATT-01",
+)
+def att_01_attempt_start_continue(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(first, 0, "continue-fresh")
+    first_data = parse_success(tc, first, "continue-fresh")
+    if (
+        first_data.get("attempt_id") != 30
+        or first_data.get("page") != 1
+        or first_data.get("resumed") is not False
+    ):
+        raise AssertionError(f"continue-fresh: unexpected first start: {first_data!r}")
+    _check_fresh_cursor(tc, cookies, secrets)
+
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    paths = _install_attempt_flow(
+        tc,
+        continue_summary,
+        page=2,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=None,
+    )
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(result, 0, "continue")
+    if result.stderr != "":
+        raise AssertionError(f"continue: unexpected stderr: {result.stderr[:500]!r}")
+    data = parse_success(tc, result, "continue")
+    expected_data = {
+        "mode": "learner",
+        "course_id": 10,
+        "quiz_id": 20,
+        "attempt_id": 30,
+        "page": 2,
+        "questions": [
+            {
+                "question_id": 103,
+                "number": 2,
+                "text": "Pick the right answer.",
+                "kind": "single-choice",
+                "supported": True,
+                "choices": [
+                    {"choice_id": "o1", "text": "Answer o1"},
+                    {"choice_id": "o2", "text": "Answer o2"},
+                ],
+                "selected_choice_ids": [],
+                "blanks": [],
+                "images": [],
+                "saved": False,
+            }
+        ],
+        "has_next_control": False,
+        "has_previous_control": False,
+        "resumed": True,
+        "quiz": {
+            "name": "Week 3",
+            "forward_only": False,
+            "attempts_allowed": 2,
+            "time_limit_minutes": None,
+        },
+        "timer": None,
+    }
+    if data != expected_data:
+        raise AssertionError(f"continue: success data mismatch: {data!r} != {expected_data!r}")
+    expected_requests = [
+        ("GET", WHOAMI_PATH),
+        ("GET", QUIZ_DETAIL_PATH),
+        ("GET", SUMMARY_PATH),
+        ("POST", paths["post"]),
+        ("GET", paths["outer"]),
+        ("GET", paths["inner"]),
+        ("GET", paths["process"]),
+        ("GET", paths["frame"]),
+        ("GET", paths["timer"]),
+        ("GET", paths["learner_page"]),
+    ]
+    assert_requests(result, expected_requests, "continue", cookies=cookies)
+    post = result.requests[3]
+    if post.headers.get("origin") != ORIGIN:
+        raise AssertionError(f"continue: POST Origin mismatch: {post.headers.get('origin')!r}")
+    if post.headers.get("referer") != ORIGIN + SUMMARY_PATH:
+        raise AssertionError(f"continue: POST Referer mismatch: {post.headers.get('referer')!r}")
+    fields = dict(_multipart_fields(post))
+    if (
+        fields.get("d2l_action") != "Custom"
+        or fields.get("d2l_actionparam") != "1"
+        or fields.get("d2l_referrer") != "SESSION_SENTINEL"
+    ):
+        raise AssertionError(f"continue: POST fields mismatch: {fields!r}")
+    expected_cursor = {
+        "version": 1,
+        "origin": ORIGIN,
+        "mode": "learner",
+        "actor_id": 4242,
+        "course_id": 10,
+        "quiz_id": 20,
+        "status": "active",
+        "operation": None,
+        "attempt_id": 30,
+        "page": 2,
+        "timer": None,
+        "forward_only": False,
+        "tab_id": TAB_ID,
+        "frame_page": 2,
+        "show_incorrect_only": "true",
+        "page_state": None,
+    }
+    cursor_path = tc.config / "learner-10-20.json"
+    state = _decrypt_cursor(tc, cursor_path)
+    if state != expected_cursor:
+        raise AssertionError(f"continue: cursor state mismatch: {state!r} != {expected_cursor!r}")
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "attempt_id": data["attempt_id"],
+        "page": data["page"],
+        "resumed": data["resumed"],
+        "tab_id": state["tab_id"],
+    }
+
+
+@case(
+    "ATT-01-attempt-start-kept-not-continuable",
+    "learner attempt start refuses instead of starting a new attempt when the saved one cannot continue",
+    "ATT-01",
+)
+def att_01_attempt_start_kept_not_continuable(tc: Any) -> dict[str, Any]:
+    cookies, _secrets = seed_cookies(tc)
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(first, 0, "kept-fresh")
+    first_data = parse_success(tc, first, "kept-fresh")
+    if first_data.get("attempt_id") != 30 or first_data.get("page") != 1:
+        raise AssertionError(f"kept-fresh: unexpected first start: {first_data!r}")
+    cursor_path = tc.config / "learner-10-20.json"
+    before = cursor_path.read_bytes()
+    before_state = _decrypt_cursor(tc, cursor_path)
+    routes = _start_routes(
+        _summary_page(can_take="false", start="false", resume="false", button=None)
+    )
+    install_routes(tc, routes)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_refusal(tc, result, "kept-not-continuable", NOT_CONTINUABLE_MESSAGE)
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        "kept-not-continuable",
+        cookies=cookies,
+    )
+    if cursor_path.read_bytes() != before:
+        raise AssertionError("kept-not-continuable: learner cursor bytes changed")
+    if _decrypt_cursor(tc, cursor_path) != before_state:
+        raise AssertionError("kept-not-continuable: learner cursor state changed")
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "refusal": NOT_CONTINUABLE_MESSAGE,
+    }
+
+
+@case(
+    "ATT-01-attempt-start-pending-state",
+    "learner attempt start refuses a new attempt for an unknown start and does not touch another account's pending state",
+    "ATT-01",
+)
+def att_01_attempt_start_pending_state(tc: Any) -> dict[str, Any]:
+    cookies, _secrets = seed_cookies(tc)
+    cursor_path = _create_uncertain_start_cursor(tc)
+    before = cursor_path.read_bytes()
+
+    install_routes(tc, _start_routes(_summary_page()))
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_refusal(tc, result, "pending-start-no-id", START_NO_ID_MESSAGE)
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        "pending-start-no-id",
+        cookies=cookies,
+    )
+    if cursor_path.read_bytes() != before:
+        raise AssertionError("pending-start-no-id: learner cursor bytes changed")
+
+    install_routes(
+        tc,
+        {
+            ("GET", WHOAMI_PATH): json_reply({"Identifier": 9999}),
+        },
+    )
+    result_other = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_refusal(tc, result_other, "pending-other-account", OTHER_UNSETTLED_MESSAGE)
+    assert_requests(
+        result_other,
+        [("GET", WHOAMI_PATH)],
+        "pending-other-account",
+        cookies=cookies,
+    )
+    if cursor_path.read_bytes() != before:
+        raise AssertionError("pending-other-account: learner cursor bytes changed")
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "other_requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result_other.requests
+        ],
+        "refusals": [START_NO_ID_MESSAGE, OTHER_UNSETTLED_MESSAGE],
+    }
+
+
+@case(
+    "ATT-01-attempt-start-different-attempt",
+    "learner attempt start refuses to take over a different attempt when continuing the saved one",
+    "ATT-01",
+)
+def att_01_attempt_start_different_attempt(tc: Any) -> dict[str, Any]:
+    cookies, _secrets = seed_cookies(tc)
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+    )
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(first, 0, "different-fresh")
+    first_data = parse_success(tc, first, "different-fresh")
+    if first_data.get("attempt_id") != 30 or first_data.get("page") != 1:
+        raise AssertionError(f"different-fresh: unexpected first start: {first_data!r}")
+    cursor_path = tc.config / "learner-10-20.json"
+    _check_fresh_cursor(tc, cookies, _secrets)
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    paths = _install_attempt_flow(
+        tc,
+        continue_summary,
+        page=2,
+        attempt_id=31,
+        resume=True,
+        process_tab_id=None,
+    )
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_refusal(tc, result, "different-attempt", OTHER_ATTEMPT_MESSAGE)
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        "different-attempt",
+        cookies=cookies,
+    )
+    expected_cursor = {
+        "version": 1,
+        "origin": ORIGIN,
+        "mode": "learner",
+        "actor_id": 4242,
+        "course_id": 10,
+        "quiz_id": 20,
+        "status": "uncertain",
+        "operation": "start",
+        "attempt_id": 30,
+        "page": 1,
+        "timer": None,
+        "forward_only": False,
+        "tab_id": TAB_ID,
+        "frame_page": 1,
+        "show_incorrect_only": "true",
+        "page_state": None,
+    }
+    state = _decrypt_cursor(tc, cursor_path)
+    if state != expected_cursor:
+        raise AssertionError(
+            f"different-attempt: cursor state mismatch: {state!r} != {expected_cursor!r}"
+        )
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "refusal": OTHER_ATTEMPT_MESSAGE,
+        "kept_attempt_id": state["attempt_id"],
     }
 
 
