@@ -11,10 +11,13 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+from auth_parity.harness import DEFAULT_PASSPHRASE
+from auth_parity.store_helpers import native_rewrite_artifact, reference_rewrite_secret
 from read_parity.support import ORIGIN, expect_exit
 from write_parity.cases_attempt import (
     ASSERT_PARITY,
     ASSERT_PARITY_MESSAGE_MAPPING,
+    NOT_CONTINUABLE_MESSAGE,
     OTHER_UNSETTLED_MESSAGE,
     POST_SUMMARY,
     QUIZ_DETAIL_PATH,
@@ -1408,4 +1411,175 @@ def att_02_attempt_start_interrupt(tc: Any) -> dict[str, Any]:
         "cursor_bytes_unchanged": True,
         "lock_at_post": observed["lock"],
         "lock_after": lock_after,
+    }
+
+
+def _rewrite_sealed_cursor(tc: Any, path: Path, mutate: Any) -> None:
+    if tc.is_native:
+        native_rewrite_artifact(path, DEFAULT_PASSPHRASE, mutate)
+    else:
+        reference_rewrite_secret(path, DEFAULT_PASSPHRASE, mutate)
+
+
+@case(
+    "ATT-02-attempt-start-recovery-fails-midway",
+    "a recovery start that fails after its POST still names the CLI's attempt and refuses a fresh attempt",
+    "ATT-02",
+)
+def att_02_attempt_start_recovery_fails_midway(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    _install_flow(tc, _summary_page(), page=1, attempt_id=30, resume=False)
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    first_tag = _assertion_label(tc, "recovery-fails-setup", ASSERT_PARITY)
+    expect_exit(first, 0, first_tag)
+    cursor_path = tc.config / CURSOR_NAME
+    if _decrypt_cursor(tc, cursor_path) != {**KEPT_INTENT, "status": "active", "operation": None}:
+        raise AssertionError(f"{first_tag}: unexpected active cursor")
+
+    observed: dict[str, Any] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed)
+        raise DropConnection("synthetic dropped recovery POST")
+
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    paths = _install_flow(
+        tc,
+        continue_summary,
+        post=_post,
+        page=1,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=TAB_ID,
+    )
+    with mute_fixture_errors(tc.fixture):
+        failed = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "recovery-fails-midway", ASSERT_PARITY)
+    _assert_start_error(
+        tc,
+        failed,
+        "recovery-fails-midway",
+        classification=ASSERT_PARITY,
+        native_code="unknown_outcome",
+        native_message=START_UNKNOWN_MESSAGE,
+        reference_message=START_UNKNOWN_MESSAGE,
+    )
+    assert_requests(
+        failed,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if sum(1 for request in failed.requests if request.method == "POST") != 1:
+        raise AssertionError(f"{tagged}: recovery POST was replayed")
+    if "inProgress=true" not in paths["post"]:
+        raise AssertionError(f"{tagged}: recovery POST did not continue: {paths['post']!r}")
+    _assert_cursor_sealed(
+        observed.get("cursor", {}), KEPT_INTENT, cookies, f"{tagged}-post"
+    )
+    _assert_lock_busy(observed.get("lock", {}), f"{tagged}-post")
+    after = _assert_cursor_file(tc, cookies, KEPT_INTENT, f"{tagged}-after")
+    if after["raw"] != observed["cursor"]["raw"]:
+        raise AssertionError(f"{tagged}: learner cursor bytes changed after dropped recovery POST")
+    _assert_lock_free(tc, tagged)
+
+    install_routes(
+        tc,
+        _start_routes(
+            _summary_page(can_take="false", start="false", resume="false", button=None)
+        ),
+    )
+    refused = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    refused_tag = _assertion_label(tc, "recovery-fails-midway-not-continuable", ASSERT_PARITY)
+    _assert_refusal(tc, refused, refused_tag, NOT_CONTINUABLE_MESSAGE)
+    assert_requests(
+        refused,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        refused_tag,
+        cookies=cookies,
+    )
+    if any(request.method == "POST" for request in refused.requests):
+        raise AssertionError(f"{refused_tag}: a fresh start POST was sent")
+    after_refusal = _assert_cursor_file(tc, cookies, KEPT_INTENT, refused_tag)
+    if after_refusal["raw"] != after["raw"]:
+        raise AssertionError(f"{refused_tag}: learner cursor bytes changed after refusal")
+    assert_no_secrets_in_result(failed, secrets, tagged)
+    assert_no_secrets_in_result(refused, secrets, refused_tag)
+    return {
+        "recovery_requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in failed.requests
+        ],
+        "intent": KEPT_INTENT,
+        "not_continuable_refusal": NOT_CONTINUABLE_MESSAGE,
+        "cursor_bytes_unchanged": True,
+    }
+
+
+@case(
+    "ATT-02-attempt-start-other-account-pending-operation",
+    "another signed-in account's unverified pending change is refused without a request beyond whoami or cursor replacement",
+    "ATT-02",
+)
+def att_02_attempt_start_other_account_pending_operation(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    _install_flow(tc, _summary_page(), page=1, attempt_id=30, resume=False)
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    first_tag = _assertion_label(tc, "other-account-pending-setup", ASSERT_PARITY)
+    expect_exit(first, 0, first_tag)
+    cursor_path = tc.config / CURSOR_NAME
+
+    def _mark_pending(state: dict[str, Any]) -> None:
+        state.update(status="uncertain", operation="next")
+
+    _rewrite_sealed_cursor(tc, cursor_path, _mark_pending)
+    pending_bytes = cursor_path.read_bytes()
+    expected_pending = {
+        **KEPT_INTENT,
+        "status": "uncertain",
+        "operation": "next",
+    }
+    if _decrypt_cursor(tc, cursor_path) != expected_pending:
+        raise AssertionError("other-account-pending-setup: unexpected pending cursor")
+
+    install_routes(tc, {("GET", WHOAMI_PATH): json_reply({"Identifier": 9999})})
+    other = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "other-account-pending", ASSERT_PARITY)
+    _assert_refusal(tc, other, tagged, OTHER_UNSETTLED_MESSAGE)
+    assert_requests(
+        other,
+        [("GET", WHOAMI_PATH)],
+        tagged,
+        cookies=cookies,
+    )
+    if any(request.method == "POST" for request in other.requests):
+        raise AssertionError(f"{tagged}: POST was sent for another account's pending change")
+    if cursor_path.read_bytes() != pending_bytes:
+        raise AssertionError(f"{tagged}: pending learner cursor was replaced")
+    if _decrypt_cursor(tc, cursor_path) != expected_pending:
+        raise AssertionError(f"{tagged}: pending learner intent changed")
+    _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(other, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}" for request in other.requests
+        ],
+        "refusal": OTHER_UNSETTLED_MESSAGE,
+        "pending_intent": expected_pending,
+        "cursor_bytes_unchanged": True,
     }

@@ -57,6 +57,9 @@ REFUSE_START_TIMED = (
     "This quiz has an enforced time limit, which the CLI does not support yet. "
     "No attempt was started or resumed."
 )
+LEGACY_TIMER_GUARD_FIXTURE_SHA256 = (
+    "67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd"
+)
 SETTINGS_MESSAGE = "The quiz settings could not be read, so nothing was started."
 NOT_CONTINUABLE_MESSAGE = (
     "The attempt the CLI was taking is no longer in progress, so no new attempt was started. "
@@ -1080,6 +1083,7 @@ def att_01_attempt_start_continue_human(tc: Any) -> dict[str, Any]:
     "ATT-01-attempt-start-enforced-timer-guard",
     "learner attempt start blocks enforced timer settings before dispatch in native (temporary non-parity guard; reference starts the timed attempt)",
     "ATT-01",
+    native_fixture_sha256=LEGACY_TIMER_GUARD_FIXTURE_SHA256,
 )
 def att_01_attempt_start_enforced_timer_guard(tc: Any) -> dict[str, Any]:
     cookies, secrets = seed_cookies(tc)

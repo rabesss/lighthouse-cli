@@ -81,6 +81,7 @@ class Case:
     title: str
     rows: tuple[str, ...]
     fn: Callable[[TargetCase], dict[str, Any]]
+    native_fixture_sha256: str | None = None
 
 
 def case_registry() -> tuple[
@@ -89,11 +90,24 @@ def case_registry() -> tuple[
 ]:
     cases: list[Case] = []
 
-    def case(case_id: str, title: str, *rows: str):
+    def case(
+        case_id: str,
+        title: str,
+        *rows: str,
+        native_fixture_sha256: str | None = None,
+    ):
         def decorate(
             fn: Callable[[TargetCase], dict[str, Any]],
         ) -> Callable[[TargetCase], dict[str, Any]]:
-            cases.append(Case(id=case_id, title=title, rows=tuple(rows), fn=fn))
+            cases.append(
+                Case(
+                    id=case_id,
+                    title=title,
+                    rows=tuple(rows),
+                    fn=fn,
+                    native_fixture_sha256=native_fixture_sha256,
+                )
+            )
             return fn
 
         return decorate

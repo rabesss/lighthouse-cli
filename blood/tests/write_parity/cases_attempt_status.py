@@ -1,8 +1,11 @@
 """Local learner attempt status cases (ATT-11), without contacting Brightspace."""
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 from auth_parity.harness import DEFAULT_PASSPHRASE
@@ -11,9 +14,12 @@ from read_parity.support import expect_exit
 from write_parity.cases_attempt import (
     ASSERT_INTENTIONAL_DIVERGENCE,
     ASSERT_PARITY,
+    ASSERT_PARITY_MESSAGE_MAPPING,
     ASSERT_REFERENCE_BASELINE,
+    BUSY_LOCK_MESSAGE,
     CHECKPOINT_INVALID_MESSAGE,
     CHECKPOINT_UNREADABLE_MESSAGE,
+    NO_KEY_MESSAGE,
     QUIZ_SETTINGS,
     TAB_ID,
     _assertion_label,
@@ -29,6 +35,7 @@ from write_parity.support import (
     case_registry,
     parse_success,
     seed_cookies,
+    tree_state,
 )
 
 CASES, case = case_registry()
@@ -45,6 +52,8 @@ STATUS_KEYS = {
 REFERENCE_INVALID = (
     "The saved quiz attempt checkpoint is invalid. Run attempt start to replace it."
 )
+REFERENCE_GENERIC_ERROR = "Command failed."
+LOCK_NAME = "learner-10-20.lock"
 
 
 def _status_args(course: str = "10", quiz: str = "20", *, json_output: bool = False) -> list[str]:
@@ -86,6 +95,7 @@ def _assert_status_error(
     classification: str,
     native_code: str,
     native_message: str,
+    reference_message: str = REFERENCE_INVALID,
 ) -> None:
     tag = _assertion_label(tc, label, classification)
     expect_exit(result, 1, tag)
@@ -100,13 +110,42 @@ def _assert_status_error(
             "mode": "learner",
             "course_id": 10,
             "quiz_id": 20,
-            "error": REFERENCE_INVALID,
+            "error": reference_message,
         }
         if doc != expected:
             raise AssertionError(f"{tag}: reference error mismatch: {doc!r} != {expected!r}")
-        expected_stderr = REFERENCE_INVALID + "\n"
+        expected_stderr = reference_message + "\n"
     if result.stderr != expected_stderr:
         raise AssertionError(f"{tag}: stderr mismatch: {result.stderr!r}")
+
+
+def _start_untimed_cursor(tc: Any, *, forward_only: bool = False, seed: bool = True) -> Path:
+    if seed:
+        seed_cookies(tc)
+    settings = {
+        **QUIZ_SETTINGS,
+        "SubmissionTimeLimit": {"IsEnforced": False},
+        "PreventMovingBackwards": forward_only,
+    }
+    _install_attempt_flow(
+        tc,
+        _summary_page(),
+        page=1,
+        attempt_id=30,
+        resume=False,
+        process_tab_id=TAB_ID,
+        settings=settings,
+    )
+    started = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    parse_success(tc, started, _assertion_label(tc, "status-start-setup", ASSERT_PARITY))
+    if started.requests == []:
+        raise AssertionError("status-start-setup: start did not contact the fixture")
+    return tc.config / CURSOR_NAME
+
+
+def _config_env(tc: Any, path: Path | None = None) -> dict[str, str]:
+    key = "LH_CONFIG_DIR" if tc.is_native else "LIGHTHOUSE_CONFIG_DIR"
+    return {key: str(tc.config if path is None else path)}
 
 
 @case(
@@ -275,6 +314,7 @@ def att_11_attempt_status_old_and_unsettled_read_only(tc: Any) -> dict[str, Any]
     setup_tag = _assertion_label(tc, "status-old-setup", ASSERT_PARITY)
     parse_success(tc, started, setup_tag)
     path = tc.config / CURSOR_NAME
+    full_raw = path.read_bytes()
 
     def _drop_optional(state: dict[str, Any]) -> None:
         state.pop("timer", None)
@@ -306,6 +346,24 @@ def att_11_attempt_status_old_and_unsettled_read_only(tc: Any) -> dict[str, Any]
     if path.read_bytes() != old_raw:
         raise AssertionError(f"{old_tag}: status rewrote the older cursor")
 
+    path.write_bytes(full_raw)
+    path.chmod(0o600)
+
+    def _drop_timer_only(state: dict[str, Any]) -> None:
+        state.pop("timer", None)
+
+    _rewrite_cursor(tc, path, _drop_timer_only)
+    timerless_raw = path.read_bytes()
+    timerless_result = tc.run(_status_args(json_output=True))
+    timerless_tag = _assertion_label(tc, "status-before-timed-json", ASSERT_PARITY)
+    timerless_doc = _status_doc(tc, timerless_result, json_output=True, label=timerless_tag)
+    if timerless_doc != expected_old:
+        raise AssertionError(f"{timerless_tag}: timerless cursor mismatch: {timerless_doc!r}")
+    if timerless_result.requests:
+        raise AssertionError(f"{timerless_tag}: status contacted the fixture")
+    if path.read_bytes() != timerless_raw:
+        raise AssertionError(f"{timerless_tag}: status rewrote the timerless cursor")
+
     path.unlink()
     _create_uncertain_start_cursor(tc)
     uncertain_raw = path.read_bytes()
@@ -330,6 +388,7 @@ def att_11_attempt_status_old_and_unsettled_read_only(tc: Any) -> dict[str, Any]
         raise AssertionError(f"{uncertain_tag}: status rewrote the uncertain cursor")
     return {
         "old_document": old_doc,
+        "before_timed_document": timerless_doc,
         "uncertain_document": uncertain_doc,
         "requests": 0,
         "cursors_unchanged": True,
@@ -367,6 +426,241 @@ def att_11_attempt_status_corrupt_ciphertext_local(tc: Any) -> dict[str, Any]:
         raise AssertionError("status-corrupt: changed the corrupt cursor mode")
     return {
         "assertion_classification": classification,
+        "requests": 0,
+        "cursor_preserved": True,
+    }
+
+
+@case(
+    "ATT-11-attempt-status-local-validation-before-auth",
+    "attempt status validates origin, account and cursor fields locally before auth, with zero requests and no rewrites",
+    "ATT-11",
+)
+def att_11_attempt_status_local_validation_before_auth(tc: Any) -> dict[str, Any]:
+    path = _start_untimed_cursor(tc)
+    tc.cookie_file.unlink(missing_ok=True)
+    base_raw = path.read_bytes()
+    expected = {
+        "mode": "learner",
+        "status": "active",
+        "course_id": 10,
+        "quiz_id": 20,
+        "attempt_id": 30,
+        "page": 1,
+        "operation": None,
+        "timer": None,
+    }
+    no_auth_result = tc.run(_status_args(json_output=True))
+    no_auth_tag = _assertion_label(tc, "status-without-auth-json", ASSERT_PARITY)
+    no_auth_doc = _status_doc(tc, no_auth_result, json_output=True, label=no_auth_tag)
+    if no_auth_doc != expected:
+        raise AssertionError(f"{no_auth_tag}: status without cookies mismatch: {no_auth_doc!r}")
+    if no_auth_result.requests:
+        raise AssertionError(f"{no_auth_tag}: status contacted the fixture")
+    if path.read_bytes() != base_raw:
+        raise AssertionError(f"{no_auth_tag}: status rewrote the cursor")
+
+    def _set(key: str, value: Any) -> Any:
+        def mutate(state: dict[str, Any]) -> None:
+            state[key] = value
+
+        return mutate
+
+    def _set_status_operation(state: dict[str, Any]) -> None:
+        state["status"] = "active"
+        state["operation"] = "answer"
+
+    mutations = [
+        ("origin", _set("origin", "https://other.example")),
+        ("actor", _set("actor_id", 0)),
+        ("version", _set("version", 2)),
+        ("mode", _set("mode", "preview")),
+        ("course", _set("course_id", 11)),
+        ("quiz", _set("quiz_id", 21)),
+        ("page-zero", _set("page", 0)),
+        ("attempt-null", _set("attempt_id", None)),
+        ("status-closed", _set("status", "closed")),
+        ("status-operation", _set_status_operation),
+        ("forward-only-type", _set("forward_only", "yes")),
+        (
+            "timer-extra",
+            _set(
+                "timer",
+                {
+                    "limit_seconds": 240,
+                    "ends_at": 1.0,
+                    "clock_offset": 0.0,
+                    "auto_submit": True,
+                    "grace_seconds": 60,
+                },
+            ),
+        ),
+        ("page-state", _set("page_state", {"page": 99})),
+        ("partial-frame", lambda state: state.pop("tab_id", None)),
+    ]
+    checked: list[str] = []
+    for name, mutate in mutations:
+        path.write_bytes(base_raw)
+        path.chmod(0o600)
+        _rewrite_cursor(tc, path, mutate)
+        raw = path.read_bytes()
+        result = tc.run(_status_args(json_output=True))
+        classification = (
+            ASSERT_INTENTIONAL_DIVERGENCE if tc.is_native else ASSERT_REFERENCE_BASELINE
+        )
+        _assert_status_error(
+            tc,
+            result,
+            f"tamper-{name}",
+            classification=classification,
+            native_code="validation",
+            native_message=CHECKPOINT_INVALID_MESSAGE,
+            reference_message=REFERENCE_INVALID,
+        )
+        if result.requests:
+            raise AssertionError(f"tamper-{name}: contacted the fixture")
+        if path.read_bytes() != raw:
+            raise AssertionError(f"tamper-{name}: status rewrote the malformed cursor")
+        if (path.stat().st_mode & 0o777) != 0o600:
+            raise AssertionError(f"tamper-{name}: status changed the cursor mode")
+        checked.append(name)
+    return {
+        "no_auth_document": no_auth_doc,
+        "tampered_cases": checked,
+        "requests": 0,
+        "cursors_preserved": True,
+    }
+
+
+@case(
+    "ATT-11-attempt-status-forward-only-and-states-local",
+    "attempt status reports forward-only, submitted and uncertain cursors locally without rewriting or contacting Brightspace",
+    "ATT-11",
+)
+def att_11_attempt_status_forward_only_and_states_local(tc: Any) -> dict[str, Any]:
+    path = _start_untimed_cursor(tc, forward_only=True)
+    state = _decrypt_cursor(tc, path)
+    if state.get("forward_only") is not True:
+        raise AssertionError(f"status-forward-only: start did not store forward_only: {state!r}")
+    base = {
+        "mode": "learner",
+        "course_id": 10,
+        "quiz_id": 20,
+        "attempt_id": 30,
+        "page": 1,
+        "timer": None,
+    }
+    active_raw = path.read_bytes()
+    active_result = tc.run(_status_args(json_output=True))
+    active_tag = _assertion_label(tc, "status-forward-only-json", ASSERT_PARITY)
+    active_doc = _status_doc(tc, active_result, json_output=True, label=active_tag)
+    expected_active = {**base, "status": "active", "operation": None}
+    if active_doc != expected_active:
+        raise AssertionError(f"{active_tag}: document mismatch: {active_doc!r}")
+    if active_result.requests:
+        raise AssertionError(f"{active_tag}: status contacted the fixture")
+    if path.read_bytes() != active_raw:
+        raise AssertionError(f"{active_tag}: status rewrote the active cursor")
+
+    def _submitted(cursor: dict[str, Any]) -> None:
+        cursor["status"] = "submitted"
+        cursor["operation"] = None
+
+    _rewrite_cursor(tc, path, _submitted)
+    submitted_raw = path.read_bytes()
+    submitted_result = tc.run(_status_args(json_output=True))
+    submitted_tag = _assertion_label(tc, "status-submitted-json", ASSERT_PARITY)
+    submitted_doc = _status_doc(tc, submitted_result, json_output=True, label=submitted_tag)
+    expected_submitted = {**base, "status": "submitted", "operation": None}
+    if submitted_doc != expected_submitted:
+        raise AssertionError(f"{submitted_tag}: document mismatch: {submitted_doc!r}")
+    if submitted_result.requests:
+        raise AssertionError(f"{submitted_tag}: status contacted the fixture")
+    if path.read_bytes() != submitted_raw:
+        raise AssertionError(f"{submitted_tag}: status rewrote the submitted cursor")
+
+    def _uncertain_answer(cursor: dict[str, Any]) -> None:
+        cursor["status"] = "uncertain"
+        cursor["operation"] = "answer"
+
+    _rewrite_cursor(tc, path, _uncertain_answer)
+    uncertain_raw = path.read_bytes()
+    uncertain_result = tc.run(_status_args(json_output=True))
+    uncertain_tag = _assertion_label(tc, "status-uncertain-answer-json", ASSERT_PARITY)
+    uncertain_doc = _status_doc(tc, uncertain_result, json_output=True, label=uncertain_tag)
+    expected_uncertain = {**base, "status": "uncertain", "operation": "answer"}
+    if uncertain_doc != expected_uncertain:
+        raise AssertionError(f"{uncertain_tag}: document mismatch: {uncertain_doc!r}")
+    if uncertain_result.requests:
+        raise AssertionError(f"{uncertain_tag}: status contacted the fixture")
+    if path.read_bytes() != uncertain_raw:
+        raise AssertionError(f"{uncertain_tag}: status rewrote the uncertain cursor")
+    return {
+        "active": active_doc,
+        "submitted": submitted_doc,
+        "uncertain": uncertain_doc,
+        "requests": 0,
+        "cursors_unchanged": True,
+    }
+
+
+@case(
+    "ATT-11-attempt-status-busy-lock-local",
+    "attempt status refuses while another process holds the attempt lock, sends nothing, then succeeds after release",
+    "ATT-11",
+)
+def att_11_attempt_status_busy_lock_local(tc: Any) -> dict[str, Any]:
+    path = _start_untimed_cursor(tc)
+    raw = path.read_bytes()
+    state = _decrypt_cursor(tc, path)
+    lock_path = tc.config / LOCK_NAME
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = tc.run(_status_args(json_output=True))
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+    _assert_status_error(
+        tc,
+        busy,
+        "status-busy-lock",
+        classification=ASSERT_PARITY,
+        native_code="refused",
+        native_message=BUSY_LOCK_MESSAGE,
+        reference_message=BUSY_LOCK_MESSAGE,
+    )
+    if busy.requests:
+        raise AssertionError("status-busy-lock: contacted the fixture")
+    if path.read_bytes() != raw:
+        raise AssertionError("status-busy-lock: changed the cursor bytes")
+    if _decrypt_cursor(tc, path) != state:
+        raise AssertionError("status-busy-lock: changed the cursor state")
+
+    released = tc.run(_status_args(json_output=True))
+    released_tag = _assertion_label(tc, "status-after-lock-release", ASSERT_PARITY)
+    released_doc = _status_doc(tc, released, json_output=True, label=released_tag)
+    expected = {
+        "mode": "learner",
+        "status": "active",
+        "course_id": 10,
+        "quiz_id": 20,
+        "attempt_id": 30,
+        "page": 1,
+        "operation": None,
+        "timer": None,
+    }
+    if released_doc != expected:
+        raise AssertionError(f"{released_tag}: document mismatch: {released_doc!r}")
+    if released.requests:
+        raise AssertionError(f"{released_tag}: status contacted the fixture")
+    if path.read_bytes() != raw:
+        raise AssertionError(f"{released_tag}: status rewrote the cursor after lock release")
+    return {
+        "busy_error": BUSY_LOCK_MESSAGE,
+        "document": released_doc,
         "requests": 0,
         "cursor_preserved": True,
     }
@@ -421,6 +715,52 @@ def att_11_attempt_status_malformed_cursor_local(tc: Any) -> dict[str, Any]:
         raise AssertionError("status-malformed: changed the malformed cursor mode")
     return {
         "assertion_classification": classification,
+        "requests": 0,
+        "cursor_preserved": True,
+    }
+
+
+@case(
+    "ATT-11-attempt-status-no-key-source-local",
+    "attempt status refuses before auth or writes when no key source is configured, preserving the config tree",
+    "ATT-11",
+)
+def att_11_attempt_status_no_key_source_local(tc: Any) -> dict[str, Any]:
+    path = _start_untimed_cursor(tc)
+    sealed = path.read_bytes()
+    cfg = tc.root / "nokey-config"
+    cfg.mkdir(parents=True, mode=0o700)
+    cfg.chmod(0o700)
+    cursor_path = cfg / CURSOR_NAME
+    cursor_path.write_bytes(sealed)
+    cursor_path.chmod(0o600)
+    before_tree = tree_state(cfg)
+    result = tc.run(
+        _status_args(json_output=True),
+        passphrase=None,
+        extra_env=_config_env(tc, cfg),
+    )
+    _assert_status_error(
+        tc,
+        result,
+        "status-no-key",
+        classification=ASSERT_PARITY_MESSAGE_MAPPING,
+        native_code="storage",
+        native_message=NO_KEY_MESSAGE,
+        reference_message=REFERENCE_GENERIC_ERROR,
+    )
+    if result.requests:
+        raise AssertionError("status-no-key: contacted the fixture")
+    if cursor_path.read_bytes() != sealed:
+        raise AssertionError("status-no-key: changed the cursor bytes")
+    if tree_state(cfg) != before_tree:
+        raise AssertionError(
+            f"status-no-key: config tree changed: {tree_state(cfg)!r} != {before_tree!r}"
+        )
+    return {
+        "assertion_classification": ASSERT_PARITY_MESSAGE_MAPPING,
+        "outcome": "storage-refusal-before-lock",
+        "target_message_mapping": "native reports the missing key source; reference sanitizes to Command failed.",
         "requests": 0,
         "cursor_preserved": True,
     }
