@@ -10,6 +10,11 @@ const TOO_LONG_MESSAGE: str = "The feedback is longer than 65536 characters."
 const INVALID_UTF8_MESSAGE: str = "The feedback file is not valid UTF-8."
 const CANCEL_MESSAGE: str = "Feedback cancelled. Use --yes for non-interactive saving."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+const HOST: str = "lighthouse.manipal.edu"
+const VISIBILITY: str = "draft: not published, not visible to the learner, no score"
+const SAVE_DRAFT_OPERATION: str = "save-draft-feedback"
+const GET_TIMEOUT_MS: u64 = 30000
+const GET_MAX_RESPONSE_BYTES: u64 = 16777216
 
 priv struct FeedbackArgs {
     course_id: u64
@@ -36,6 +41,16 @@ priv enum FileOutcome {
 priv enum SessionLoad {
     Ok(lh.store.CookieSet)
     Failed
+}
+
+priv enum PreflightRead {
+    Loaded(std.json.Value)
+    Failed(str, str)
+}
+
+priv enum PreflightResult {
+    Done(bool)
+    Failed(str, str)
 }
 
 pub fn draft_help() -> str {
@@ -272,6 +287,423 @@ priv fn is_blank(text: str) -> bool {
     true
 }
 
+pub fn feedback_html(text: str) -> str {
+    let escaped = std.text.replace(text.clone(), "&", "&amp;")
+    escaped = std.text.replace(escaped, "<", "&lt;")
+    escaped = std.text.replace(escaped, ">", "&gt;")
+    escaped = std.text.replace(escaped, "\"", "&quot;")
+    escaped = std.text.replace(escaped, "'", "&#x27;")
+    escaped = std.text.replace(escaped, "\n", "<br />")
+    "<p>${escaped}</p>"
+}
+
+pub fn feedback_payload(text: str) -> std.json.Value {
+    let inner = obj()
+    inner.push("Text", strv(text.clone()))
+    inner.push("Html", strv(feedback_html(text.clone())))
+    let empty_items: buf<std.json.Value> = std.buf.new()
+    let payload = obj()
+    payload.push("Score", .Null)
+    payload.push("Feedback", inner.finish())
+    payload.push("RubricAssessments", .List { items: empty_items })
+    payload.push("IsGraded", boolv(false))
+    payload.push("GradedSymbol", .Null)
+    payload.finish()
+}
+
+priv fn ok_envelope(value: std.json.Value) -> str {
+    let doc = obj()
+    doc.push("ok", boolv(true))
+    doc.push("data", value)
+    std.json.encode(doc.finish())
+}
+
+priv fn dry_run_value(
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    replaces_draft: bool,
+    characters: u64,
+) -> std.json.Value {
+    let doc = obj()
+    doc.push("course_id", uintv(course_id))
+    doc.push("folder_id", uintv(folder_id))
+    doc.push("user_id", uintv(user_id))
+    doc.push("host", strv(HOST.clone()))
+    doc.push("dry_run", boolv(true))
+    doc.push("operation", strv(SAVE_DRAFT_OPERATION.clone()))
+    doc.push("visibility", strv(VISIBILITY.clone()))
+    doc.push("replaces_draft", boolv(replaces_draft))
+    doc.push("feedback_characters", uintv(characters))
+    doc.finish()
+}
+
+priv fn field_value(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn field_or_null(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn feedback_list_problem(feedback: std.json.Value, key: str) -> Option<str> {
+    let list_value = match field_value(feedback.clone(), key.clone()) {
+        .Some(value) => value,
+        .None => return .Some("The existing feedback has an unexpected shape. Nothing was sent.".clone()),
+    }
+    if !list_value.is_array() {
+        return .Some("The existing feedback has an unexpected shape. Nothing was sent.".clone())
+    }
+    if list_value.len() != 0 {
+        return .Some(
+            "The existing draft has rubric assessments or attachments, which a comment-only save could clear. Nothing was sent.".clone(),
+        )
+    }
+    .None
+}
+
+priv fn strict_json_u64(value: std.json.Value) -> Option<u64> {
+    if value.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if value.as_i64() is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn parse_json_status(value: std.json.Value) -> Option<u64> {
+    if value.as_u64() is .Some(n) {
+        if n <= 3 {
+            return .Some(n)
+        }
+        return .None
+    }
+    if value.as_i64() is .Some(n) {
+        if n >= 0 && n <= 3 {
+            return .Some(n.to_u64())
+        }
+        return .None
+    }
+    if value.as_str() is .Some(text) {
+        if text == "0" {
+            return .Some(0)
+        }
+        if text == "1" {
+            return .Some(1)
+        }
+        if text == "2" {
+            return .Some(2)
+        }
+        if text == "3" {
+            return .Some(3)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn refused(message: str) -> PreflightResult {
+    .Failed("refused".clone(), message.clone())
+}
+
+priv fn decode_json_body(body: Vec<u8>) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.decode_value_bytes(body, 32)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn preflight_read(
+    cfg: lh.transport.Config,
+    cookie: str,
+    path: str,
+) -> PreflightRead needs { lh.native.Native } {
+    let response = lh.transport.http_get(
+        lh.transport.clone_config(cfg.clone()),
+        lh.transport.lighthouse_origin(),
+        path.clone(),
+        cookie.clone(),
+        GET_TIMEOUT_MS,
+        GET_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(err) => .Failed("network".clone(), lh.transport.failure_message(err).clone()),
+        .Ok(resp) => {
+            if resp.status == 401 {
+                return .Failed("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone())
+            }
+            if resp.status == 403 {
+                return .Failed(
+                    "refused".clone(),
+                    "Brightspace refused reading this assignment or user's submissions (HTTP 403); your account cannot assess this assignment. Nothing was sent.".clone(),
+                )
+            }
+            if resp.status == 404 {
+                return .Failed(
+                    "refused".clone(),
+                    "No such course, assignment or user submission (HTTP 404). Nothing was sent.".clone(),
+                )
+            }
+            if resp.status < 200 || resp.status >= 300 {
+                return .Failed("network".clone(), "Command failed.".clone())
+            }
+            match decode_json_body(resp.body) {
+                .Some(value) => .Loaded(value),
+                .None => .Failed(
+                    "refused".clone(),
+                    "Brightspace returned an unreadable record. Nothing was sent.".clone(),
+                ),
+            }
+        }
+    }
+}
+
+priv fn check_submission_target(
+    data: std.json.Value,
+    user_id: u64,
+    replace_draft: bool,
+) -> PreflightResult {
+    let block = if data.is_object() {
+        data.clone()
+    } else if data.is_array() {
+        if data.len() != 1 {
+            return refused(
+                "Brightspace did not return exactly one submission record for this user. Nothing was sent.",
+            )
+        }
+        match data.at_view(0) {
+            .Some(item) => item.to_owned(),
+            .None => return refused(
+                "Brightspace did not return exactly one submission record for this user. Nothing was sent.",
+            ),
+        }
+    } else {
+        return refused(
+            "Brightspace did not return exactly one submission record for this user. Nothing was sent.",
+        )
+    }
+    if !block.is_object() {
+        return refused(
+            "Brightspace did not return exactly one submission record for this user. Nothing was sent.",
+        )
+    }
+    let entity = match field_value(block.clone(), "Entity") {
+        .Some(value) => value,
+        .None => return refused("The submission record has no entity. Nothing was sent."),
+    }
+    if !entity.is_object() {
+        return refused("The submission record has no entity. Nothing was sent.")
+    }
+    let entity_type = match field_value(entity.clone(), "EntityType") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => return refused(
+                "This is not an individual submission; group feedback is not supported. Nothing was sent.",
+            ),
+        },
+        .None => return refused(
+            "This is not an individual submission; group feedback is not supported. Nothing was sent.",
+        ),
+    }
+    if std.text.lower(entity_type.clone()) != "user" {
+        return refused(
+            "This is not an individual submission; group feedback is not supported. Nothing was sent.",
+        )
+    }
+    let entity_id = match field_value(entity.clone(), "EntityId") {
+        .Some(value) => match strict_json_u64(value.clone()) {
+            .Some(number) => number,
+            .None => return refused("The submission record belongs to a different user. Nothing was sent."),
+        },
+        .None => return refused("The submission record belongs to a different user. Nothing was sent."),
+    }
+    if entity_id != user_id {
+        return refused("The submission record belongs to a different user. Nothing was sent.")
+    }
+    let has_submissions = match field_value(block.clone(), "Submissions") {
+        .Some(value) => value.is_array() && value.len() > 0,
+        .None => false,
+    }
+    if !has_submissions {
+        return refused("This user has no submission in this assignment. Nothing was sent.")
+    }
+    let status = match field_value(block.clone(), "Status") {
+        .Some(value) => match parse_json_status(value.clone()) {
+            .Some(number) => number,
+            .None => return refused("The submission record has no readable status. Nothing was sent."),
+        },
+        .None => return refused("The submission record has no readable status. Nothing was sent."),
+    }
+    if status == 3 {
+        return refused(
+            "Feedback for this submission is already published; it is never turned back into a draft. Nothing was sent.",
+        )
+    }
+    if status == 0 {
+        return refused("This user has no submission in this assignment. Nothing was sent.")
+    }
+    let feedback = match field_value(block.clone(), "Feedback") {
+        .Some(value) => value,
+        .None => return refused("The submission record is incomplete. Nothing was sent."),
+    }
+    let existing_unreadable = false
+    let existing_text = ""
+    if feedback.is_null() {
+        if status == 2 {
+            return refused(
+                "The submission is marked as having draft feedback, but none was returned. Nothing was sent.",
+            )
+        }
+    } else if !feedback.is_object() {
+        return refused("The existing feedback is incomplete or has an unexpected shape. Nothing was sent.")
+    } else {
+        if field_value(feedback.clone(), "Score") is .None ||
+            field_value(feedback.clone(), "Feedback") is .None ||
+            field_value(feedback.clone(), "RubricAssessments") is .None ||
+            field_value(feedback.clone(), "IsGraded") is .None ||
+            field_value(feedback.clone(), "Files") is .None ||
+            field_value(feedback.clone(), "Links") is .None ||
+            field_value(feedback.clone(), "GradedSymbol") is .None {
+            return refused("The existing feedback is incomplete or has an unexpected shape. Nothing was sent.")
+        }
+        let graded = match field_value(feedback.clone(), "IsGraded") {
+            .Some(value) => match value.as_bool() {
+                .Some(flag) => flag,
+                .None => return refused("The existing feedback's draft state could not be read. Nothing was sent."),
+            },
+            .None => return refused("The existing feedback's draft state could not be read. Nothing was sent."),
+        }
+        if graded {
+            return refused(
+                "Feedback for this submission is already published; it is never turned back into a draft. Nothing was sent.",
+            )
+        }
+        let score = field_or_null(feedback.clone(), "Score")
+        let symbol = field_or_null(feedback.clone(), "GradedSymbol")
+        if !score.is_null() || !symbol.is_null() {
+            return refused(
+                "The existing draft has a score, which a comment-only save could clear. Nothing was sent.",
+            )
+        }
+        match feedback_list_problem(feedback.clone(), "RubricAssessments".clone()) {
+            .Some(message) => return refused(message),
+            .None => (),
+        }
+        match feedback_list_problem(feedback.clone(), "Files".clone()) {
+            .Some(message) => return refused(message),
+            .None => (),
+        }
+        match feedback_list_problem(feedback.clone(), "Links".clone()) {
+            .Some(message) => return refused(message),
+            .None => (),
+        }
+        let rich = match field_value(feedback.clone(), "Feedback") {
+            .Some(value) => value,
+            .None => return refused("The existing feedback has an unexpected shape. Nothing was sent."),
+        }
+        if rich.is_null() {
+            existing_unreadable = true
+        } else if !rich.is_object() {
+            return refused("The existing feedback has an unexpected shape. Nothing was sent.")
+        } else {
+            let any_str = false
+            let text_part = ""
+            let html_part = ""
+            match field_value(rich.clone(), "Text") {
+                .Some(value) => {
+                    if value.is_null() {
+                    } else if value.as_str() is .Some(text) {
+                        any_str = true
+                        text_part = text.clone()
+                    } else {
+                        return refused("The existing feedback has an unexpected shape. Nothing was sent.")
+                    }
+                },
+                .None => (),
+            }
+            match field_value(rich.clone(), "Html") {
+                .Some(value) => {
+                    if value.is_null() {
+                    } else if value.as_str() is .Some(text) {
+                        any_str = true
+                        html_part = text.clone()
+                    } else {
+                        return refused("The existing feedback has an unexpected shape. Nothing was sent.")
+                    }
+                },
+                .None => (),
+            }
+            if any_str {
+                if !is_blank(text_part.clone()) {
+                    existing_text = text_part
+                } else {
+                    existing_text = html_part
+                }
+            } else {
+                existing_unreadable = true
+            }
+        }
+    }
+    let replaces = existing_unreadable || !is_blank(existing_text.clone())
+    if replaces && !replace_draft {
+        if existing_unreadable {
+            return refused(
+                "This submission already has draft feedback whose comment could not be read. Pass --replace-draft to replace it. Nothing was sent.",
+            )
+        }
+        return refused(
+            "This submission already has a draft comment. Pass --replace-draft to replace it. Nothing was sent.",
+        )
+    }
+    .Done(replaces)
+}
+
+priv fn preflight(
+    cfg: lh.transport.Config,
+    cookie: str,
+    course_id: u64,
+    folder_id: u64,
+    user_id: u64,
+    replace_draft: bool,
+) -> PreflightResult needs { lh.native.Native } {
+    let folder_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
+    let folder = match preflight_read(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        folder_path.clone(),
+    ) {
+        .Loaded(value) => value,
+        .Failed(code, message) => return .Failed(code, message),
+    }
+    if !folder.is_object() {
+        return refused("Brightspace returned an unreadable assignment. Nothing was sent.")
+    }
+    if field_value(folder.clone(), "GroupTypeId") is .Some(group_value) {
+        if !group_value.is_null() {
+            return refused("This is a group assignment; group feedback is not supported. Nothing was sent.")
+        }
+    }
+    let submissions = match preflight_read(
+        lh.transport.clone_config(cfg.clone()),
+        cookie.clone(),
+        "${folder_path}/submissions/user/${user_id}",
+    ) {
+        .Loaded(value) => value,
+        .Failed(code, message) => return .Failed(code, message),
+    }
+    check_submission_target(submissions, user_id, replace_draft)
+}
+
 priv fn validate_text(raw: std.bytes.Bytes) -> FileOutcome {
     let text_opt: Option<str> = if raw.len() >= 3 && raw.byte(0) == 0xEF &&
         raw.byte(1) == 0xBB && raw.byte(2) == 0xBF {
@@ -385,7 +817,7 @@ priv fn load_session_for_feedback(dry_run: bool) -> SessionLoad needs {
     }
 }
 
-pub fn run(args: Vec<str>, _cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Env,
@@ -400,7 +832,7 @@ pub fn run(args: Vec<str>, _cfg: lh.transport.Config) -> u8 needs {
         .Usage => return usage_failure(args),
         .Ok(value) => value,
     }
-    let _text = match read_feedback_file(parsed.file_path.clone()) {
+    let text = match read_feedback_file(parsed.file_path.clone()) {
         .Ok(value) => value,
         .Err(message) => {
             let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
@@ -411,8 +843,7 @@ pub fn run(args: Vec<str>, _cfg: lh.transport.Config) -> u8 needs {
         let details = cancelled_details()
         return feedback_failure("cancelled", CANCEL_MESSAGE.clone(), parsed.json_output, details)
     }
-    let session = load_session_for_feedback(parsed.dry_run)
-    match session {
+    let cookies = match load_session_for_feedback(parsed.dry_run) {
         .Failed => {
             let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
             return feedback_failure(
@@ -422,9 +853,41 @@ pub fn run(args: Vec<str>, _cfg: lh.transport.Config) -> u8 needs {
                 details,
             )
         },
-        .Ok(_) => (),
+        .Ok(value) => value,
     }
-    // Preflight, confirmation, save and readback are delivered by later feedback rows.
-    let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
-    feedback_failure("storage", "Command failed.".clone(), parsed.json_output, details)
+    if !parsed.dry_run {
+        // Confirmation, re-preflight, save and readback are delivered by later feedback rows.
+        let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+        return feedback_failure("storage", "Command failed.".clone(), parsed.json_output, details)
+    }
+    let cookie = lh.store.cookie_header(cookies)
+    let replaces_draft = match preflight(
+        lh.transport.clone_config(cfg.clone()),
+        cookie,
+        parsed.course_id,
+        parsed.folder_id,
+        parsed.user_id,
+        parsed.replace_draft,
+    ) {
+        .Done(value) => value,
+        .Failed(code, message) => {
+            let details = feedback_details(parsed.course_id, parsed.folder_id, parsed.user_id)
+            return feedback_failure(code, message, parsed.json_output, details)
+        },
+    }
+    let _payload = feedback_payload(text.clone())
+    let characters = std.text.char_count(text.clone())
+    let value = dry_run_value(
+        parsed.course_id,
+        parsed.folder_id,
+        parsed.user_id,
+        replaces_draft,
+        characters,
+    )
+    if parsed.json_output {
+        emit_out("${ok_envelope(value)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
 }

@@ -4270,3 +4270,216 @@ def fb_01_assignment_feedback_file_validation(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("FB-01 failed: " + " | ".join(failures))
     return {"scenarios": counter}
+
+
+# ---------------------------------------------------------------------------
+# FB-02 — draft feedback payload secrecy and dry-run projection
+# ---------------------------------------------------------------------------
+
+FB02_COURSE = 12
+FB02_FOLDER = 34
+FB02_USER = 56
+FB02_COMMENT = 'Synthetic FB02_COMMENT_CANARY <b>"x" & y\'</b>\nLine two. Café'
+FB02_VISIBILITY = "draft: not published, not visible to the learner, no score"
+FB02_ROOT = "/d2l/api/le/1.93"
+
+
+@case(
+    "FB-02-assignment-feedback-payload-secrecy-dry-run",
+    "draft feedback dry-run projection, replaces-draft state, character count and comment secrecy without saving",
+    "FB-02",
+)
+def fb_02_assignment_feedback_payload_secrecy_dry_run(tc: Any) -> dict[str, Any]:
+    _, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+    files = tc.root / "fb02-files"
+    files.mkdir(mode=0o700, exist_ok=True)
+    files.chmod(0o700)
+    comment = files / "comment.txt"
+    comment.write_bytes(FB02_COMMENT.encode("utf-8"))
+    comment.chmod(0o600)
+    max_comment = files / "max-comment.txt"
+    max_comment.write_bytes(("é" * 65536).encode("utf-8"))
+    max_comment.chmod(0o600)
+    folder_path = f"{FB02_ROOT}/{FB02_COURSE}/dropbox/folders/{FB02_FOLDER}"
+    submissions_path = f"{folder_path}/submissions/user/{FB02_USER}"
+    counter = 0
+
+    def _base() -> list[str]:
+        if tc.is_native:
+            return ["instructor", "assignment", "feedback", "draft"]
+        return ["instructor", "assignment-feedback"]
+
+    def _install_target(existing: bool) -> None:
+        folder = {"Id": FB02_FOLDER, "Name": "Synthetic assignment", "GroupTypeId": None}
+        entity = {
+            "Entity": {
+                "EntityId": FB02_USER,
+                "EntityType": "User",
+                "DisplayName": "Synthetic Learner",
+            },
+            "Status": 2 if existing else 1,
+            "Feedback": None,
+            "Submissions": [
+                {
+                    "Id": 901,
+                    "SubmittedBy": {"Id": str(FB02_USER), "DisplayName": "Synthetic Learner"},
+                    "Files": [],
+                }
+            ],
+        }
+        if existing:
+            entity["Feedback"] = {
+                "Score": None,
+                "Feedback": {"Text": "Old draft comment", "Html": None},
+                "RubricAssessments": [],
+                "IsGraded": False,
+                "Files": [],
+                "Links": [],
+                "GradedSymbol": None,
+            }
+        install_routes(
+            tc,
+            {
+                ("GET", folder_path): lambda _request: json_reply(folder),
+                ("GET", submissions_path): lambda _request: json_reply([entity]),
+            },
+        )
+
+    def _assert_no_leak(result: Any, label: str) -> None:
+        assert_no_secrets_in_result(result, secrets, label)
+        output = result.stdout + result.stderr
+        for marker in (
+            "FB02_COMMENT_CANARY",
+            "Synthetic",
+            "Line two.",
+            "Café",
+            "<b>",
+            "&lt;b&gt;",
+            "&quot;x&quot;",
+            "<br />",
+            str(comment),
+            str(max_comment),
+        ):
+            if marker in output:
+                raise AssertionError(f"{label}: output leaked {marker!r}: {output[:400]!r}")
+
+    def _assert_requests(result: Any, label: str) -> None:
+        seen = [(request.method, request.path) for request in result.requests]
+        expected = [("GET", folder_path), ("GET", submissions_path)]
+        if seen != expected:
+            raise AssertionError(f"{label}: unexpected fixture requests: {seen!r} != {expected!r}")
+
+    def _expected(replaces_draft: bool, characters: int = len(FB02_COMMENT)) -> dict[str, Any]:
+        return {
+            "course_id": FB02_COURSE,
+            "folder_id": FB02_FOLDER,
+            "user_id": FB02_USER,
+            "host": "lighthouse.manipal.edu",
+            "dry_run": True,
+            "operation": "save-draft-feedback",
+            "visibility": FB02_VISIBILITY,
+            "replaces_draft": replaces_draft,
+            "feedback_characters": characters,
+        }
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _run(
+        tag: str,
+        *,
+        existing: bool,
+        file_path: Any,
+        dry_run: bool = True,
+        replace_draft: bool = False,
+        yes: bool = False,
+        json_mode: bool = True,
+    ) -> Any:
+        nonlocal counter
+        counter += 1
+        _install_target(existing)
+        argv = [*_base(), str(FB02_COURSE), str(FB02_FOLDER), str(FB02_USER), "--file", str(file_path)]
+        if replace_draft:
+            argv.append("--replace-draft")
+        if yes:
+            argv.append("--yes")
+        if dry_run:
+            argv.append("--dry-run")
+        if json_mode:
+            argv.append("--json")
+        result = tc.run(argv)
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{tag}: config tree changed")
+        return result
+
+    def _assert_success(result: Any, label: str, expected: dict[str, Any], style: str) -> None:
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(f"{label}: expected empty stderr, got {result.stderr[:400]!r}")
+        if style == "json":
+            data = parse_success(tc, result, label)
+        else:
+            try:
+                data = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                raise AssertionError(
+                    f"{label}: human dry-run is not JSON: {exc}: {result.stdout[:400]!r}"
+                ) from None
+        if data != expected:
+            raise AssertionError(f"{label}: dry-run document mismatch: {data!r} != {expected!r}")
+        _assert_requests(result, label)
+        _assert_no_leak(result, label)
+
+    def _fresh_json() -> None:
+        label = "fresh-target-json"
+        result = _run("fresh-json", existing=False, file_path=comment)
+        _assert_success(result, label, _expected(False), "json")
+
+    def _fresh_human() -> None:
+        label = "fresh-target-human"
+        result = _run("fresh-human", existing=False, file_path=comment, json_mode=False)
+        _assert_success(result, label, _expected(False), "human")
+
+    def _fresh_replace_yes_json() -> None:
+        label = "fresh-target-replace-yes-json"
+        result = _run(
+            "fresh-replace-yes-json",
+            existing=False,
+            file_path=comment,
+            replace_draft=True,
+            yes=True,
+        )
+        _assert_success(result, label, _expected(False), "json")
+
+    def _existing_replace_json() -> None:
+        label = "existing-draft-replace-json"
+        result = _run(
+            "existing-replace-json",
+            existing=True,
+            file_path=comment,
+            replace_draft=True,
+        )
+        _assert_success(result, label, _expected(True), "json")
+
+    def _max_length_json() -> None:
+        label = "max-length-json"
+        result = _run("max-length-json", existing=False, file_path=max_comment)
+        _assert_success(result, label, _expected(False, 65536), "json")
+
+    _check("fresh-json", _fresh_json)
+    _check("fresh-human", _fresh_human)
+    _check("fresh-replace-yes-json", _fresh_replace_yes_json)
+    _check("existing-replace-json", _existing_replace_json)
+    _check("max-length-json", _max_length_json)
+
+    assert_no_secrets_in_config(tc, secrets)
+    if tree_state(tc.config) != config_before:
+        failures.append("final: config tree changed")
+    if failures:
+        raise AssertionError("FB-02 failed: " + " | ".join(failures))
+    return {"scenarios": counter}
