@@ -1,6 +1,16 @@
 namespace lh.html_entities
 
 // Generated from Python 3.12 html.entities.html5 semicolon-terminated names.
+// Python's Lib/html/entities.py states the data comes from the WHATWG HTML
+// named character reference tables; see blood/THIRD_PARTY_NOTICES.md for the
+// full attribution, copyright notice and PSF License Version 2 text.
+// Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010,
+// 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023
+// Python Software Foundation; All Rights Reserved.
+// Changes: mapping entries are grouped by first character and rewritten as
+// static Blood lookup tables; no Python code is executed at runtime.
+// Reproduce from the repository root with:
+//   python3 blood/tools/generate_html_entities.py
 // Each table starts and ends with '~' and stores name=codepoint[,codepoint] records.
 const ENTITY_TABLE_UPPER_A: str = "~AElig=198~AMP=38~Aacute=193~Abreve=258~Acirc=194~Acy=1040~Afr=120068~Agrave=192~Alpha=913~Amacr=256~And=10835~Aogon=260~Aopf=120120~ApplyFunction=8289~Aring=197~Ascr=119964~Assign=8788~Atilde=195~Auml=196~"
 const ENTITY_TABLE_UPPER_B: str = "~Backslash=8726~Barv=10983~Barwed=8966~Bcy=1041~Because=8757~Bernoullis=8492~Beta=914~Bfr=120069~Bopf=120121~Breve=728~Bscr=8492~Bumpeq=8782~"

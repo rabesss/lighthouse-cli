@@ -597,7 +597,12 @@ no-replay behavior are unchanged. Added `SUB-05-large-file-upload`
 with exact multipart bytes, exact Content-Length, one POST, no stderr,
 projected JSON file size, and native opt-in refusal before network. Full write
 differential 29/29 reference and 29/29 native (submission subset 17/17,
-150/158 assertions); download/sync differential 21/21 both targets rechecked
+150 reference / 158 native observation checks, not failed assertions:
+`SUB-07` returns 2 reference and 10 native checks because only native runs the
+6 loopback-route isolation tamper checks and 2 assignment-help alias checks;
+the full 29-case suite sums to 154 reference / 162 native observation checks
+including `CREATE-02` with 4 checks both sides); download/sync differential
+21/21 both targets rechecked
 after the shared C HTTP helper extraction. Fixture sha256
 `5ccc30796e1c86b8f2d0f6a68fe714774fb48c3433629a5b61eddfac3f8dffa0`; coverage
 remains 100 done / 59 not started / 159. Residual limits: response buffers for
@@ -668,5 +673,55 @@ remains 100 done / 59 not started / 159. Residual feedback limits remain: the
 internal change fingerprint is an equality token rather than Python
 `json.dumps(..., sort_keys=True)` sha256, the display HTML unescape subset
 stays small by design, no dedicated TTY case exercises U+001C in confirmation
-answers, and CSRF 429/Retry-After/BodyTooLarge/401/403 login-redirect and
+answers (later resolved in the feedback confirmation and entity provenance
+checkpoint), and CSRF 429/Retry-After/BodyTooLarge/401/403 login-redirect and
 unattended session renewal remain out of scope without new auth tests.
+
+## Feedback confirmation and entity provenance checkpoint
+
+Closed the remaining synthetic-TTY confirmation and HTML5 entity attribution
+gaps. Added four FB-05 scenarios on a real synthetic PTY whose slave clears
+only `ISIG` in the test harness so control characters are delivered rather
+than read as terminal signals: `tty-accept-control-whitespace-y-json`,
+`tty-accept-control-whitespace-yes-json`,
+`tty-decline-control-whitespace-n-json`, and
+`tty-decline-control-whitespace-no-json` send U+001C..U+001F in forward and
+reverse order around `Y`, `YeS`, `N`, and `No`. Both targets pass: accepts
+make exactly one CSRF POST and read back the saved comment with the existing
+success JSON; declines make zero POSTs and match the target's cancellation
+JSON. Both keep stdout to the single Click/native prompt space plus one
+compact JSON document, emit exactly one `question [y/N]:` at the start of
+stderr with no control bytes in either stream, never emit `Error: invalid
+input`, and do not replay. FB-05 now has 42 scenarios;
+`FB-04-assignment-feedback-confirmation-repreflight` and
+`FB-06-assignment-feedback-safety-help-contract` were rechecked pass on
+fixture sha256
+`f08a7e4053697cae3336dd2866b02733341094054994de088cc6796ea2ecef98`, JSON
+`/tmp/lh-fb-05-control-tty.json`. Coverage remains 100 done / 59 not started /
+159.
+
+Added `blood/THIRD_PARTY_NOTICES.md` with the PSF License Version 2 text
+matching Python 3.12 `LICENSE.txt`, the required Python Software Foundation
+copyright notice through 2023, change summary, source note that Python's
+`Lib/html/entities.py` generated `html5` from WHATWG named-character tables,
+and reproducible generation commands. `blood/tools/generate_html_entities.py`
+regenerates `blood/lh/html_entities.blood` from CPython 3.12
+`html.entities.html5` semicolon-terminated names and `--check` verifies the
+table; the generated module header now carries the attribution and command.
+No lookup behavior changed (2,125 entries, 52 tables, 93 two-codepoint
+replacements).
+
+Submission documentation now states that the submission-subset `150/158`
+figure is the per-target sum of each case's `observation.checks`, not failed
+assertions: `SUB-07` returns 2 reference checks and 10 native checks because
+only native runs the 6 loopback-route isolation tamper checks and 2
+assignment-help alias checks; the full 29-case write suite sums to 154
+reference / 162 native observation checks (with `CREATE-02` returning 4 checks
+on both sides). The developer resume publisher template no longer claims DL
+and SYNC rows are still not started.
+
+Residual feedback limits remain: the internal change fingerprint is an
+equality token rather than Python `json.dumps(..., sort_keys=True)` sha256, the
+display HTML unescape subset stays small by design, and CSRF
+429/Retry-After/BodyTooLarge/401/403 login-redirect and unattended session
+renewal remain out of scope without new auth tests.

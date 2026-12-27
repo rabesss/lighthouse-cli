@@ -17,6 +17,7 @@ import re
 import select
 import subprocess
 import sys
+import termios
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -552,11 +553,18 @@ def run_scripted_tty(
     passphrase: str | None = DEFAULT_PASSPHRASE,
     extra_env: dict[str, str | None] | None = None,
     timeout: float = 30.0,
+    literal_control_chars: bool = False,
 ) -> Result:
     """Run the CLI with a real PTY as stdin and pipes for stdout/stderr."""
     env = tc.build_env(passphrase=passphrase, extra_env=extra_env)
     argv = tc.command(args)
     master_fd, slave_fd = pty.openpty()
+    if literal_control_chars:
+        # Keep the cooked PTY but stop ^\\ (VQUIT) from signalling the child
+        # so C0 control-whitespace reaches the CLI as literal input bytes.
+        attrs = termios.tcgetattr(slave_fd)
+        attrs[3] &= ~termios.ISIG
+        termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
     mark = tc.fixture.state.snapshot()
     started = time.monotonic()
     proc = subprocess.Popen(

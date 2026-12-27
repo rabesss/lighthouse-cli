@@ -5825,6 +5825,7 @@ FB05_SUBMISSIONS_PATH = f"{FB05_FOLDER_PATH}/submissions/user/{FB05_USER}"
 FB05_FEEDBACK_PATH = f"{FB05_FOLDER_PATH}/feedback/user/{FB05_USER}"
 FB05_HIDDEN = "FB05_HIDDEN_RESPONSE_NEVER_PRINT"
 FB05_EMPTY = "The feedback file is empty."
+FB05_PROMPT_CANCELLED = "Feedback cancelled."
 FB05_WRITE_UNKNOWN = "Write outcome unknown. Inspect the assessment before retrying."
 FB05_UNVERIFIED = (
     "Feedback outcome unknown: it may have been saved, but it could not be verified as a draft. "
@@ -6170,6 +6171,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         readback_reply: Any = None,
         actions: list[Any] | tuple[Any, ...] = (),
         mute: bool = False,
+        literal_control_chars: bool = False,
     ) -> Any:
         nonlocal counter
         counter += 1
@@ -6189,15 +6191,34 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         argv = _argv(replace_draft=replace_draft, yes=yes, json_mode=json_mode)
         if mute:
             with mute_fixture_errors(tc.fixture):
-                result = run_scripted_tty(tc, argv, actions=list(actions), timeout=15.0)
+                result = run_scripted_tty(
+                    tc,
+                    argv,
+                    actions=list(actions),
+                    timeout=15.0,
+                    literal_control_chars=literal_control_chars,
+                )
                 # The synthetic POST handler may still be replying after a reference interrupt.
                 time.sleep(0.4)
         else:
-            result = run_scripted_tty(tc, argv, actions=list(actions), timeout=15.0)
+            result = run_scripted_tty(
+                tc,
+                argv,
+                actions=list(actions),
+                timeout=15.0,
+                literal_control_chars=literal_control_chars,
+            )
         if tree_state(tc.config) != config_before:
             raise AssertionError(f"{label}: config tree changed")
         _no_leak(result, label)
         return result
+
+    def _question() -> str:
+        return (
+            "Save DRAFT feedback (not published, not visible to the learner, no score) "
+            f"for user {FB05_USER} in assignment {FB05_FOLDER}, course {FB05_COURSE} on "
+            f"{FB05_HOST}?"
+        )
 
     def _expected_success(
         replaces_draft: bool,
@@ -6231,11 +6252,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
                 raise AssertionError(
                     f"{label}: expected Click's prompt space on stdout: {result.stdout[:200]!r}"
                 )
-            prompt = (
-                "Save DRAFT feedback (not published, not visible to the learner, no score) "
-                f"for user {FB05_USER} in assignment {FB05_FOLDER}, course {FB05_COURSE} on "
-                f"{FB05_HOST}?"
-            )
+            prompt = _question()
             if prompt not in result.stderr:
                 raise AssertionError(f"{label}: missing prompt in stderr: {result.stderr[:400]!r}")
         elif result.stderr != "":
@@ -6252,6 +6269,102 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         expected = _expected_success(replaces_draft, comment_text=comment_text)
         if data != expected:
             raise AssertionError(f"{label}: success document mismatch: {data!r} != {expected!r}")
+
+    def _assert_interactive_json_clean(
+        result: Any,
+        label: str,
+        question: str,
+        *,
+        accepted: bool,
+    ) -> None:
+        if not result.stdout.startswith(" {"):
+            raise AssertionError(
+                f"{label}: expected exactly one prompt space followed by a JSON object, "
+                f"got {result.stdout[:300]!r}"
+            )
+        if any(ch in result.stdout for ch in "\x1c\x1d\x1e\x1f"):
+            raise AssertionError(
+                f"{label}: control whitespace leaked into stdout: {result.stdout[:300]!r}"
+            )
+        if question in result.stdout or "[y/N]" in result.stdout:
+            raise AssertionError(
+                f"{label}: prompt leaked into stdout: {result.stdout[:300]!r}"
+            )
+        prefix = f"{question} [y/N]:"
+        if not result.stderr.startswith(prefix):
+            raise AssertionError(
+                f"{label}: missing interactive prompt at stderr start: {result.stderr[:400]!r}"
+            )
+        if result.stderr.count("[y/N]:") != 1:
+            raise AssertionError(
+                f"{label}: expected exactly one prompt, got: {result.stderr[:500]!r}"
+            )
+        if "Error: invalid input" in result.stderr:
+            raise AssertionError(
+                f"{label}: control-whitespace answer was rejected: {result.stderr[:500]!r}"
+            )
+        if any(ch in result.stderr for ch in "\x1c\x1d\x1e\x1f"):
+            raise AssertionError(
+                f"{label}: control whitespace leaked into stderr: {result.stderr[:500]!r}"
+            )
+        tail = result.stderr[len(prefix):]
+        if tail.startswith(" "):
+            tail = tail[1:]
+        expected_tail = "" if accepted else f"{FB05_PROMPT_CANCELLED}\n"
+        if tail != expected_tail:
+            raise AssertionError(
+                f"{label}: unexpected stderr tail: {tail!r} != {expected_tail!r}"
+            )
+
+    def _assert_tty_control_cancel(result: Any, label: str) -> None:
+        expect_exit(result, 1, label)
+        doc = parse_json_document(result.stdout)
+        if tc.is_native:
+            expected: dict[str, Any] = {
+                "ok": False,
+                "error": {"code": "cancelled", "message": FB05_PROMPT_CANCELLED},
+                "details": {"cancelled": True},
+            }
+        else:
+            expected = {"cancelled": True}
+        if doc != expected:
+            raise AssertionError(
+                f"{label}: cancellation document mismatch: {doc!r} != {expected!r}"
+            )
+
+    def _tty_control_whitespace(label: str, answer: str, *, accepted: bool) -> None:
+        question = _question()
+        controls = "\x1c\x1d\x1e\x1f"
+        payload = f"{controls}{answer}{controls[::-1]}\n"
+        result = _run_tty(
+            label,
+            actions=[TtyAction("Save DRAFT feedback", payload, stream="stderr")],
+            literal_control_chars=True,
+        )
+        if accepted:
+            _assert_success(result, label, False, interactive=True)
+            _assert_post(result, label)
+            _assert_paths(
+                result,
+                label,
+                [*FB05_INTERACTIVE_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+            )
+        else:
+            _assert_tty_control_cancel(result, label)
+            _assert_paths(
+                result,
+                label,
+                [
+                    ("GET", CSRF_HOME),
+                    ("GET", FB05_FOLDER_PATH),
+                    ("GET", FB05_SUBMISSIONS_PATH),
+                ],
+            )
+            if any(request.method == "POST" for request in result.requests):
+                raise AssertionError(
+                    f"{label}: declined control-whitespace answer sent a POST"
+                )
+        _assert_interactive_json_clean(result, label, question, accepted=accepted)
 
     def _assert_outcome_failure(
         result: Any,
@@ -6624,6 +6737,30 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     _check("yes-success-human", _yes_success_human)
     _check("tty-accept-success-json", _tty_accept_success_json)
     _check("tty-accept-success-human", _tty_accept_success_human)
+    _check(
+        "tty-accept-control-whitespace-y-json",
+        lambda: _tty_control_whitespace(
+            "tty-accept-control-whitespace-y-json", "Y", accepted=True
+        ),
+    )
+    _check(
+        "tty-accept-control-whitespace-yes-json",
+        lambda: _tty_control_whitespace(
+            "tty-accept-control-whitespace-yes-json", "YeS", accepted=True
+        ),
+    )
+    _check(
+        "tty-decline-control-whitespace-n-json",
+        lambda: _tty_control_whitespace(
+            "tty-decline-control-whitespace-n-json", "N", accepted=False
+        ),
+    )
+    _check(
+        "tty-decline-control-whitespace-no-json",
+        lambda: _tty_control_whitespace(
+            "tty-decline-control-whitespace-no-json", "No", accepted=False
+        ),
+    )
     _check("yes-success-replace-draft", _yes_success_replace_draft)
     _check("yes-success-html-reformat-only", _yes_success_html_reformat_only)
     _check("yes-success-all-html5-named-entities", _yes_success_all_html5_named_entities)
