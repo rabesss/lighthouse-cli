@@ -854,6 +854,73 @@ def att_02_attempt_start_session_expired_after_identity(tc: Any) -> dict[str, An
     }
 
 
+@case(
+    "ATT-02-attempt-start-malformed-process",
+    "a malformed start process response leaves the sealed no-ID uncertain intent and does not replay the POST",
+    "ATT-02",
+)
+def att_02_attempt_start_malformed_process(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    observed_process: dict[str, Any] = {}
+
+    def _process(_request: Any) -> Reply:
+        _observe_at_post(tc, observed_process)
+        return text_reply(
+            "<html><body>not a start process</body></html>",
+            content_type="text/html; charset=utf-8",
+        )
+
+    paths = _install_flow(tc, _summary_page(), overrides={"process": _process})
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "malformed-process", ASSERT_PARITY)
+    _assert_start_error(
+        tc,
+        result,
+        "malformed-process",
+        classification=ASSERT_PARITY,
+        native_code="unknown_outcome",
+        native_message=START_UNKNOWN_MESSAGE,
+        reference_message=START_UNKNOWN_MESSAGE,
+    )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if sum(1 for request in result.requests if request.method == "POST") != 1:
+        raise AssertionError(f"{tagged}: start POST was replayed after malformed process")
+    _assert_cursor_sealed(
+        observed_process.get("cursor", {}), FRESH_INTENT, cookies, f"{tagged}-process"
+    )
+    _assert_lock_busy(observed_process.get("lock", {}), f"{tagged}-process")
+    after = _assert_cursor_file(tc, cookies, FRESH_INTENT, f"{tagged}-after")
+    if after["raw"] != observed_process["cursor"]["raw"]:
+        raise AssertionError(f"{tagged}: learner cursor bytes changed after malformed process")
+    lock_after = _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(result, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": observed_process["cursor"]["state"],
+        "cursor_bytes_unchanged": True,
+        "lock_at_process": observed_process["lock"],
+        "lock_after": lock_after,
+        "exit": result.exit_code,
+    }
+
+
 def _wait_for(predicate: Any, timeout: float, label: str) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
