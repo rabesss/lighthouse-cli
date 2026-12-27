@@ -161,6 +161,39 @@ int lh_chmod_nofollow(const uint8_t *path, size_t n, uint32_t mode) {
     return ok;
 }
 
+// Write one image over an existing regular file without following symlinks or
+// blocking on special files, then make the result private.
+int lh_write_image_file(const uint8_t *path, size_t path_len,
+                        const uint8_t *data, size_t data_len) {
+    if (!path || path_len == 0 || path_len > 4096 || memchr(path, 0, path_len) != NULL ||
+        (data_len > 0 && !data) || data_len > (size_t)INT32_MAX) {
+        return 0;
+    }
+    char *copy = g_strndup((const char *)path, path_len);
+    int fd = open(copy, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                  (mode_t)0600);
+    g_free(copy);
+    if (fd < 0) return 0;
+    struct stat st;
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && fchmod(fd, 0600) == 0;
+    size_t offset = 0;
+    while (ok && offset < data_len) {
+        ssize_t written = write(fd, data + offset, data_len - offset);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (written == 0) {
+            ok = 0;
+            break;
+        }
+        offset += (size_t)written;
+    }
+    if (close(fd) != 0) ok = 0;
+    return ok ? 1 : 0;
+}
+
 // Acquire an exclusive flock on a regular file without following symlinks.
 // Returns the locked descriptor (>= 0), -1 for an unusable path/file, or -2
 // when the timeout expires while another process holds the lock.

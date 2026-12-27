@@ -27,6 +27,7 @@ pub extern service Native {
     pub fn sha256(data: [u8], mut out: [u8]) -> i32 = "lh_sha256"
     pub fn set_ca_file(path: [u8]) -> i32 = "lh_set_ca_file"
     pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 = "lh_chmod_nofollow"
+    pub fn write_image_file(path: [u8], data: [u8]) -> i32 = "lh_write_image_file"
     pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 = "lh_file_lock"
     pub fn file_unlock(fd: i32) -> i32 = "lh_file_unlock"
     pub fn keyring_get(mut out: [u8], mut out_len: [u64]) -> i32 = "lh_keyring_get"

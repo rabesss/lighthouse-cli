@@ -1076,3 +1076,79 @@ confirm only native library bindings. The deliverable package
 - Native preview JSON uses the D-06 envelopes; comparisons normalize the reference's raw preview result, error document and `{"cancelled":true}` document. TTY confirmation stream behavior follows existing D-06: native writes the full prompt including the trailing space after `[y/N]:` to stderr only and JSON stdout starts directly with `{`; the reference's trailing prompt-space quirk on stdout (and human cancel stdout of one space) is asserted independently and not imitated.
 - The PRV-12 row wording says every write supports `--dry-run`, but the reference `abandon` command does not define `--dry-run`; both CLIs return the same sanitized usage error. This is recorded rather than inventing a divergent option.
 - Integrated verification after 48ce972 on fixture sha256 `6b3a676aaeb0a8a02ae207ca89093c0248387087b6fff24d4329589277c13fa4`: preview differential 16/16 both targets; CLI-01 native 5/5 with the reference `CLI-01-lazy-preview-attempt-gap` blocker preserved; CLI-04 usage 3/3 both. Evidence published under `rewrite/prv-evidence/`; rows PRV-01..PRV-12 credited (141 done / 1 blocked / 17 not started / 159).
+
+## ATT-10 learner attempt images in a separate module
+
+Implemented `lh student attempt images COURSE_ID QUIZ_ID [--question ID]
+[--dir PATH] [--json]` in new `blood/lh/attempt_images.blood`, with
+`attempt_page.blood` parser/rendering untouched. The module owns option/help
+handling, same-origin LMS URL/route/port/TLS validation, image GET requests,
+content-type + PNG/JPEG/GIF/WebP byte sniffing, per-image error entries,
+request-path/query/fragment handling, output-directory creation (explicit
+`--dir` with Python-Path lexical normalization and final mode 0700, or a new
+private `lighthouse-quiz-images-*` temp directory under TMPDIR/TEMP/TMP), file
+naming/private modes, and JSON/human result formatting. Reference behavior is
+matched exactly: HTTP non-2xx image responses other than 401 and login
+redirects become per-image `The image could not be downloaded.` findings
+(HTTPError is an OSError in reference), 401/login redirects abort the command
+with session-expired, non-login redirects are per-image download failures,
+source/route refusals keep their specific messages, and save failures
+(symlink/FIFO/non-regular/replaced file) yield `The image could not be saved.`
+while replaced regular files are truncated and made 0600.
+
+Interface need: `attempt.blood` cursor/account/page helpers were private, so
+`attempt.blood` gained only an additive read-only bridge:
+`ImagesContext`/`ImagesContextResult`/`read_images_context` (loads/validates
+the sealed cursor, applies time-up/account/status/uncertain gates, fetches and
+parses the current learner page with `lh.attempt_page`, returns page JSON,
+timer JSON and cookie header), `SAVE_UNVERIFIED_MESSAGE`, and one `images`
+line in `attempt_help`. `cli.blood` gained a 3-line `images` dispatch branch
+to `lh.attempt_images.run`. `native.blood`/`native.c` gained one narrow
+`lh_write_image_file` binding implementing the reference's
+O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK 0600 open, regular
+file fstat check, fchmod 0600 and full write. Integrated onto the latest
+learner/preview `attempt.blood`/`cli.blood` additively, preserving preview
+dispatch and parser ownership.
+
+Verified on integrated fixture sha256
+`ba87cdf199c0557a11b30c1587ffb026f1ce0e0a8bc28a8a9a16bfdadecd1e51`:
+`blood/tests/write_parity/cases_attempt_images.py` adds seven two-sided cases
+(`cli-contract`, `rich-json-human`, `question-filter-temp-dir`,
+`url-rules-and-per-image-failures`, `private-files-symlink-fifo`,
+`gates-and-errors`, `http-failures-and-redirects`) and all pass reference +
+native 7/7. Regressions on the same fixture: ATT-03 10/10, ATT-09 10/10,
+ATT-11 9/9, ATT-01 fresh 3/3, ATT-02 session-expiry/protection 3/3, CLI-01
+native 5/5 (only the known reference lazy-import red baseline), CLI-04 3/3,
+PRV 16/16. Coverage credits ATT-10 and ATT-21 (143 done / 1 blocked / 15 not
+started / 159; CLI-01 remains blocked per owner decision). No new hardening
+beyond reference.
+
+## ATT-21 new-state boundary and cursor binding/schema read-only
+
+Added two-sided cases in `blood/tests/write_parity/cases_attempt_isolation.py`
+(`ATT-21-attempt-state-isolation`, `ATT-21-attempt-binding-schema-read-only`)
+and registered them in the write differential runner. The first case places a
+target-valid sealed old session/cursor (attempt 77) in the old CLI config env
+and other default tree, then verifies explicit own env, foreign-only env and
+both default roots ignore and preserve old cookies, solver receipts,
+submission/breaker/secret markers, never contact the fixture for status/page
+when the own cursor is absent, use only new own cookies for a fresh start,
+create the own cursor 0600, and keep own status/page behavior isolated; native
+start also runs with `PATH=/nonexistent-bin` to prove no Python/Node/old CLI
+process is used. The second case verifies account-binding refusal preserves
+cursor bytes/mode/mtime and recovers without rewrites, origin/version tamper
+is rejected locally for status/page with zero requests and preserved bytes,
+and older-schema cursors without view/timer keys read status/page safely
+without adding view keys. The existing labeled divergence is asserted on both
+targets: reference `start` replaces an invalid-origin cursor, while native
+refuses protectively before network and preserves bytes (same established
+ATT-01 corrupt-cursor divergence; classified intentional divergence on native
+and reference baseline on reference, not parity).
+
+Verified on integrated fixture sha256
+`ba87cdf199c0557a11b30c1587ffb026f1ce0e0a8bc28a8a9a16bfdadecd1e51`:
+ATT-21 2/2 reference + native; regressions above all pass on the same fixture.
+Coverage credits ATT-10 and ATT-21 (143 done / 1 blocked / 15 not started /
+159). The unverified recovery patches under `blood/recovery-wip/` remain
+untouched: the images/ATT-21 patch content is fully integrated by this change,
+while the navigation patch stays pending.

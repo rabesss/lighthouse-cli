@@ -61,6 +61,8 @@ from write_parity import (  # noqa: E402
     cases_attempt,
     cases_attempt_forget,
     cases_attempt_headers,
+    cases_attempt_images,
+    cases_attempt_isolation,
     cases_attempt_page,
     cases_attempt_guard,
     cases_attempt_preflight,
@@ -89,6 +91,8 @@ def _all_cases() -> list[Case]:
         cases_attempt_timed,
         cases_attempt_unlimited_paging,
         cases_attempt_forget,
+        cases_attempt_images,
+        cases_attempt_isolation,
         cases_attempt_page,
         cases_preview,
     ):

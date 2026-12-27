@@ -13,6 +13,7 @@ const NOT_OPEN_MESSAGE: str = "No attempt of this quiz is open in the CLI. Run a
 const REOPEN_MESSAGE: str = "The last change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
 const SUBMITTED_MESSAGE: str = "This attempt has been submitted. Run attempt start for a new attempt."
 const SUBMIT_UNVERIFIED_MESSAGE: str = "The last submission could not be verified. Run attempt verify to check it, or attempt start to continue the attempt if it is still open."
+pub const SAVE_UNVERIFIED_MESSAGE: str = "The last answer save could not be verified. Run attempt page to read what Brightspace stored."
 const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
 const ACCOUNT_FORBIDDEN_MESSAGE: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
 const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
@@ -171,7 +172,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  page   Read the current page: its questions, options, blanks and saved answers.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  images  Download the current page's question images.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -5447,6 +5448,97 @@ priv fn fetch_page_detail(
             .Failure("network".clone(), "HTTP error (HTTP ${status}).".clone())
         },
     }
+}
+
+pub struct ImagesContext {
+    pub attempt_id: u64
+    pub page: u64
+    pub page_value: std.json.Value
+    pub timer_value: std.json.Value
+    pub cookie_header: str
+}
+
+pub enum ImagesContextResult {
+    Ok(ImagesContext)
+    Failure(str, str)
+}
+
+pub fn read_images_context(
+    cfg: lh.transport.Config,
+    course_id: u64,
+    quiz_id: u64,
+) -> ImagesContextResult needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let cursor = match load_learner_cursor(course_id, quiz_id) {
+        .Absent => return .Failure("refused".clone(), NOT_OPEN_MESSAGE.clone()),
+        .Unreadable => return .Failure("storage".clone(), CHECKPOINT_UNREADABLE_MESSAGE.clone()),
+        .Malformed => return .Failure("validation".clone(), CHECKPOINT_INVALID_MESSAGE.clone()),
+        .Unsafe => return .Failure("storage".clone(), STORE_ERROR_MESSAGE.clone()),
+        .Ok(value) => value,
+    }
+    if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
+        return .Failure("validation".clone(), TIME_UP_MESSAGE.clone())
+    }
+    let api = match open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+        .Ok(value) => value,
+        .Err(message) => return .Failure(attempt_error_code(message.clone()), message),
+    }
+    let cookie_header = lh.store.cookie_header(api.cookies.clone())
+    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+        .Ok(value) => value,
+        .Failure(code, message) => return .Failure(code, message),
+    }
+    if actor != cursor.actor_id {
+        return .Failure("refused".clone(), OTHER_ACCOUNT_MESSAGE.clone())
+    }
+    if cursor.status == "submitted" {
+        return .Failure("refused".clone(), SUBMITTED_MESSAGE.clone())
+    }
+    if cursor.status == "uncertain" {
+        if cursor.operation == "submit" {
+            return .Failure("refused".clone(), SUBMIT_UNVERIFIED_MESSAGE.clone())
+        }
+        if cursor.operation == "answer" {
+            return .Failure("refused".clone(), SAVE_UNVERIFIED_MESSAGE.clone())
+        }
+        return .Failure("refused".clone(), REOPEN_MESSAGE.clone())
+    }
+    let paths = match cursor_page_request_paths(course_id, quiz_id, cursor.clone()) {
+        .Some(value) => value,
+        .None => return .Failure("validation".clone(), CHECKPOINT_INVALID_MESSAGE.clone()),
+    }
+    let headers = document_headers(paths.1.clone(), true)
+    let body = match fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api,
+        paths.0.clone(),
+        headers,
+    ) {
+        .Ok(value) => value,
+        .Expired => return .Failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()),
+        .Failure(code, message) => return .Failure(code, message),
+    }
+    let page_value = match lh.attempt_page.parse_learner_page_body(
+        body,
+        course_id,
+        quiz_id,
+        cursor.attempt_id,
+        cursor.page,
+    ) {
+        .Ok(value) => value,
+        .Invalid => return .Failure("validation".clone(), NOT_CURRENT_MESSAGE.clone()),
+    }
+    .Ok(ImagesContext {
+        attempt_id: cursor.attempt_id,
+        page: cursor.page,
+        page_value: page_value,
+        timer_value: timer_output_value(cursor.timer.clone()),
+        cookie_header: cookie_header,
+    })
 }
 
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {

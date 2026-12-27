@@ -3402,6 +3402,9 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             emit_out(lh.attempt.attempt_help())
             return 0
         }
+        if args.len() >= 3 && args[2] == "images" {
+            return lh.attempt_images.run(args, lh.transport.clone_config(cfg))
+        }
         if args.len() >= 4 && has_help_flag(args, 3) {
             let action = args[2]
             if action != "start" && action != "status" && action != "forget" {
