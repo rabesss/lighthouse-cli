@@ -663,9 +663,7 @@ priv fn verify_submission(
         .Found(value) => value,
         .Unknown => return .Invalid,
     }
-    let row_collapsed = lh.attempt_verify.collapse_text(row.row_text.clone())
-    let row_folded = std.text.lower(row_collapsed)
-    if row_folded.contains("in progress") {
+    if lh.attempt_verify.listing_in_progress(row.row_text.clone()) {
         return .Invalid
     }
     let number_opt = lh.attempt_verify.parse_attempt_number(row.link_text.clone())
@@ -693,13 +691,13 @@ priv fn verify_submission(
     if !lh.attempt_verify.receipt_has_heading(receipt_html.clone(), receipt_lower.clone()) {
         return .Invalid
     }
-    let visible = std.text.lower(lh.attempt_verify.element_text(
+    let visible = lh.attempt_verify.element_text(
         receipt_html.clone(),
         receipt_lower,
         0,
         receipt_html.len(),
-    ))
-    if visible.contains("still in progress") {
+    )
+    if lh.attempt_verify.receipt_still_in_progress(visible) {
         return .Invalid
     }
     let raw_cell = match lh.attempt_verify.row_grade_cell(

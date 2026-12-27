@@ -1544,6 +1544,130 @@ def att_07_submit_unknown_failures(tc: Any) -> dict[str, Any]:
 
 
 @case(
+    "ATT-07-submit-status-unicode",
+    "attempt submit reuses Python-compatible status normalization and keeps unknown cursors without replay",
+    "ATT-07",
+)
+def att_07_submit_status_unicode(tc: Any) -> dict[str, Any]:
+    page = _saved_page()
+    cookies, secrets = start_active_attempt(tc, page)
+    path = _cursor_path(tc)
+    raw = path.read_bytes()
+    checks = 0
+
+    def _run(
+        label: str,
+        listing_body: bytes,
+        receipt_body: bytes,
+        *,
+        expected: str,
+        requests: int,
+    ) -> None:
+        nonlocal checks
+        _restore_cursor(path, raw)
+        workflow_routes(
+            tc,
+            pages=[page],
+            posts=[FINISHED],
+            confirmation_body=confirmation(),
+            rpc_body=reply(),
+            listing_body=listing_body,
+            receipt_body=receipt_body,
+        )
+        result = tc.run(write_argv(tc, "submit"))
+        if expected == "submitted":
+            data = parse_success(tc, result, label)
+            wanted = {
+                "mode": "learner",
+                "course_id": 10,
+                "quiz_id": 20,
+                "attempt_id": 30,
+                "submitted": True,
+                "attempt_number": 1,
+                "score": 6.0,
+                "out_of": 25.0,
+                "percent": 24.0,
+            }
+            if data != wanted:
+                raise AssertionError(f"{label}: submitted result mismatch: {data!r}")
+            if len(result.requests) != requests:
+                raise AssertionError(
+                    f"{label}: expected {requests} requests, got {len(result.requests)}"
+                )
+            state = _decrypt_cursor(tc, path)
+            if state.get("status") != "submitted":
+                raise AssertionError(f"{label}: cursor not submitted: {state!r}")
+            assert_no_secrets_in_result(result, secrets, label)
+        else:
+            _assert_unknown_submit(tc, result, label, requests)
+            _assert_uncertain_cursor(tc, path, label)
+            assert_no_secrets_in_result(result, secrets, label)
+            workflow_routes(tc)
+            second = tc.run(write_argv(tc, "submit"))
+            second_label = f"{label}-no-replay"
+            assert_learner_failure(
+                tc,
+                second,
+                second_label,
+                SUBMIT_UNVERIFIED_MESSAGE,
+                native_codes="refused",
+            )
+            assert_requests(second, [("GET", WHOAMI_PATH)], second_label, cookies=cookies)
+            _assert_uncertain_cursor(tc, path, second_label)
+            assert_no_secrets_in_result(second, secrets, second_label)
+        checks += 1
+
+    for cp in (0x1C, 0x1D, 0x1E, 0x1F):
+        _run(
+            f"listing-separator-{cp:02x}",
+            listing(state=f"<div>In{chr(cp)}Progress</div>"),
+            RECEIPT,
+            expected="unknown",
+            requests=6,
+        )
+    for label, state in (
+        ("listing-sharp-s", "<div>In Progre\u00df</div>"),
+        ("listing-capital-sharp-s", "<div>IN PROGRE\u1e9e</div>"),
+        ("listing-long-s", "<div>In Progre\u017f\u017f</div>"),
+        ("listing-ascii-in-progress", "<div>In Progress</div>"),
+        ("listing-nbsp-in-progress", "<div>In\u00a0Progress</div>"),
+    ):
+        _run(
+            label,
+            listing(state=state),
+            RECEIPT,
+            expected="unknown",
+            requests=6,
+        )
+    for label, extra in (
+        ("receipt-sharp-s", "<p>Still In Progre\u00df</p>"),
+        ("receipt-capital-sharp-s", "<p>STILL IN PROGRE\u1e9e</p>"),
+        ("receipt-mixed-nodes", "<p>Still <b>In</b> Progre\u00df</p>"),
+        ("receipt-ascii-in-progress", "<p>Still in progress</p>"),
+    ):
+        _run(
+            label,
+            listing(),
+            RECEIPT + extra.encode(),
+            expected="unknown",
+            requests=7,
+        )
+    for label, extra in (
+        ("receipt-x1c-inside", "<p>Still\x1cIn\x1cProgress</p>"),
+        ("receipt-nbsp-inside", "<p>Still In\u00a0Progress</p>"),
+    ):
+        _run(
+            label,
+            listing(),
+            RECEIPT + extra.encode(),
+            expected="submitted",
+            requests=7,
+        )
+    _run("control-submitted", listing(), RECEIPT, expected="submitted", requests=7)
+    return {"checks": checks}
+
+
+@case(
     "ATT-07-submit-grade-percent-matrix",
     "attempt submit reports score, out_of and percent only as the listing shows them",
     "ATT-07",
