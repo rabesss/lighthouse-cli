@@ -724,6 +724,28 @@ def _assert_plain_failure(
                 )
 
 
+def _assert_interactive_json_stdout(tc: Any, result: Any, label: str) -> None:
+    """Assert exact interactive JSON framing without stripping prompt bytes."""
+    if tc.is_native:
+        if not result.stdout.startswith("{") or not result.stdout.endswith("}\n"):
+            raise AssertionError(
+                f"{label}: native interactive stdout must be JSON with no leading prompt bytes "
+                f"and a single trailing newline: {result.stdout[:200]!r}"
+            )
+    else:
+        if not result.stdout.startswith(" {\n") or not result.stdout.endswith("}\n"):
+            raise AssertionError(
+                f"{label}: reference interactive stdout must be one Click prompt space then "
+                f"pretty JSON ending with a newline: {result.stdout[:200]!r}"
+            )
+
+
+def _parse_interactive_json(tc: Any, result: Any, label: str) -> Any:
+    _assert_interactive_json_stdout(tc, result, label)
+    text = result.stdout if tc.is_native else result.stdout[1:]
+    return parse_json_document(text)
+
+
 def _assert_no_leaks(
     result: Any,
     secrets: dict[str, str],
@@ -5421,7 +5443,7 @@ def fb_04_assignment_feedback_confirmation_repreflight(tc: Any) -> dict[str, Any
         reference_doc: Any,
     ) -> None:
         expect_exit(result, 1, label)
-        doc = parse_json_document(result.stdout)
+        doc = _parse_interactive_json(tc, result, label)
         if tc.is_native:
             expected: dict[str, Any] = {
                 "ok": False,
@@ -5438,30 +5460,32 @@ def fb_04_assignment_feedback_confirmation_repreflight(tc: Any) -> dict[str, Any
                 raise AssertionError(
                     f"{label}: reference document mismatch: {doc!r} != {reference_doc!r}"
                 )
-        if prompt not in result.stderr:
-            raise AssertionError(
-                f"{label}: missing prompt in stderr: {result.stderr[:500]!r}"
-            )
         if prompt in result.stdout:
             raise AssertionError(f"{label}: prompt leaked to stdout")
-        if message not in result.stderr:
+        expected_stderr = f"{prompt}{' ' if tc.is_native else ''}{message}\n"
+        if result.stderr != expected_stderr:
             raise AssertionError(
-                f"{label}: missing failure message in stderr: {result.stderr[:500]!r}"
+                f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
             )
 
     def _assert_tty_human_cancel(result: Any, label: str, prompt: str) -> None:
         expect_exit(result, 1, label)
-        if result.stdout != " ":
+        if tc.is_native:
+            if result.stdout != "":
+                raise AssertionError(
+                    f"{label}: native human cancel must keep stdout empty, got {result.stdout[:300]!r}"
+                )
+            expected_stderr = f"{prompt} {FB04_PROMPT_CANCEL}\n"
+        else:
+            if result.stdout != " ":
+                raise AssertionError(
+                    f"{label}: reference cancellation must have only Click's prompt space on "
+                    f"stdout, got {result.stdout[:300]!r}"
+                )
+            expected_stderr = f"{prompt}{FB04_PROMPT_CANCEL}\n"
+        if result.stderr != expected_stderr:
             raise AssertionError(
-                f"{label}: expected only Click's prompt space on stdout, got {result.stdout[:300]!r}"
-            )
-        if prompt not in result.stderr:
-            raise AssertionError(
-                f"{label}: missing prompt in stderr: {result.stderr[:500]!r}"
-            )
-        if FB04_PROMPT_CANCEL not in result.stderr:
-            raise AssertionError(
-                f"{label}: missing cancellation message: {result.stderr[:500]!r}"
+                f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
             )
 
     def _check(label: str, fn: Any) -> None:
@@ -6248,20 +6272,24 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     ) -> None:
         expect_exit(result, 0, label)
         if interactive:
-            if not result.stdout.startswith(" "):
-                raise AssertionError(
-                    f"{label}: expected Click's prompt space on stdout: {result.stdout[:200]!r}"
-                )
             prompt = _question()
-            if prompt not in result.stderr:
-                raise AssertionError(f"{label}: missing prompt in stderr: {result.stderr[:400]!r}")
+            prompt_prefix = f"{prompt} [y/N]:"
+            _assert_interactive_json_stdout(tc, result, label)
+            if prompt in result.stdout or "[y/N]" in result.stdout:
+                raise AssertionError(f"{label}: prompt leaked to stdout")
+            expected_stderr = f"{prompt_prefix}{' ' if tc.is_native else ''}"
+            if result.stderr != expected_stderr:
+                raise AssertionError(
+                    f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
+                )
         elif result.stderr != "":
             raise AssertionError(f"{label}: expected empty stderr, got {result.stderr[:400]!r}")
         if json_mode:
             data = parse_success(tc, result, label)
         else:
             try:
-                data = json.loads(result.stdout)
+                raw_json = result.stdout[1:] if interactive and not tc.is_native else result.stdout
+                data = json.loads(raw_json)
             except json.JSONDecodeError as exc:
                 raise AssertionError(
                     f"{label}: human success is not JSON: {exc}: {result.stdout[:400]!r}"
@@ -6277,11 +6305,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         *,
         accepted: bool,
     ) -> None:
-        if not result.stdout.startswith(" {"):
-            raise AssertionError(
-                f"{label}: expected exactly one prompt space followed by a JSON object, "
-                f"got {result.stdout[:300]!r}"
-            )
+        _assert_interactive_json_stdout(tc, result, label)
         if any(ch in result.stdout for ch in "\x1c\x1d\x1e\x1f"):
             raise AssertionError(
                 f"{label}: control whitespace leaked into stdout: {result.stdout[:300]!r}"
@@ -6291,10 +6315,6 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
                 f"{label}: prompt leaked into stdout: {result.stdout[:300]!r}"
             )
         prefix = f"{question} [y/N]:"
-        if not result.stderr.startswith(prefix):
-            raise AssertionError(
-                f"{label}: missing interactive prompt at stderr start: {result.stderr[:400]!r}"
-            )
         if result.stderr.count("[y/N]:") != 1:
             raise AssertionError(
                 f"{label}: expected exactly one prompt, got: {result.stderr[:500]!r}"
@@ -6307,18 +6327,19 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
             raise AssertionError(
                 f"{label}: control whitespace leaked into stderr: {result.stderr[:500]!r}"
             )
-        tail = result.stderr[len(prefix):]
-        if tail.startswith(" "):
-            tail = tail[1:]
-        expected_tail = "" if accepted else f"{FB05_PROMPT_CANCELLED}\n"
-        if tail != expected_tail:
+        expected_stderr = (
+            prefix
+            + (" " if tc.is_native else "")
+            + ("" if accepted else f"{FB05_PROMPT_CANCELLED}\n")
+        )
+        if result.stderr != expected_stderr:
             raise AssertionError(
-                f"{label}: unexpected stderr tail: {tail!r} != {expected_tail!r}"
+                f"{label}: interactive stderr mismatch: {result.stderr!r} != {expected_stderr!r}"
             )
 
     def _assert_tty_control_cancel(result: Any, label: str) -> None:
         expect_exit(result, 1, label)
-        doc = parse_json_document(result.stdout)
+        doc = _parse_interactive_json(tc, result, label)
         if tc.is_native:
             expected: dict[str, Any] = {
                 "ok": False,

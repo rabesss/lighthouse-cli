@@ -151,6 +151,12 @@ boundary testable.
 - With `--json`, stdout contains exactly one valid JSON document on success or
   failure. Prompts, confirmations, progress, warnings and diagnostics go to
   stderr. `--help` remains human-readable.
+- Native stricter confirmation stream rule (feedback draft): native writes all
+  prompt bytes, including the trailing space after `[y/N]:`, to stderr only and
+  emits no prompt byte before stdout JSON or human output (interactive JSON
+  stdout begins directly with `{`; human cancellation stdout is empty). The
+  Python reference's Click `input(" ")` prompt space on stdout is a reference
+  quirk asserted independently and is not imitated by native.
 - Success envelope: `{"ok":true,"data":...}`.
 - Failure envelope: `{"ok":false,"error":{"code":"<stable_code>",
   "message":"<safe_message>"}}`, with optional `"details":{...}` for
@@ -749,3 +755,31 @@ no-opt-in refusal gate); integrated fixture sha256
 eligibility work, and no other ATT rows, auth tests or shared CLI edge tests
 were opened. Source backup `rewrite/att-01-partial.zip`; evidence
 `rewrite/att-01-evidence/write-parity-slice1.json`.
+
+## Feedback interactive prompt stream checkpoint
+
+Investigated the reported one-prompt-space on native feedback stdout. This was
+not a harness artifact: `confirm_feedback` in `blood/lh/feedback.blood`
+explicitly called `emit_out(" ")` after writing the prompt to stderr to mimic
+Click's `input(" ")` quirk, while `run_scripted_tty` captures stdout and stderr
+in separate pipes. Removed that stdout write; native feedback prompt bytes now
+live wholly on stderr (`question [y/N]: ` with one trailing space) and native
+interactive JSON stdout begins directly with `{` and ends with one newline.
+Reference behavior is unchanged and is asserted exactly per target: Click
+writes `question [y/N]:` (no trailing space) to stderr, one prompt space then
+pretty JSON (`" {\n...}\n"`) to stdout, and the cancellation/refusal message
+directly after the prompt on stderr (`prompt+message\n`); native stderr is
+`prompt+" "+message\n` on failure and `prompt+" "` on accept; reference human
+cancellation stdout stays exactly `" "` while native human cancellation stdout
+is empty. FB-04 and FB-05 helpers now enforce per-target stdout framing and
+exact stderr with no stripping, covering all interactive FB-04/05 scenarios
+including control-whitespace TTY confirmations; FB-06 assertions are
+unchanged. Ran only the affected feedback comparisons: FB-04 (17 scenarios),
+FB-05 (42 scenarios) and FB-06 (13 scenarios) all pass both targets on
+fixture sha256
+`33169daecb9ec11901ada29e0d10f7a83fb66a90e5a8f791c189c108cb593639`; JSONs
+`/tmp/lh-fb-04-native-stdout-clean.json`,
+`/tmp/lh-fb-05-native-stdout-clean.json`,
+`/tmp/lh-fb-06-native-stdout-clean.json`. No auth, CLI/shared edge tests or
+non-feedback prompt paths changed; coverage remains 100 done / 59 not started /
+159.

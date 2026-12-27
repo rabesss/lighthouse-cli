@@ -147,7 +147,6 @@ priv fn confirm_feedback(question: str) -> ConfirmFeedback needs {
 } {
     while true {
         emit_err_raw("${question} [y/N]: ")
-        emit_out(" ")
         let answer = lh.sso.prompt_line("".clone(), true)
         match answer {
             .Ok(value) => {
