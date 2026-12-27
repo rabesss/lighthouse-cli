@@ -1,6 +1,7 @@
 """Differential case for CREATE-01: instructor quiz create validation/dry-run."""
 from __future__ import annotations
 
+import html.entities
 import json
 import os
 import time
@@ -5823,6 +5824,7 @@ FB05_FOLDER_PATH = f"{FB05_ROOT}/{FB05_COURSE}/dropbox/folders/{FB05_FOLDER}"
 FB05_SUBMISSIONS_PATH = f"{FB05_FOLDER_PATH}/submissions/user/{FB05_USER}"
 FB05_FEEDBACK_PATH = f"{FB05_FOLDER_PATH}/feedback/user/{FB05_USER}"
 FB05_HIDDEN = "FB05_HIDDEN_RESPONSE_NEVER_PRINT"
+FB05_EMPTY = "The feedback file is empty."
 FB05_WRITE_UNKNOWN = "Write outcome unknown. Inspect the assessment before retrying."
 FB05_UNVERIFIED = (
     "Feedback outcome unknown: it may have been saved, but it could not be verified as a draft. "
@@ -5939,6 +5941,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         *,
         replace_draft: bool = False,
         yes: bool = False,
+        dry_run: bool = False,
         json_mode: bool = True,
     ) -> list[str]:
         argv = [
@@ -5953,6 +5956,8 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
             argv.append("--replace-draft")
         if yes:
             argv.append("--yes")
+        if dry_run:
+            argv.append("--dry-run")
         if json_mode:
             argv.append("--json")
         return argv
@@ -6047,7 +6052,12 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     def _assert_paths(result: Any, label: str, paths: list[tuple[str, str]]) -> None:
         assert_requests(result, paths, label, cookies=cookies)
 
-    def _assert_post(result: Any, label: str) -> None:
+    def _assert_post(
+        result: Any,
+        label: str,
+        *,
+        comment_text: str = FB05_COMMENT,
+    ) -> None:
         posts = [request for request in result.requests if request.method == "POST"]
         if len(posts) != 1:
             raise AssertionError(
@@ -6077,7 +6087,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
             raise AssertionError(f"{label}: POST body is not JSON: {exc}") from None
         expected = {
             "Score": None,
-            "Feedback": {"Text": FB05_COMMENT, "Html": _fb05_html(FB05_COMMENT)},
+            "Feedback": {"Text": comment_text, "Html": _fb05_html(comment_text)},
             "RubricAssessments": [],
             "IsGraded": False,
             "GradedSymbol": None,
@@ -6097,7 +6107,9 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         *,
         replace_draft: bool = False,
         yes: bool = False,
+        dry_run: bool = False,
         json_mode: bool = True,
+        comment_text: str = FB05_COMMENT,
         home: Any = None,
         folder: Any = None,
         initial: Any = None,
@@ -6111,6 +6123,8 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     ) -> Any:
         nonlocal counter
         counter += 1
+        comment.write_bytes(comment_text.encode("utf-8"))
+        comment.chmod(0o600)
         _install(
             home=home,
             folder=folder,
@@ -6122,7 +6136,12 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
             readback_entity=readback_entity,
             readback_reply=readback_reply,
         )
-        argv = _argv(replace_draft=replace_draft, yes=yes, json_mode=json_mode)
+        argv = _argv(
+            replace_draft=replace_draft,
+            yes=yes,
+            dry_run=dry_run,
+            json_mode=json_mode,
+        )
         if mute:
             with mute_fixture_errors(tc.fixture):
                 result = tc.run(argv)
@@ -6139,6 +6158,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         replace_draft: bool = False,
         yes: bool = False,
         json_mode: bool = True,
+        comment_text: str = FB05_COMMENT,
         home: Any = None,
         folder: Any = None,
         initial: Any = None,
@@ -6153,6 +6173,8 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     ) -> Any:
         nonlocal counter
         counter += 1
+        comment.write_bytes(comment_text.encode("utf-8"))
+        comment.chmod(0o600)
         _install(
             home=home,
             folder=folder,
@@ -6177,7 +6199,11 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         _no_leak(result, label)
         return result
 
-    def _expected_success(replaces_draft: bool) -> dict[str, Any]:
+    def _expected_success(
+        replaces_draft: bool,
+        *,
+        comment_text: str = FB05_COMMENT,
+    ) -> dict[str, Any]:
         return {
             "course_id": FB05_COURSE,
             "folder_id": FB05_FOLDER,
@@ -6185,7 +6211,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
             "host": FB05_HOST,
             "visibility": FB05_VISIBILITY,
             "replaces_draft": replaces_draft,
-            "feedback_characters": len(FB05_COMMENT),
+            "feedback_characters": len(comment_text),
             "outcome": "saved-draft",
             "is_graded": False,
         }
@@ -6197,6 +6223,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
         *,
         json_mode: bool = True,
         interactive: bool = False,
+        comment_text: str = FB05_COMMENT,
     ) -> None:
         expect_exit(result, 0, label)
         if interactive:
@@ -6222,7 +6249,7 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
                 raise AssertionError(
                     f"{label}: human success is not JSON: {exc}: {result.stdout[:400]!r}"
                 ) from None
-        expected = _expected_success(replaces_draft)
+        expected = _expected_success(replaces_draft, comment_text=comment_text)
         if data != expected:
             raise AssertionError(f"{label}: success document mismatch: {data!r} != {expected!r}")
 
@@ -6367,6 +6394,85 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
             result,
             label,
             [*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _yes_success_all_html5_named_entities() -> None:
+        label = "yes-success-all-html5-named-entities"
+        pairs = sorted(
+            (key[:-1], value)
+            for key, value in html.entities.html5.items()
+            if key.endswith(";") and key != "NewLine;"
+        )
+        entity_comment = "".join(value for _, value in pairs)
+        if "\n" in entity_comment or "\r" in entity_comment:
+            raise AssertionError(f"{label}: entity fixture contains a raw line break")
+        reformatted = "<p>" + "".join(f"&{name};" for name, _ in pairs) + "</p>"
+        saved_feedback = _draft_feedback(
+            entity_comment,
+            rich={"Text": None, "Html": reformatted},
+        )
+        result = _run(
+            label,
+            yes=True,
+            comment_text=entity_comment,
+            feedback_value=saved_feedback,
+            readback_entity=[_entity_with(saved_feedback, Status=2)],
+        )
+        _assert_success(result, label, False, comment_text=entity_comment)
+        _assert_post(result, label, comment_text=entity_comment)
+        _assert_paths(
+            result,
+            label,
+            [*FB05_PREFLIGHT_PATHS, *FB05_POST_PATH, *FB05_READBACK_PATHS],
+        )
+
+    def _validation_control_whitespace_only() -> None:
+        label = "validation-control-whitespace-only"
+        result = _run(label, yes=True, comment_text="\x1c\x1d\x1e\x1f")
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB05_EMPTY,
+            native_code="validation",
+            native_details=_details(),
+            reference_doc={**_details(), "error": FB05_EMPTY},
+        )
+        _assert_paths(result, label, [])
+
+    def _dry_run_control_whitespace_draft() -> None:
+        label = "dry-run-control-whitespace-draft"
+        control_ws = "\x1c\x1d\x1e\x1f"
+        existing = _entity_with(
+            _draft_feedback(rich={"Text": control_ws, "Html": control_ws}),
+            Status=2,
+        )
+        result = _run(label, dry_run=True, initial=[existing])
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:300]!r}"
+            )
+        data = parse_success(tc, result, label)
+        expected = {
+            "course_id": FB05_COURSE,
+            "folder_id": FB05_FOLDER,
+            "user_id": FB05_USER,
+            "host": FB05_HOST,
+            "dry_run": True,
+            "operation": "save-draft-feedback",
+            "visibility": FB05_VISIBILITY,
+            "replaces_draft": False,
+            "feedback_characters": len(FB05_COMMENT),
+        }
+        if data != expected:
+            raise AssertionError(
+                f"{label}: dry-run document mismatch: {data!r} != {expected!r}"
+            )
+        _assert_paths(
+            result,
+            label,
+            [("GET", FB05_FOLDER_PATH), ("GET", FB05_SUBMISSIONS_PATH)],
         )
 
     def _csrf_bootstrap_failure() -> None:
@@ -6520,6 +6626,9 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     _check("tty-accept-success-human", _tty_accept_success_human)
     _check("yes-success-replace-draft", _yes_success_replace_draft)
     _check("yes-success-html-reformat-only", _yes_success_html_reformat_only)
+    _check("yes-success-all-html5-named-entities", _yes_success_all_html5_named_entities)
+    _check("validation-control-whitespace-only", _validation_control_whitespace_only)
+    _check("dry-run-control-whitespace-draft", _dry_run_control_whitespace_draft)
     _check("csrf-bootstrap-failure-no-post", _csrf_bootstrap_failure)
     for _status in (400, 403, 404):
         _check(f"post-refused-{_status}", lambda status=_status: _post_refused(status))

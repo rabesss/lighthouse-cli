@@ -151,7 +151,7 @@ priv fn confirm_feedback(question: str) -> ConfirmFeedback needs {
         let answer = lh.sso.prompt_line("".clone(), true)
         match answer {
             .Ok(value) => {
-                let lowered = std.text.lower(value.trim().clone())
+                let lowered = std.text.lower(python_strip(value.clone()))
                 if lowered == "y" || lowered == "yes" {
                     return .Confirmed
                 }
@@ -352,12 +352,38 @@ priv fn feedback_failure(
     1
 }
 
+priv fn python_whitespace(c: std.text.Char) -> bool {
+    // Python str.strip also treats ASCII record/unit separators as whitespace.
+    std.text.is_whitespace(c) || (c >= 28 && c <= 31)
+}
+
+priv fn python_strip(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let decoded = std.text.decode_char(text.clone(), start)
+        if !python_whitespace(decoded.c) {
+            break
+        }
+        start += decoded.len
+    }
+    let end = text.len()
+    while end > start {
+        let previous = std.text.floor_char_boundary(text.clone(), end - 1)
+        let decoded = std.text.decode_char(text.clone(), previous)
+        if !python_whitespace(decoded.c) {
+            break
+        }
+        end = previous
+    }
+    text[start..end].clone()
+}
+
 priv fn is_blank(text: str) -> bool {
     if text.is_empty() {
         return true
     }
     for c in text.chars() {
-        if !std.text.is_whitespace(c) {
+        if !python_whitespace(c) {
             return false
         }
     }
@@ -623,55 +649,6 @@ priv fn parse_br(text: str, start: u64) -> Option<u64> {
     .Some(j + 1)
 }
 
-priv fn named_entity(name: str) -> Option<str> {
-    if name == "amp" || name == "AMP" {
-        return .Some("&".clone())
-    }
-    if name == "lt" || name == "LT" {
-        return .Some("<".clone())
-    }
-    if name == "gt" || name == "GT" {
-        return .Some(">".clone())
-    }
-    if name == "quot" || name == "QUOT" {
-        return .Some("\"".clone())
-    }
-    if name == "apos" {
-        return .Some("'".clone())
-    }
-    if name == "nbsp" {
-        return .Some(std.text.from_scalar(160))
-    }
-    if name == "copy" {
-        return .Some(std.text.from_scalar(169))
-    }
-    if name == "reg" {
-        return .Some(std.text.from_scalar(174))
-    }
-    if name == "mdash" {
-        return .Some(std.text.from_scalar(8212))
-    }
-    if name == "ndash" {
-        return .Some(std.text.from_scalar(8211))
-    }
-    if name == "hellip" {
-        return .Some(std.text.from_scalar(8230))
-    }
-    if name == "lsquo" {
-        return .Some(std.text.from_scalar(8216))
-    }
-    if name == "rsquo" {
-        return .Some(std.text.from_scalar(8217))
-    }
-    if name == "ldquo" {
-        return .Some(std.text.from_scalar(8220))
-    }
-    if name == "rdquo" {
-        return .Some(std.text.from_scalar(8221))
-    }
-    .None
-}
-
 priv fn allowed_entity_character(number: u64) -> bool {
     if number == 9 {
         return true
@@ -700,7 +677,7 @@ priv fn character_reference(reference: str) -> Option<str> {
     }
     let body = reference[1..reference.len() - 1].clone()
     if !body.starts_with("#") {
-        return named_entity(body)
+        return lh.html_entities.named_entity(body)
     }
     let hex = body.len() >= 2 && (body.byte(1) == 'x' || body.byte(1) == 'X')
     let start: u64 = if hex { 2 } else { 1 }

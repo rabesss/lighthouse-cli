@@ -644,3 +644,29 @@ coverage remains 100 done / 59 not started / 159. Residual submit limits
 remain: lookup network-exception retries are not added, response buffers stay
 16 MiB, root `lh submit` remains unwired, CLI-07 opt-in omission, and symlink
 session mismatch.
+
+## Assignment feedback entity and whitespace checkpoint
+
+Resolved the assignment-feedback HTML5 named-entity and Python-strip
+whitespace residuals. Added `blood/lh/html_entities.blood`, generated from
+Python 3.12 `html.entities.html5` semicolon-terminated names: 2,125 entries in
+52 first-letter tables, including 93 two-codepoint replacements, looked up
+through the comment-character-reference decoder. `blood/lh/feedback.blood`
+now uses that table instead of its 15-name subset; numeric references,
+allowed entity characters, structural matching, and the small display-only
+HTML unescape subset in `blood/lh/display.blood` are unchanged. Feedback blank
+checks and confirmation answers now treat Unicode White_Space plus U+001C to
+U+001F as Python `str.strip`/`str.isspace` do; `parse_positive_id` still uses
+the narrower Unicode White_Space trim matching Python `int()`. The
+`FB-05-assignment-feedback-save-readback` case now has 38 scenarios, adding a
+single-line comment with every HTML5 named replacement except `NewLine`
+(2,124 names including two-codepoint values and `Tab`) and control-whitespace
+only validation and dry-run draft inputs. FB-05 passes both targets with 38
+scenarios and FB-01..FB-04 were rechecked pass on fixture sha256
+`4015d5bb41715b74209c75040a0c71b05220c14c6a1d859dfb9fb1164c787781`; coverage
+remains 100 done / 59 not started / 159. Residual feedback limits remain: the
+internal change fingerprint is an equality token rather than Python
+`json.dumps(..., sort_keys=True)` sha256, the display HTML unescape subset
+stays small by design, no dedicated TTY case exercises U+001C in confirmation
+answers, and CSRF 429/Retry-After/BodyTooLarge/401/403 login-redirect and
+unattended session renewal remain out of scope without new auth tests.
