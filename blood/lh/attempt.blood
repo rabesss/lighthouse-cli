@@ -15,6 +15,20 @@ const SUBMITTED_MESSAGE: str = "This attempt has been submitted. Run attempt sta
 const SUBMIT_UNVERIFIED_MESSAGE: str = "The last submission could not be verified. Run attempt verify to check it, or attempt start to continue the attempt if it is still open."
 pub const SAVE_UNVERIFIED_MESSAGE: str = "The last answer save could not be verified. Run attempt page to read what Brightspace stored."
 const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
+const OLDER_CURSOR_MESSAGE: str = "This attempt was opened by an older CLI version. Run attempt start to continue it."
+const ANSWERS_MESSAGE: str = "Answers must be a JSON object mapping each question id to a choice id, a list of option ids, or a list of blank texts, e.g. {\"101\": \"o2\"}."
+const REFUSE_LEARNER_UNSUPPORTED: str = "This page has a question the CLI cannot answer yet, so its form cannot be sent. Answer this page and finish the attempt in Brightspace in a browser."
+const REFUSE_LEARNER_NOT_ON_PAGE: str = "That question is not on the current page."
+const REFUSE_NOT_A_CHOICE: str = "That choice is not an option for this question."
+const REFUSE_ANSWER_SHAPE: str = "Answer a single-choice question with one choice id, a multi-select question with a list of option ids and a fill-in-the-blank question with one text per blank."
+const REFUSE_BLANK_TEXT: str = "Each blank takes one line of printable text of at most 1000 characters."
+const REFUSE_LEARNER_LAST_PAGE: str = "This is the last page. Submit the quiz instead."
+const REFUSE_LEARNER_FIRST_PAGE: str = "There is no previous page: this is the first page, or the quiz does not allow moving back."
+const REFUSE_LEARNER_UNANSWERED: str = "This page has unanswered questions. Answer them, or explicitly allow leaving them unanswered."
+const REFUSE_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
+const REFUSE_PAGE_PROTECTION: str = "Form protection could not be read from the quiz page. Nothing was sent."
+const SAVE_UNKNOWN_MESSAGE: str = "Answer save could not be verified. Read the page before retrying."
+const ADVANCE_UNKNOWN_MESSAGE: str = "Page change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
 const ACCOUNT_FORBIDDEN_MESSAGE: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
 const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
 const REFUSE_START_PASSWORD: str = "This quiz needs a password, which the CLI does not support."
@@ -70,11 +84,11 @@ priv enum StatusParse {
     Ok(StatusArgs)
 }
 
-priv struct LearnerTimer {
-    limit_seconds: u64
-    ends_at: f64
-    auto_submit: bool
-    clock_offset: f64
+pub struct LearnerTimer {
+    pub limit_seconds: u64
+    pub ends_at: f64
+    pub auto_submit: bool
+    pub clock_offset: f64
 }
 
 priv struct SummaryData {
@@ -878,57 +892,16 @@ priv fn parse_xsrf_literal(literal: str) -> Option<Protection> {
     .Some(Protection { token: token.clone(), seed: seed })
 }
 
-priv fn extract_protection(html: str) -> Option<Protection> {
-    let found = Vec.new<Protection>()
-    for script in script_list(html.clone()) {
-        let i: u64 = 0
-        while i < script.len() {
-            let start = find_opt(script.clone(), "\"", i) ?? break
-            let mut_pos = start + 1
-            let closed = false
-            while mut_pos < script.len() {
-                let b = script.byte(mut_pos)
-                if b == '\\' {
-                    if mut_pos + 1 >= script.len() {
-                        break
-                    }
-                    mut_pos += 2
-                    continue
-                }
-                if b == '"' {
-                    closed = true
-                    break
-                }
-                mut_pos += 1
-            }
-            if !closed {
-                break
-            }
-            let end_pos = mut_pos + 1
-            let literal = script[start..end_pos].clone()
-            if find_opt(literal.clone(), "D2L.LP.Web.Authentication.Xsrf.Init", 0) is .Some(_) {
-                match parse_xsrf_literal(literal) {
-                    .Some(found_item) => {
-                        let duplicate = false
-                        for existing in found.clone() {
-                            if existing.token == found_item.token && existing.seed == found_item.seed {
-                                duplicate = true
-                            }
-                        }
-                        if !duplicate {
-                            found.push(found_item)
-                        }
-                    },
-                    .None => (),
-                }
-            }
-            i = end_pos
-        }
-    }
-    if found.len() != 1 {
-        return .None
-    }
-    .Some(found[0].clone())
+priv fn extract_protection(body: Vec<u8>) -> Option<Protection> {
+    let doc = lh.attempt_page.parse_protection(body) ?? return .None
+    let token_node = doc.get_view("token") ?? return .None
+    let token = token_node.as_str() ?? return .None
+    let seed_node = doc.get_view("seed") ?? return .None
+    let seed = seed_node.as_str() ?? return .None
+    .Some(Protection {
+        token: token.clone(),
+        seed: seed.clone(),
+    })
 }
 
 priv fn parse_hidden_fields(form_inner: str) -> Option<Vec<lh.html.Field>> {
@@ -1093,7 +1066,7 @@ priv fn parse_summary(body: Vec<u8>, course_id: u64, quiz_id: u64) -> SummaryPar
     if body.len() > SUMMARY_MAX_BYTES {
         return .Invalid
     }
-    let html = std.text.from_utf8_lossy(body)
+    let html = std.text.from_utf8_lossy(body.clone())
     let lower = std.text.ascii_lower_str(html)
     let form_count: u64 = 0
     let form_at: u64 = 0
@@ -1110,7 +1083,7 @@ priv fn parse_summary(body: Vec<u8>, course_id: u64, quiz_id: u64) -> SummaryPar
     let form_close = find_opt(lower.clone(), "</form", form_open_end + 1) ?? html.len()
     let form_inner = mask_tag_block(html[form_open_end + 1..form_close].clone(), "template")
     let hidden = parse_hidden_fields(form_inner) ?? return .Invalid
-    let protection = extract_protection(html.clone())
+    let protection = extract_protection(body)
     let scripts = script_texts(html.clone())
     let opens_ticks: Option<u64> = match parse_countdown_ticks(scripts.clone()) {
         .NoCountdown => .None,
@@ -3812,7 +3785,7 @@ pub fn release_attempt_lock(fd: i32) needs { lh.native.Native } {
     let _ = lh.native.Native.file_unlock(fd)
 }
 
-priv fn build_multipart_body(boundary: str, fields: Vec<Pair>) -> Option<Vec<u8>> {
+pub fn build_multipart_body(boundary: str, fields: Vec<lh.html.Field>) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
     for field in fields {
         let i: u64 = 0
@@ -3837,12 +3810,12 @@ priv fn build_multipart_body(boundary: str, fields: Vec<Pair>) -> Option<Vec<u8>
     .Some(out.into_vec())
 }
 
-priv fn learner_form_headers(boundary: str, summary_path: str) -> str {
+pub fn learner_form_headers(boundary: str, summary_path: str) -> str {
     let origin = lh.transport.lighthouse_origin()
     "Origin: $origin\r\nUpgrade-Insecure-Requests: 1\r\nCache-Control: max-age=0\r\nReferer: $origin$summary_path\r\nContent-Type: multipart/form-data; boundary=$boundary\r\n"
 }
 
-priv fn document_headers(referer_path: str, reload: bool) -> str {
+pub fn document_headers(referer_path: str, reload: bool) -> str {
     let origin = lh.transport.lighthouse_origin()
     let headers = "Upgrade-Insecure-Requests: 1\r\n"
     if reload {
@@ -3926,7 +3899,7 @@ priv fn learner_cursor_name(course_id: u64, quiz_id: u64) -> str {
     "learner-${course_id}-${quiz_id}.json"
 }
 
-priv fn save_learner_cursor(
+pub fn save_learner_cursor(
     course_id: u64,
     quiz_id: u64,
     value: std.json.Value,
@@ -4014,29 +3987,30 @@ priv fn cursor_active(
     doc.finish()
 }
 
-priv struct CursorPageState {
-    page: u64
-    scopes: str
-    page_id: u64
-    from_page: u64
-    from_change: Option<str>
+pub struct CursorPageState {
+    pub page: u64
+    pub scopes: str
+    pub page_id: u64
+    pub from_page: u64
+    pub from_change: Option<str>
 }
 
-priv struct LearnerCursor {
-    actor_id: u64
-    status: str
-    operation: str
-    has_attempt: bool
-    attempt_id: u64
-    has_page: bool
-    page: u64
-    view_kind: u64
-    tab_id: str
-    frame_page: u64
-    show_incorrect_only: str
-    page_state: Option<CursorPageState>
-    timer: Option<LearnerTimer>
-    timer_unknown: bool
+pub struct LearnerCursor {
+    pub actor_id: u64
+    pub status: str
+    pub operation: str
+    pub has_attempt: bool
+    pub attempt_id: u64
+    pub has_page: bool
+    pub page: u64
+    pub view_kind: u64
+    pub tab_id: str
+    pub frame_page: u64
+    pub show_incorrect_only: str
+    pub page_state: Option<CursorPageState>
+    pub forward_only: Option<bool>
+    pub timer: Option<LearnerTimer>
+    pub timer_unknown: bool
 }
 
 priv fn valid_scopes_text(text: str) -> bool {
@@ -4121,7 +4095,7 @@ priv fn parse_cursor_page_state(
     })
 }
 
-priv enum CursorLoad {
+pub enum CursorLoad {
     Absent
     Unreadable
     Malformed
@@ -4186,7 +4160,7 @@ priv fn round_timer(value: LearnerTimer) -> LearnerTimer {
     }
 }
 
-priv fn stored_timer_value(timer: Option<LearnerTimer>) -> std.json.Value {
+pub fn stored_timer_value(timer: Option<LearnerTimer>) -> std.json.Value {
     match timer {
         .None => .Null,
         .Some(value) => {
@@ -4200,7 +4174,7 @@ priv fn stored_timer_value(timer: Option<LearnerTimer>) -> std.json.Value {
     }
 }
 
-priv fn parse_cursor_timer(value: std.json.Value) -> Option<LearnerTimer> {
+pub fn parse_cursor_timer(value: std.json.Value) -> Option<LearnerTimer> {
     let keys = match value.clone() {
         .Object { keys, .. } => keys,
         _ => return .None,
@@ -4267,7 +4241,7 @@ priv fn cursor_tab_valid(text: str) -> bool {
     true
 }
 
-priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
+pub fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -4373,11 +4347,15 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
             timer_unknown = flag
         },
     }
+    let forward_only: Option<bool> = .None
     match doc.get_view("forward_only") {
         .None => (),
         .Some(value) => {
-            if !value.is_null() && value.as_bool() is .None {
-                return .Malformed
+            if !value.is_null() {
+                match value.as_bool() {
+                    .Some(flag) => forward_only = .Some(flag),
+                    .None => return .Malformed,
+                }
             }
         },
     }
@@ -4484,6 +4462,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
         frame_page: frame_page,
         show_incorrect_only: shown,
         page_state: page_state,
+        forward_only: forward_only,
         timer: timer,
         timer_unknown: timer_unknown,
     })
@@ -4565,7 +4544,7 @@ priv fn encode_scope_query(scopes: str) -> Option<str> {
     .Some(out)
 }
 
-priv fn page_change_from(from_change: Option<str>) -> str {
+pub fn page_change_from(from_change: Option<str>) -> str {
     match from_change {
         .Some(value) => {
             if value == "0" {
@@ -4578,7 +4557,7 @@ priv fn page_change_from(from_change: Option<str>) -> str {
     }
 }
 
-priv fn page_goself_route(
+pub fn page_goself_route(
     course_id: u64,
     quiz_id: u64,
     attempt_id: u64,
@@ -4591,7 +4570,7 @@ priv fn page_goself_route(
     .Some("/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou=${course_id}&isprv=&impcf=&pg=${page}&qi=${quiz_id}&ai=${attempt_id}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=${show}&cft=&d2l_body_type=3&d2l_stateScopes=${encoded}&d2l_stateGroups=&d2l_statePageId=${state.page_id}&d2l_change=${change}")
 }
 
-priv fn cursor_page_request_paths(
+pub fn cursor_page_request_paths(
     course_id: u64,
     quiz_id: u64,
     cursor: LearnerCursor,
@@ -4745,7 +4724,7 @@ priv fn count_timer_var(scripts: str, name: str, kind: u64) -> Option<str> {
     .Some(value)
 }
 
-priv enum TimerParse {
+pub enum TimerParse {
     Unenforced
     Invalid
     Enforced(LearnerTimer)
@@ -4758,7 +4737,7 @@ priv fn timer_clock_offset(headers: str, sent_ns: i64) -> f64 {
     }
 }
 
-priv fn parse_timer(
+pub fn parse_timer(
     body: Vec<u8>,
     quiz_id: u64,
     attempt_id: u64,
@@ -5053,7 +5032,7 @@ priv fn timer_read_result(json_output: bool) -> u8 needs { std.sys.Stdio } {
     attempt_failure("validation", TIMER_MESSAGE, json_output, .None)
 }
 
-priv fn timer_is_up(timer: Option<LearnerTimer>) -> bool needs { std.sys.Clock } {
+pub fn timer_is_up(timer: Option<LearnerTimer>) -> bool needs { std.sys.Clock } {
     match timer {
         .Some(value) => {
             if !value.auto_submit {
@@ -5067,7 +5046,7 @@ priv fn timer_is_up(timer: Option<LearnerTimer>) -> bool needs { std.sys.Clock }
     }
 }
 
-priv fn timer_output_value(timer: Option<LearnerTimer>) -> std.json.Value needs { std.sys.Clock } {
+pub fn timer_output_value(timer: Option<LearnerTimer>) -> std.json.Value needs { std.sys.Clock } {
     match timer {
         .None => .Null,
         .Some(value) => {
@@ -5184,7 +5163,7 @@ priv fn page_success_data(
     .Some(out.finish())
 }
 
-priv enum CursorSettle {
+pub enum CursorSettle {
     Ok
     Failed
 }
@@ -5277,12 +5256,12 @@ priv fn page_login_redirect(location: str) -> bool {
         (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l")
 }
 
-priv enum PageWhoResult {
+pub enum PageWhoResult {
     Ok(u64)
     Failure(str, str)
 }
 
-priv fn open_readonly_api(cfg: lh.transport.Config) -> lh.api.OpenResult needs {
+pub fn open_readonly_api(cfg: lh.transport.Config) -> lh.api.OpenResult needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -5297,7 +5276,7 @@ priv fn open_readonly_api(cfg: lh.transport.Config) -> lh.api.OpenResult needs {
     }
 }
 
-priv fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult needs {
+pub fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult needs {
     lh.native.Native,
 } {
     let cookie = lh.store.cookie_header(api.cookies.clone())
@@ -5372,13 +5351,13 @@ priv fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult 
     }
 }
 
-priv enum PageDetailFetch {
+pub enum PageDetailFetch {
     Ok(Vec<u8>)
     Expired
     Failure(str, str)
 }
 
-priv fn fetch_page_detail(
+pub fn fetch_page_detail(
     cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
@@ -5540,6 +5519,989 @@ pub fn read_images_context(
         cookie_header: cookie_header,
     })
 }
+
+pub struct SnapQuestion {
+    pub qid: u64
+    pub number: u64
+    pub group: str
+    pub tid: u64
+    pub tvid: u64
+    pub ordinal: u64
+    pub kind: str
+    pub supported: bool
+    pub choices: Vec<str>
+    pub current: Vec<str>
+    pub blank_ids: Vec<str>
+    pub saved: bool
+    pub flag_name: str
+}
+
+pub struct SnapPage {
+    pub model: std.json.Value
+    pub page_json: std.json.Value
+    pub course_id: u64
+    pub quiz_id: u64
+    pub attempt_id: u64
+    pub page: u64
+    pub questions: Vec<SnapQuestion>
+    pub flags: Vec<lh.html.Field>
+    pub count_name: str
+    pub flags_ok: bool
+    pub has_next: bool
+    pub has_previous: bool
+}
+
+pub fn parse_answer_qid(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 || text.byte(0) < '1' || text.byte(0) > '9' {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value == 0 || value >= 1000000000000000000 {
+        return .None
+    }
+    .Some(value)
+}
+
+pub fn valid_answer_document(doc: std.json.Value) -> Option<()> {
+    let keys = match doc.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return .None,
+    }
+    let values = match doc {
+        .Object { values, .. } => values.clone(),
+        _ => return .None,
+    }
+    if keys.len() == 0 {
+        return .None
+    }
+    let seen = Vec.new<u64>()
+    let i: u64 = 0
+    while i < keys.len() {
+        let qid = parse_answer_qid(keys[i].clone()) ?? return .None
+        for existing in seen.clone() {
+            if existing == qid {
+                return .None
+            }
+        }
+        seen.push(qid)
+        let valid = match values[i].clone() {
+            .Str { .. } => true,
+            .List { items } => {
+                let list_ok = true
+                for item in items {
+                    if !item.is_str() {
+                        list_ok = false
+                    }
+                }
+                list_ok
+            },
+            _ => false,
+        }
+        if !valid {
+            return .None
+        }
+        i += 1
+    }
+    .Some(())
+}
+
+pub enum AnswersParse {
+    Ok(std.json.Value)
+    Invalid
+}
+
+pub fn parse_answers_document(text: str) -> AnswersParse {
+    let doc = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Invalid,
+    }
+    match valid_answer_document(doc.clone()) {
+        .Some(_) => .Ok(doc),
+        .None => .Invalid,
+    }
+}
+
+pub fn json_question_flag_name(model: std.json.Value, qid: u64) -> Option<str> {
+    let flags = match model.get_view("flag_names") {
+        .Some(value) => match value {
+            .List { items } => items.clone(),
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    for item in flags {
+        let id = match item.get_view("question_id") {
+            .Some(v) => v.as_u64() ?? 0,
+            .None => 0,
+        }
+        if id == qid {
+            match item.get_view("name") {
+                .Some(v) => return .Some(v.as_str()?.clone()),
+                .None => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn snap_from_model(model: std.json.Value) -> Option<SnapPage> {
+    let public_page = match model.get_view("page") {
+        .Some(value) => value.clone(),
+        .None => return .None,
+    };
+    let course_id = match public_page.get_view("course_id") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let quiz_id = match public_page.get_view("quiz_id") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let attempt_id = match public_page.get_view("attempt_id") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let page_number = match public_page.get_view("page") {
+        .Some(v) => v.as_u64() ?? return .None,
+        .None => return .None,
+    }
+    let has_next = match public_page.get_view("has_next_control") {
+        .Some(v) => v.as_bool() ?? return .None,
+        .None => return .None,
+    }
+    let has_previous = match public_page.get_view("has_previous_control") {
+        .Some(v) => v.as_bool() ?? return .None,
+        .None => return .None,
+    }
+    let model_questions = match model.get_view("questions") {
+        .Some(value) => match value {
+            .List { items } => items.clone(),
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let questions = Vec.new<SnapQuestion>()
+    for item in model_questions {
+        let qid = match item.get_view("question_id") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None,
+        }
+        let number = match item.get_view("number") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None,
+        }
+        let group = match item.get_view("group") {
+            .Some(v) => v.as_str()?.clone(),
+            .None => return .None,
+        }
+        let tid = match item.get_view("tid") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None,
+        }
+        let tvid = match item.get_view("tvid") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None,
+        }
+        let ordinal = match item.get_view("ordinal") {
+            .Some(v) => v.as_u64() ?? return .None,
+            .None => return .None,
+        }
+        let kind = match item.get_view("kind") {
+            .Some(v) => v.as_str()?.clone(),
+            .None => return .None,
+        }
+        let supported = match item.get_view("supported") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        let choices = Vec.new<str>()
+        if item.get_view("choices") is .Some(choice_value) {
+            match choice_value {
+                .List { items } => {
+                    for choice in items {
+                        match choice.get_view("choice_id") {
+                            .Some(v) => choices.push(v.as_str()?.clone()),
+                            .None => return .None,
+                        }
+                    }
+                },
+                _ => return .None,
+            }
+        }
+        let current = Vec.new<str>()
+        let blank_ids = Vec.new<str>()
+        if kind == "fill-blank" {
+            match item.get_view("blanks") {
+                .Some(blank_value) => match blank_value {
+                    .List { items } => {
+                        for blank in items {
+                            match blank.get_view("blank_id") {
+                                .Some(v) => blank_ids.push(v.as_str()?.clone()),
+                                .None => return .None,
+                            }
+                            match blank.get_view("value") {
+                                .Some(v) => current.push(v.as_str()?.clone()),
+                                .None => return .None,
+                            }
+                        }
+                    },
+                    _ => return .None,
+                },
+                .None => return .None,
+            }
+        } else {
+            match item.get_view("selected_choice_ids") {
+                .Some(selected_value) => match selected_value {
+                    .List { items } => {
+                        for selected in items {
+                            current.push(selected.as_str()?.clone())
+                        }
+                    },
+                    _ => return .None,
+                },
+                .None => return .None,
+            }
+        }
+        let saved = match item.get_view("saved") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        let flag_name = json_question_flag_name(model.clone(), qid) ?? "".clone()
+        questions.push(SnapQuestion {
+            qid: qid,
+            number: number,
+            group: group,
+            tid: tid,
+            tvid: tvid,
+            ordinal: ordinal,
+            kind: kind,
+            supported: supported,
+            choices: choices,
+            current: current,
+            blank_ids: blank_ids,
+            saved: saved,
+            flag_name: flag_name,
+        })
+    }
+    let flags = Vec.new<lh.html.Field>()
+    if model.get_view("flag_values") is .Some(flag_value) {
+        match flag_value {
+            .Object { keys, values } => {
+                let i: u64 = 0
+                while i < keys.len() {
+                    let value_text = values[i].as_str() ?? return .None
+                    flags.push(lh.html.Field { name: keys[i].clone(), value: value_text.clone() })
+                    i += 1
+                }
+            },
+            _ => return .None,
+        }
+    }
+    let count_name = match model.get_view("flag_count_name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let flags_ok = match model.get_view("flags_ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    .Some(SnapPage {
+        model: model,
+        page_json: public_page,
+        course_id: course_id,
+        quiz_id: quiz_id,
+        attempt_id: attempt_id,
+        page: page_number,
+        questions: questions,
+        flags: flags,
+        count_name: count_name.clone(),
+        flags_ok: flags_ok,
+        has_next: has_next,
+        has_previous: has_previous,
+    })
+}
+
+pub fn snap_question_index(snap: SnapPage, qid: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < snap.questions.len() {
+        if snap.questions[i].qid == qid {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn snap_flag_value(snap: SnapPage, name: str) -> Option<str> {
+    for field in snap.flags.clone() {
+        if field.name == name {
+            return .Some(field.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn snap_set_flag(mut snap: SnapPage, name: str, value: str) {
+    let i: u64 = 0
+    while i < snap.flags.len() {
+        if snap.flags[i].name == name {
+            snap.flags[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    snap.flags.push(lh.html.Field { name: name, value: value })
+}
+
+pub fn snap_values_any(value: Vec<str>) -> bool {
+    for item in value {
+        if !item.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn trim_blank_outer_spaces(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = text.len()
+    while start < end && text.byte(start) == ' ' {
+        start += 1
+    }
+    while end > start && text.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+pub fn valid_blank_text(text: str) -> bool {
+    if std.text.char_count(text.clone()) > 1000 {
+        return false
+    }
+    for c in text.chars() {
+        let cp: u32 = c
+        if !page_char_printable_helper(cp) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn page_char_printable_helper(cp: u32) -> bool {
+    if cp == 32 {
+        return true
+    }
+    if cp < 32 || cp == 127 || (cp >= 0x80 && cp <= 0x9f) {
+        return false
+    }
+    if cp == 0x61c || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e) ||
+       (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff || (cp >= 0xfff9 && cp <= 0xfffb) ||
+       (cp >= 0xe0000 && cp <= 0xe007f) {
+        return false
+    }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_whitespace(ch) {
+            return false
+        }
+    }
+    true
+}
+
+pub enum AnswerApply {
+    Ok
+    Unsupported
+    NotOnPage
+    NotChoice
+    Shape
+    BlankText
+}
+
+pub fn snap_apply_answers(mut snap: SnapPage, doc: std.json.Value) -> AnswerApply {
+    for question in snap.questions.clone() {
+        if !question.supported {
+            return .Unsupported
+        }
+    }
+    let keys = match doc.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return .Shape,
+    }
+    let values = match doc {
+        .Object { values, .. } => values.clone(),
+        _ => return .Shape,
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        let qid = parse_answer_qid(keys[i].clone()) ?? return .Shape
+        let index = snap_question_index(snap.clone(), qid) ?? return .NotOnPage
+        let question = snap.questions[index].clone()
+        if question.kind == "single-choice" {
+            let answer = match values[i].as_str() {
+                .Some(text) => text.clone(),
+                .None => return .Shape,
+            }
+            let found = false
+            for choice in question.choices.clone() {
+                if choice == answer {
+                    found = true
+                }
+            }
+            if !found {
+                return .NotChoice
+            }
+            let replacement = Vec.new<str>()
+            replacement.push(answer)
+            snap.questions[index].current = replacement
+        } else if question.kind == "multi-select" {
+            let requested = match values[i].clone() {
+                .List { items } => items.clone(),
+                _ => return .Shape,
+            }
+            let picked = Vec.new<str>()
+            for item in requested.clone() {
+                let text = match item.as_str() {
+                    .Some(value) => value.clone(),
+                    .None => return .Shape,
+                }
+                for existing in picked.clone() {
+                    if existing == text {
+                        return .Shape
+                    }
+                }
+                let offered = false
+                for choice in question.choices.clone() {
+                    if choice == text {
+                        offered = true
+                    }
+                }
+                if !offered {
+                    return .NotChoice
+                }
+                picked.push(text)
+            }
+            let ordered = Vec.new<str>()
+            for choice in question.choices.clone() {
+                if picked.contains(choice.clone()) {
+                    ordered.push(choice)
+                }
+            }
+            snap.questions[index].current = ordered
+        } else if question.kind == "fill-blank" {
+            let requested = match values[i].clone() {
+                .List { items } => items.clone(),
+                _ => return .Shape,
+            }
+            if requested.len() != question.blank_ids.len() {
+                return .Shape
+            }
+            let cleaned = Vec.new<str>()
+            for item in requested {
+                let text = match item.as_str() {
+                    .Some(value) => value.clone(),
+                    .None => return .Shape,
+                }
+                if !valid_blank_text(text.clone()) {
+                    return .BlankText
+                }
+                cleaned.push(trim_blank_outer_spaces(text))
+            }
+            snap.questions[index].current = cleaned
+        } else {
+            return .Unsupported
+        }
+        i += 1
+    }
+    .Ok
+}
+
+pub fn snap_unanswered(snap: SnapPage) -> bool {
+    for question in snap.questions {
+        if question.current.len() == 0 {
+            return true
+        }
+        for value in question.current {
+            if value.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn snap_answers_json(snap: SnapPage) -> Option<std.json.Value> {
+    let answers = obj()
+    for question in snap.questions {
+        if !question.supported {
+            return .None
+        }
+        if question.kind == "single-choice" {
+            if question.current.len() > 1 {
+                return .None
+            }
+            if question.current.len() == 1 {
+                answers.push(question.group.clone(), strv(question.current[0].clone()))
+            }
+        } else if question.kind == "multi-select" {
+            for choice in question.choices.clone() {
+                let found = false
+                for selected in question.current.clone() {
+                    if selected == choice {
+                        found = true
+                    }
+                }
+                if found {
+                    answers.push("${question.group}_${choice}", strv("1".clone()))
+                }
+            }
+        } else if question.kind == "fill-blank" {
+            if question.current.len() != question.blank_ids.len() {
+                return .None
+            }
+            let i: u64 = 0
+            while i < question.blank_ids.len() {
+                answers.push(
+                    "${question.group}_${question.blank_ids[i]}",
+                    strv(question.current[i].clone()),
+                )
+                i += 1
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(answers.finish())
+}
+
+pub fn snap_flags_json(snap: SnapPage) -> std.json.Value {
+    let overrides = obj()
+    for field in snap.flags {
+        overrides.push(field.name, strv(field.value))
+    }
+    overrides.finish()
+}
+
+pub fn snap_flags_equal(left: SnapPage, right: SnapPage) -> bool {
+    if left.flags.len() != right.flags.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < left.flags.len() {
+        if left.flags[i].name != right.flags[i].name || left.flags[i].value != right.flags[i].value {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn snap_same_shape(original: SnapPage, readback: SnapPage) -> bool {
+    if original.questions.len() != readback.questions.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < original.questions.len() {
+        let a = original.questions[i].clone()
+        let b = readback.questions[i].clone()
+        if a.qid != b.qid || a.number != b.number || a.group != b.group || a.tid != b.tid ||
+           a.tvid != b.tvid || a.ordinal != b.ordinal || a.kind != b.kind ||
+           a.choices != b.choices || a.blank_ids != b.blank_ids {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn snap_confirms(
+    original: SnapPage,
+    readback: SnapPage,
+    sent_qids: Vec<u64>,
+) -> bool {
+    if !snap_same_shape(original.clone(), readback.clone()) {
+        return false
+    }
+    if !snap_flags_equal(original.clone(), readback.clone()) {
+        return false
+    }
+    let i: u64 = 0
+    while i < readback.questions.len() {
+        let q = readback.questions[i].clone()
+        if !q.supported || q.current != original.questions[i].current {
+            return false
+        }
+        let answered = false
+        for sent in sent_qids.clone() {
+            if sent == q.qid && snap_values_any(q.current.clone()) {
+                if !q.saved {
+                    return false
+                }
+                answered = true
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn snap_update_flags(
+    mut snap: SnapPage,
+    saved: Vec<u64>,
+    unsaved: Vec<u64>,
+) -> bool {
+    let mut_count: i64 = 0
+    if !snap.count_name.is_empty() {
+        let count_text = snap_flag_value(snap.clone(), snap.count_name.clone()) ?? return false
+        mut_count = std.num.parse_i64(count_text) ?? return false
+    }
+    for qid in unsaved {
+        let index = snap_question_index(snap.clone(), qid) ?? return false
+        let name = snap.questions[index].flag_name.clone()
+        if name.is_empty() {
+            return false
+        }
+        let old = snap_flag_value(snap.clone(), name.clone()) ?? return false
+        if old != "0" && old != "1" {
+            return false
+        }
+        if old == "1" {
+            snap_set_flag(mut snap, name, "0".clone())
+            mut_count = mut_count - 1
+        }
+    }
+    for qid in saved {
+        let index = snap_question_index(snap.clone(), qid) ?? return false
+        let name = snap.questions[index].flag_name.clone()
+        if name.is_empty() {
+            return false
+        }
+        let old = snap_flag_value(snap.clone(), name.clone()) ?? return false
+        if old != "0" && old != "1" {
+            return false
+        }
+        if old == "0" {
+            snap_set_flag(mut snap, name, "1".clone())
+            mut_count = mut_count + 1
+        }
+    }
+    if !snap.count_name.is_empty() {
+        snap_set_flag(mut snap, snap.count_name.clone(), "${mut_count}".clone())
+    }
+    true
+}
+
+pub fn patch_learner_cursor(
+    course_id: u64,
+    quiz_id: u64,
+    patch: std.json.Value,
+) -> CursorSettle needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let patch_keys = match patch.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return .Failed,
+    }
+    let patch_values = match patch {
+        .Object { values, .. } => values.clone(),
+        _ => return .Failed,
+    }
+    let name = learner_cursor_name(course_id, quiz_id)
+    let outcome = lh.store.read_blob(
+        name,
+        "learner_attempt".clone(),
+        lh.transport.lighthouse_origin(),
+        SUMMARY_MAX_BYTES,
+    )
+    let text = match outcome {
+        .Ok(value) => value,
+        _ => return .Failed,
+    }
+    let doc = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Failed,
+    }
+    let keys = match doc.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return .Failed,
+    }
+    let values = match doc {
+        .Object { values, .. } => values.clone(),
+        _ => return .Failed,
+    }
+    let out = obj()
+    let seen_patch = Vec.new<str>()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let found = false
+        let pj: u64 = 0
+        while pj < patch_keys.len() {
+            if patch_keys[pj] == key {
+                out.push(key.clone(), patch_values[pj].clone())
+                seen_patch.push(key.clone())
+                found = true
+            }
+            pj += 1
+        }
+        if !found {
+            out.push(key, values[i].clone())
+        }
+        i += 1
+    }
+    let pj: u64 = 0
+    while pj < patch_keys.len() {
+        let key = patch_keys[pj].clone()
+        if !vec_contains_str(seen_patch.clone(), key.clone()) {
+            out.push(key, patch_values[pj].clone())
+        }
+        pj += 1
+    }
+    match save_learner_cursor(course_id, quiz_id, out.finish()) {
+        .Ok => .Ok,
+        _ => .Failed,
+    }
+}
+
+pub fn vec_contains_str(items: Vec<str>, wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn action_status_patch(status: str, operation: str) -> std.json.Value {
+    let patch = obj()
+    patch.push("status", strv(status))
+    if operation.is_empty() {
+        patch.push("operation", .Null)
+    } else {
+        patch.push("operation", strv(operation))
+    }
+    patch.finish()
+}
+
+pub fn active_success_patch(page: Option<u64>, page_state: Option<std.json.Value>) -> std.json.Value {
+    let patch = obj()
+    patch.push("status", strv("active"))
+    patch.push("operation", .Null)
+    match page {
+        .Some(value) => patch.push("page", uintv(value)),
+        .None => (),
+    }
+    match page_state {
+        .Some(value) => patch.push("page_state", value),
+        .None => {
+            if page is .Some(_) {
+                patch.push("page_state", .Null)
+            }
+        },
+    }
+    patch.finish()
+}
+
+pub fn restore_active_cursor(course_id: u64, quiz_id: u64) {
+    let _ = patch_learner_cursor(
+        course_id,
+        quiz_id,
+        action_status_patch("active".clone(), "".clone()),
+    )
+}
+
+pub struct HitGenerator {
+    pub seed: str
+    pub last_tick: i64
+    pub counter: u64
+}
+
+pub fn hit_generator(seed: str) -> HitGenerator {
+    HitGenerator {
+        seed: seed,
+        last_tick: -1,
+        counter: 1,
+    }
+}
+
+pub fn next_hit_code(mut hit: HitGenerator) -> str needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ms = now_ns / 1000000
+    let tick = if now_ms > hit.last_tick { now_ms } else { hit.last_tick }
+    let next_counter = (hit.counter + 1) % 10
+    let adjusted = if tick == hit.last_tick && next_counter == 0 { tick + 1 } else { tick }
+    hit.counter = next_counter
+    hit.last_tick = adjusted
+    let raw = adjusted % 100000000
+    let remainder = if raw < 0 { raw + 100000000 } else { raw }
+    "${hit.seed}${remainder}${hit.counter}"
+}
+
+pub struct FetchedWritePage {
+    pub snap: SnapPage
+    pub token: str
+    pub seed: str
+}
+
+pub enum FetchWriteResult {
+    Ok(FetchedWritePage)
+    Failure(str, str)
+}
+
+pub fn fetch_write_page(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    cursor: LearnerCursor,
+) -> FetchWriteResult needs { lh.native.Native } {
+    let paths = match cursor_page_request_paths(course_id, quiz_id, cursor.clone()) {
+        .Some(value) => value,
+        .None => return .Failure("validation".clone(), CHECKPOINT_INVALID_MESSAGE.clone()),
+    }
+    let headers = document_headers(paths.1.clone(), true)
+    let body = match fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api,
+        paths.0,
+        headers,
+    ) {
+        .Ok(value) => value,
+        .Expired => return .Failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()),
+        .Failure(code, message) => return .Failure(code, message),
+    }
+    let model = match lh.attempt_page.parse_write_model(
+        body.clone(),
+        course_id,
+        quiz_id,
+        cursor.attempt_id,
+        cursor.page,
+    ) {
+        .Ok(value) => value,
+        .Invalid => return .Failure("validation".clone(), NOT_CURRENT_MESSAGE.clone()),
+        .Refused => return .Failure("refused".clone(), REFUSE_LEARNER_FORM.clone()),
+    }
+    let token_opt: Option<str> = match model.get_view("protection_token") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    let seed_opt: Option<str> = match model.get_view("protection_seed") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    let snap = match snap_from_model(model) {
+        .Some(value) => value,
+        .None => return .Failure("refused".clone(), REFUSE_LEARNER_FORM.clone()),
+    }
+    let token = token_opt ?? return .Failure("refused".clone(), REFUSE_PAGE_PROTECTION.clone())
+    let seed = seed_opt ?? return .Failure("refused".clone(), REFUSE_PAGE_PROTECTION.clone())
+    .Ok(FetchedWritePage {
+        snap: snap,
+        token: token,
+        seed: seed,
+    })
+}
+
+pub fn readback_body_for_view(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    cursor: LearnerCursor,
+) -> Option<Vec<u8>> needs { lh.native.Native } {
+    let paths = match cursor_page_request_paths(course_id, quiz_id, cursor) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let headers = document_headers(paths.1.clone(), true)
+    match fetch_page_detail(
+        lh.transport.clone_config(cfg),
+        api,
+        paths.0,
+        headers,
+    ) {
+        .Ok(body) => .Some(body),
+        _ => .None,
+    }
+}
+
+pub fn post_page_reply(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    path: str,
+    fields: Vec<lh.html.Field>,
+    referer_path: str,
+) -> Option<Vec<u8>> needs { lh.native.Native } {
+    let boundary_bytes = Vec.filled<u8>(16, 0)
+    if lh.native.Native.random(mut boundary_bytes) != 1 {
+        return .None
+    }
+    let boundary = std.enc.hex_str(boundary_bytes)
+    let body = build_multipart_body(boundary.clone(), fields) ?? return .None
+    let headers = learner_form_headers(boundary.clone(), referer_path.clone())
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        lh.transport.lighthouse_origin(),
+        path,
+        cookie,
+        headers,
+        body,
+        PAGE_TIMEOUT_MS,
+        SUMMARY_MAX_BYTES,
+    )
+    match response {
+        .Ok(resp) => {
+            if resp.status == 200 {
+                .Some(resp.body)
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn build_snap_form(
+    snap: SnapPage,
+    action_param: str,
+    tab_id: str,
+    hit_code: str,
+    token: str,
+) -> Option<Vec<lh.html.Field>> {
+    let answers = snap_answers_json(snap.clone()) ?? return .None
+    let flags = snap_flags_json(snap)
+    match lh.attempt_page.build_page_form_fields(
+        snap.model.clone(),
+        "Update".clone(),
+        action_param,
+        tab_id,
+        hit_code,
+        token,
+        answers,
+        flags,
+    ) {
+        .Ok(fields) => .Some(fields),
+        .Refused => .None,
+    }
+}
+
+pub fn snap_question_current(snap: SnapPage, qid: u64) -> Option<Vec<str>> {
+    let index = snap_question_index(snap, qid) ?? return .None
+    .Some(snap.questions[index].current.clone())
+}
+
 
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
@@ -6360,7 +7322,14 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         )
     }
     let boundary = std.enc.hex_str(boundary_bytes)
-    let post_body = match build_multipart_body(boundary.clone(), fields) {
+    let http_fields = Vec.new<lh.html.Field>()
+    for field in fields {
+        http_fields.push(lh.html.Field {
+            name: field.name.clone(),
+            value: field.value.clone(),
+        })
+    }
+    let post_body = match build_multipart_body(boundary.clone(), http_fields) {
         .Some(value) => value,
         .None => return attempt_failure(
             "refused",
