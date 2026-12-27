@@ -1,0 +1,763 @@
+"""Differential safety cases for learner quiz attempt start (ATT-02)."""
+from __future__ import annotations
+
+import fcntl
+import os
+import signal
+import stat
+import subprocess
+import time
+from html import escape
+from pathlib import Path
+from typing import Any
+
+from read_parity.support import ORIGIN, expect_exit
+from write_parity.cases_attempt import (
+    ASSERT_PARITY,
+    OTHER_UNSETTLED_MESSAGE,
+    POST_SUMMARY,
+    QUIZ_DETAIL_PATH,
+    START_NO_ID_MESSAGE,
+    SUMMARY_PATH,
+    SUMMARY_ROUTE,
+    TAB_ID,
+    WHOAMI_PATH,
+    _assert_refusal,
+    _assert_start_error,
+    _assertion_label,
+    _attempt_frame_route,
+    _check_fresh_cursor,
+    _decrypt_cursor,
+    _learner_page,
+    _page_route,
+    _process_page,
+    _start_routes,
+    _summary_page,
+    _timer_header,
+    _timer_route,
+    start_argv,
+)
+from write_parity.support import (
+    DropConnection,
+    Reply,
+    Result,
+    assert_no_secrets_in_result,
+    assert_requests,
+    case_registry,
+    install_routes,
+    json_reply,
+    mute_fixture_errors,
+    parse_success,
+    seed_cookies,
+    text_reply,
+)
+
+CASES, case = case_registry()
+
+CURSOR_NAME = "learner-10-20.json"
+LOCK_NAME = "learner-10-20.lock"
+START_UNKNOWN_MESSAGE = "Quiz start could not be verified. Read the quiz state before starting again."
+FRESH_INTENT = {
+    "version": 1,
+    "origin": ORIGIN,
+    "mode": "learner",
+    "actor_id": 4242,
+    "course_id": 10,
+    "quiz_id": 20,
+    "status": "uncertain",
+    "operation": "start",
+    "attempt_id": None,
+    "page": None,
+    "timer": None,
+    "forward_only": False,
+}
+KEPT_INTENT = {
+    "version": 1,
+    "origin": ORIGIN,
+    "mode": "learner",
+    "actor_id": 4242,
+    "course_id": 10,
+    "quiz_id": 20,
+    "status": "uncertain",
+    "operation": "start",
+    "attempt_id": 30,
+    "page": 1,
+    "timer": None,
+    "forward_only": False,
+    "tab_id": TAB_ID,
+    "frame_page": 1,
+    "show_incorrect_only": "true",
+    "page_state": None,
+}
+CONTINUE_ACTIVE_CURSOR = {
+    "version": 1,
+    "origin": ORIGIN,
+    "mode": "learner",
+    "actor_id": 4242,
+    "course_id": 10,
+    "quiz_id": 20,
+    "status": "active",
+    "operation": None,
+    "attempt_id": 30,
+    "page": 2,
+    "timer": None,
+    "forward_only": False,
+    "tab_id": TAB_ID,
+    "frame_page": 2,
+    "show_incorrect_only": "true",
+    "page_state": None,
+}
+
+
+def _install_flow(
+    tc: Any,
+    summary: bytes,
+    *,
+    post: Any = None,
+    page: int = 1,
+    attempt_id: int = 30,
+    resume: bool = False,
+    process_tab_id: str | None = TAB_ID,
+) -> dict[str, str]:
+    query = f"ou=10&qi=20&isprv=&fromQB=0&inProgress={1 if resume else 0}"
+    outer = f"/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l?{query}"
+    inner = f"/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l?{query}"
+    process = f"/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l?{query}"
+    frame = _attempt_frame_route(page, attempt_id)
+    timer = _timer_route(attempt_id)
+    learner_page = _page_route(page, attempt_id)
+    routes = _start_routes(summary)
+    routes[("POST", SUMMARY_ROUTE)] = (
+        post if post is not None else Reply(status=302, headers={"Location": outer})
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = text_reply(
+        f'<iframe src="{escape(inner, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l")] = text_reply(
+        f'<iframe name="hiddenFrame" src="{escape(process, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l")] = text_reply(
+        _process_page(attempt_id=attempt_id, page=page, tab_id=process_tab_id).decode(),
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = text_reply(
+        f'<iframe name="headerFrame" src="{escape(timer, quote=True)}"></iframe>'
+        f'<iframe name="pageFrame" src="{escape(learner_page, quote=True)}"></iframe>',
+        content_type="text/html; charset=utf-8",
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = text_reply(
+        _timer_header(attempt_id=attempt_id).decode(), content_type="text/html; charset=utf-8"
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l")] = text_reply(
+        _learner_page(
+            page=page,
+            attempt_id=attempt_id,
+            question_id=101 if page == 1 else 101 + page,
+            ordinal=page,
+        ).decode(),
+        content_type="text/html; charset=utf-8",
+    )
+    install_routes(tc, routes)
+    return {
+        "post": f"{SUMMARY_ROUTE}?qi=20&ou=10&cfql=0&inProgress={'true' if resume else 'false'}",
+        "outer": outer,
+        "inner": inner,
+        "process": process,
+        "frame": frame,
+        "timer": timer,
+        "learner_page": learner_page,
+    }
+
+
+def _lock_state(lock_path: Path) -> dict[str, Any]:
+    if not lock_path.exists():
+        return {"exists": False}
+    info: dict[str, Any] = {
+        "exists": True,
+        "regular": stat.S_ISREG(lock_path.lstat().st_mode),
+        "mode": stat.S_IMODE(lock_path.lstat().st_mode),
+    }
+    if not info["regular"]:
+        return info
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            info["busy"] = True
+        else:
+            info["busy"] = False
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+    return info
+
+
+def _observe_at_post(
+    tc: Any,
+    observed: dict[str, Any],
+) -> None:
+    cursor_path = tc.config / CURSOR_NAME
+    lock_path = tc.config / LOCK_NAME
+    cursor: dict[str, Any] = {"exists": cursor_path.exists()}
+    if cursor_path.exists():
+        cursor["regular"] = stat.S_ISREG(cursor_path.lstat().st_mode)
+        cursor["mode"] = stat.S_IMODE(cursor_path.lstat().st_mode)
+        if cursor["regular"]:
+            raw = cursor_path.read_bytes()
+            cursor["raw"] = raw
+            cursor["state"] = _decrypt_cursor(tc, cursor_path)
+    observed["cursor"] = cursor
+    observed["lock"] = _lock_state(lock_path)
+
+
+def _assert_cursor_sealed(
+    cursor: dict[str, Any],
+    expected_state: dict[str, Any],
+    cookies: dict[str, str],
+    label: str,
+) -> None:
+    if not cursor.get("exists"):
+        raise AssertionError(f"{label}: learner cursor does not exist")
+    if not cursor.get("regular"):
+        raise AssertionError(f"{label}: learner cursor is not a regular file")
+    if cursor.get("mode") != 0o600:
+        raise AssertionError(f"{label}: learner cursor mode is {cursor.get('mode'):o}, not 0600")
+    raw = cursor.get("raw")
+    if not isinstance(raw, bytes):
+        raise AssertionError(f"{label}: learner cursor bytes were not observed")
+    for marker in (
+        b'"actor_id"',
+        b'"status"',
+        b'"operation"',
+        b'"attempt_id"',
+        b"SESSION_SENTINEL",
+    ):
+        if marker in raw:
+            raise AssertionError(f"{label}: learner cursor leaks plaintext marker {marker!r}")
+    for value in cookies.values():
+        if value.encode() in raw:
+            raise AssertionError(f"{label}: learner cursor contains a plaintext cookie value")
+    state = cursor.get("state")
+    if state != expected_state:
+        raise AssertionError(
+            f"{label}: sealed learner intent mismatch: {state!r} != {expected_state!r}"
+        )
+
+
+def _assert_lock_busy(lock: dict[str, Any], label: str) -> None:
+    if not lock.get("exists"):
+        raise AssertionError(f"{label}: learner lock file does not exist during POST")
+    if not lock.get("regular"):
+        raise AssertionError(f"{label}: learner lock file is not a regular file")
+    if lock.get("mode") != 0o600:
+        raise AssertionError(f"{label}: learner lock mode is {lock.get('mode'):o}, not 0600")
+    if lock.get("busy") is not True:
+        raise AssertionError(f"{label}: learner lock was not held exclusively during POST")
+
+
+def _assert_lock_free(tc: Any, label: str) -> dict[str, Any]:
+    lock = _lock_state(tc.config / LOCK_NAME)
+    if lock.get("exists") is not True:
+        raise AssertionError(f"{label}: learner lock file does not exist after exit")
+    if lock.get("regular") is not True:
+        raise AssertionError(f"{label}: learner lock file is not a regular file")
+    if lock.get("mode") != 0o600:
+        raise AssertionError(f"{label}: learner lock mode is {lock.get('mode'):o}, not 0600")
+    if lock.get("busy") is not False:
+        raise AssertionError(f"{label}: learner lock was not released after exit: {lock!r}")
+    return lock
+
+
+def _assert_cursor_file(
+    tc: Any,
+    cookies: dict[str, str],
+    expected_state: dict[str, Any],
+    label: str,
+) -> dict[str, Any]:
+    path = tc.config / CURSOR_NAME
+    cursor: dict[str, Any] = {"exists": path.exists()}
+    if path.exists():
+        cursor["regular"] = stat.S_ISREG(path.lstat().st_mode)
+        cursor["mode"] = stat.S_IMODE(path.lstat().st_mode)
+        if cursor["regular"]:
+            cursor["raw"] = path.read_bytes()
+            cursor["state"] = _decrypt_cursor(tc, path)
+    _assert_cursor_sealed(cursor, expected_state, cookies, label)
+    return {"exists": True, "mode": cursor["mode"], "state": cursor["state"], "raw": cursor["raw"]}
+
+
+@case(
+    "ATT-02-attempt-start-intent-lock-fresh",
+    "fresh attempt start holds the exclusive learner lock and a sealed actor-bound uncertain intent before POST",
+    "ATT-02",
+)
+def att_02_attempt_start_intent_lock_fresh(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    summary = _summary_page()
+    observed: dict[str, Any] = {}
+    holder: dict[str, str] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed)
+        return Reply(status=302, headers={"Location": holder["outer"]})
+
+    paths = _install_flow(tc, summary, post=_post)
+    holder.update(paths)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "fresh-intent-lock", ASSERT_PARITY)
+    expect_exit(result, 0, tagged)
+    data = parse_success(tc, result, tagged)
+    if data.get("attempt_id") != 30 or data.get("page") != 1:
+        raise AssertionError(f"{tagged}: unexpected success data: {data!r}")
+    _assert_cursor_sealed(observed.get("cursor", {}), FRESH_INTENT, cookies, tagged)
+    _assert_lock_busy(observed.get("lock", {}), tagged)
+
+    expected_requests = [
+        ("GET", WHOAMI_PATH),
+        ("GET", QUIZ_DETAIL_PATH),
+        ("GET", "/d2l/lms/quizzing/user/quiz_summary.d2l?qi=20&ou=10"),
+        ("POST", paths["post"]),
+        ("GET", paths["outer"]),
+        ("GET", paths["inner"]),
+        ("GET", paths["process"]),
+        ("GET", paths["frame"]),
+        ("GET", paths["timer"]),
+        ("GET", paths["learner_page"]),
+    ]
+    assert_requests(result, expected_requests, tagged, cookies=cookies)
+    _check_fresh_cursor(tc, cookies, secrets, tag=tagged)
+    lock_after = _lock_state(tc.config / LOCK_NAME)
+    if lock_after.get("exists") is not True or lock_after.get("busy") is not False:
+        raise AssertionError(f"{tagged}: learner lock was not free after exit: {lock_after!r}")
+    assert_no_secrets_in_result(result, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": observed["cursor"]["state"],
+        "lock_at_post": observed["lock"],
+        "lock_after": lock_after,
+        "attempt_id": data["attempt_id"],
+    }
+
+
+@case(
+    "ATT-02-attempt-start-intent-lock-continue",
+    "continue attempt start holds the exclusive learner lock and seals kept-attempt uncertain intent before POST",
+    "ATT-02",
+)
+def att_02_attempt_start_intent_lock_continue(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    _install_flow(tc, _summary_page(), page=1, attempt_id=30, resume=False)
+    first = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(first, 0, "continue-setup")
+    _check_fresh_cursor(tc, cookies, secrets, tag="continue-setup")
+
+    summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    observed: dict[str, Any] = {}
+    holder: dict[str, str] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed)
+        return Reply(status=302, headers={"Location": holder["outer"]})
+
+    paths = _install_flow(
+        tc,
+        summary,
+        post=_post,
+        page=2,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=None,
+    )
+    holder.update(paths)
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(tc, "continue-intent-lock", ASSERT_PARITY)
+    expect_exit(result, 0, tagged)
+    data = parse_success(tc, result, tagged)
+    if (
+        data.get("attempt_id") != 30
+        or data.get("page") != 2
+        or data.get("resumed") is not True
+    ):
+        raise AssertionError(f"{tagged}: unexpected continue data: {data!r}")
+    _assert_cursor_sealed(observed.get("cursor", {}), KEPT_INTENT, cookies, tagged)
+    _assert_lock_busy(observed.get("lock", {}), tagged)
+
+    expected_requests = [
+        ("GET", WHOAMI_PATH),
+        ("GET", QUIZ_DETAIL_PATH),
+        ("GET", "/d2l/lms/quizzing/user/quiz_summary.d2l?qi=20&ou=10"),
+        ("POST", paths["post"]),
+        ("GET", paths["outer"]),
+        ("GET", paths["inner"]),
+        ("GET", paths["process"]),
+        ("GET", paths["frame"]),
+        ("GET", paths["timer"]),
+        ("GET", paths["learner_page"]),
+    ]
+    assert_requests(result, expected_requests, tagged, cookies=cookies)
+    cursor_path = tc.config / CURSOR_NAME
+    final_state = _decrypt_cursor(tc, cursor_path)
+    if final_state != CONTINUE_ACTIVE_CURSOR:
+        raise AssertionError(
+            f"{tagged}: final active cursor mismatch: {final_state!r} != {CONTINUE_ACTIVE_CURSOR!r}"
+        )
+    lock_after = _lock_state(tc.config / LOCK_NAME)
+    if lock_after.get("exists") is not True or lock_after.get("busy") is not False:
+        raise AssertionError(f"{tagged}: learner lock was not free after exit: {lock_after!r}")
+    assert_no_secrets_in_result(result, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": observed["cursor"]["state"],
+        "lock_at_post": observed["lock"],
+        "lock_after": lock_after,
+        "final_cursor": final_state,
+    }
+
+
+@case(
+    "ATT-02-attempt-start-lost-response",
+    "lost start POST response keeps the durable sealed uncertain intent, releases the lock, and does not replay",
+    "ATT-02",
+)
+def att_02_attempt_start_lost_response(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    observed: dict[str, Any] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed)
+        raise DropConnection("synthetic dropped start POST")
+
+    _install_flow(tc, _summary_page(), post=_post)
+    with mute_fixture_errors(tc.fixture):
+        result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_start_error(
+        tc,
+        result,
+        "lost-response",
+        classification=ASSERT_PARITY,
+        native_code="unknown_outcome",
+        native_message=START_UNKNOWN_MESSAGE,
+        reference_message=START_UNKNOWN_MESSAGE,
+    )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", POST_SUMMARY),
+        ],
+        "lost-response",
+        cookies=cookies,
+    )
+    if sum(1 for request in result.requests if request.method == "POST") != 1:
+        raise AssertionError("lost-response: start POST was replayed")
+    _assert_cursor_sealed(
+        observed.get("cursor", {}), FRESH_INTENT, cookies, "lost-response"
+    )
+    _assert_lock_busy(observed.get("lock", {}), "lost-response")
+    after = _assert_cursor_file(
+        tc, cookies, FRESH_INTENT, "lost-response-after"
+    )
+    if after["raw"] != observed["cursor"]["raw"]:
+        raise AssertionError("lost-response: learner cursor bytes changed after dropped POST")
+    if after["mode"] != 0o600:
+        raise AssertionError(f"lost-response: learner cursor mode is {after['mode']:o}")
+    lock_after = _assert_lock_free(tc, "lost-response")
+    assert_no_secrets_in_result(result, secrets, "lost-response")
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": FRESH_INTENT,
+        "cursor_bytes_unchanged": True,
+        "lock_at_post": observed["lock"],
+        "lock_after": lock_after,
+        "exit": result.exit_code,
+    }
+
+
+def _uncertain_from_lost_post(tc: Any, cookies: dict[str, str], label: str) -> tuple[Path, bytes]:
+    observed: dict[str, Any] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed)
+        raise DropConnection("synthetic dropped start POST")
+
+    _install_flow(tc, _summary_page(), post=_post)
+    with mute_fixture_errors(tc.fixture):
+        result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_start_error(
+        tc,
+        result,
+        label,
+        classification=ASSERT_PARITY,
+        native_code="unknown_outcome",
+        native_message=START_UNKNOWN_MESSAGE,
+        reference_message=START_UNKNOWN_MESSAGE,
+    )
+    _assert_cursor_sealed(observed.get("cursor", {}), FRESH_INTENT, cookies, label)
+    _assert_lock_busy(observed.get("lock", {}), label)
+    after = _assert_cursor_file(tc, cookies, FRESH_INTENT, f"{label}-after")
+    if after["raw"] != observed["cursor"]["raw"]:
+        raise AssertionError(f"{label}: learner cursor bytes changed after dropped POST")
+    _assert_lock_free(tc, label)
+    return tc.config / CURSOR_NAME, after["raw"]
+
+
+@case(
+    "ATT-02-attempt-start-uncertain-protection",
+    "an uncertain start refuses a second fresh start, protects another account's pending state, then continues once",
+    "ATT-02",
+)
+def att_02_attempt_start_uncertain_protection(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    cursor_path, pending_bytes = _uncertain_from_lost_post(tc, cookies, "uncertain-setup")
+
+    # Same actor: summary offers Start Quiz!, not Continue. The unknown start
+    # must refuse without starting a second attempt or POSTing anything.
+    install_routes(tc, _start_routes(_summary_page()))
+    no_start = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_refusal(tc, no_start, "uncertain-no-continue", START_NO_ID_MESSAGE)
+    assert_requests(
+        no_start,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+        ],
+        "uncertain-no-continue",
+        cookies=cookies,
+    )
+    if any(request.method == "POST" for request in no_start.requests):
+        raise AssertionError("uncertain-no-continue: a second start POST was sent")
+    if cursor_path.read_bytes() != pending_bytes:
+        raise AssertionError("uncertain-no-continue: pending learner cursor was overwritten")
+    if _decrypt_cursor(tc, cursor_path) != FRESH_INTENT:
+        raise AssertionError("uncertain-no-continue: pending learner intent changed")
+    _assert_lock_free(tc, "uncertain-no-continue")
+
+    # Different signed-in account must not overwrite the pending uncertain state.
+    install_routes(tc, {("GET", WHOAMI_PATH): json_reply({"Identifier": 9999})})
+    other = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    _assert_refusal(tc, other, "uncertain-other-account", OTHER_UNSETTLED_MESSAGE)
+    assert_requests(
+        other,
+        [("GET", WHOAMI_PATH)],
+        "uncertain-other-account",
+        cookies=cookies,
+    )
+    if any(request.method == "POST" for request in other.requests):
+        raise AssertionError("uncertain-other-account: POST was sent for another account")
+    if cursor_path.read_bytes() != pending_bytes:
+        raise AssertionError("uncertain-other-account: pending learner cursor was overwritten")
+    if _decrypt_cursor(tc, cursor_path) != FRESH_INTENT:
+        raise AssertionError("uncertain-other-account: pending learner intent changed")
+    _assert_lock_free(tc, "uncertain-other-account")
+
+    # Original actor can settle the unknown start only by continuing, posting
+    # one inProgress=true request, never a fresh inProgress=false start.
+    continue_summary = _summary_page(
+        start="false",
+        resume="true",
+        button="Continue Quiz...",
+        progress="(Attempt 1 in progress)",
+    )
+    paths = _install_flow(
+        tc,
+        continue_summary,
+        page=1,
+        attempt_id=30,
+        resume=True,
+        process_tab_id=TAB_ID,
+    )
+    recovered = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    expect_exit(recovered, 0, "uncertain-recovery")
+    data = parse_success(tc, recovered, "uncertain-recovery")
+    if (
+        data.get("attempt_id") != 30
+        or data.get("page") != 1
+        or data.get("resumed") is not True
+    ):
+        raise AssertionError(f"uncertain-recovery: unexpected data: {data!r}")
+    assert_requests(
+        recovered,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+            ("GET", paths["timer"]),
+            ("GET", paths["learner_page"]),
+        ],
+        "uncertain-recovery",
+        cookies=cookies,
+    )
+    if sum(1 for request in recovered.requests if request.method == "POST") != 1:
+        raise AssertionError("uncertain-recovery: expected exactly one continue POST")
+    if "inProgress=true" not in paths["post"]:
+        raise AssertionError(f"uncertain-recovery: wrong POST target {paths['post']!r}")
+    final_state = _decrypt_cursor(tc, cursor_path)
+    _check_fresh_cursor(tc, cookies, secrets, tag="uncertain-recovery")
+    _assert_lock_free(tc, "uncertain-recovery")
+    assert_no_secrets_in_result(no_start, secrets, "uncertain-no-continue")
+    assert_no_secrets_in_result(other, secrets, "uncertain-other-account")
+    assert_no_secrets_in_result(recovered, secrets, "uncertain-recovery")
+    return {
+        "no_continue_requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in no_start.requests
+        ],
+        "other_account_requests": [
+            f"{request.method} {request.path}"
+            for request in other.requests
+        ],
+        "recovery_requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in recovered.requests
+        ],
+        "pending_intent": FRESH_INTENT,
+        "final_cursor": final_state,
+    }
+
+
+def _wait_for(predicate: Any, timeout: float, label: str) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"{label}: timed out waiting for condition")
+
+
+@case(
+    "ATT-02-attempt-start-interrupt",
+    "interrupting an in-flight start POST keeps the durable uncertain intent and releases the lock without replay",
+    "ATT-02",
+)
+def att_02_attempt_start_interrupt(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    observed: dict[str, Any] = {}
+    flags = {"posted": False, "killed": False, "done": False}
+    holder: dict[str, str] = {}
+
+    def _post(_request: Any) -> Reply:
+        _observe_at_post(tc, observed)
+        flags["posted"] = True
+        deadline = time.monotonic() + 5.0
+        while not flags["killed"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.25)
+        flags["done"] = True
+        return Reply(status=302, headers={"Location": holder["outer"]})
+
+    paths = _install_flow(tc, _summary_page(), post=_post)
+    holder.update(paths)
+    env = tc.build_env()
+    argv = tc.command(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    mark = tc.fixture.state.snapshot()
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(tc.cwd),
+        env=env,
+    )
+    stdout_b = b""
+    stderr_b = b""
+    try:
+        with mute_fixture_errors(tc.fixture):
+            _wait_for(lambda: flags["posted"], 5.0, "interrupt")
+            if proc.poll() is not None:
+                raise AssertionError(
+                    f"interrupt: CLI exited before SIGINT with code {proc.returncode}"
+                )
+            os.kill(proc.pid, signal.SIGINT)
+            flags["killed"] = True
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout_b, stderr_b = proc.communicate()
+                raise AssertionError("interrupt: CLI did not exit after SIGINT") from None
+            _wait_for(lambda: flags["done"], 2.0, "interrupt-handler")
+    finally:
+        flags["killed"] = True
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception:
+                pass
+    requests = tc.fixture.state.since(mark)
+    result = Result(
+        target=tc.kind,
+        exit_code=proc.returncode if proc.returncode is not None else -999,
+        stdout=stdout_b.decode("utf-8", errors="replace"),
+        stderr=stderr_b.decode("utf-8", errors="replace"),
+        duration=0.0,
+        requests=requests,
+        argv=argv,
+    )
+    tagged = _assertion_label(tc, "interrupt", ASSERT_PARITY)
+    if result.exit_code == 0:
+        raise AssertionError(f"{tagged}: CLI exited 0 after SIGINT")
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", POST_SUMMARY),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if sum(1 for request in result.requests if request.method == "POST") != 1:
+        raise AssertionError(f"{tagged}: interrupted start POST was replayed")
+    _assert_cursor_sealed(observed.get("cursor", {}), FRESH_INTENT, cookies, tagged)
+    _assert_lock_busy(observed.get("lock", {}), tagged)
+    after = _assert_cursor_file(tc, cookies, FRESH_INTENT, f"{tagged}-after")
+    if after["raw"] != observed["cursor"]["raw"]:
+        raise AssertionError(f"{tagged}: learner cursor bytes changed after interrupt")
+    lock_after = _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(result, secrets, tagged)
+    return {
+        "exit_code": result.exit_code,
+        "stdout_length": len(result.stdout),
+        "stderr_length": len(result.stderr),
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": FRESH_INTENT,
+        "cursor_bytes_unchanged": True,
+        "lock_at_post": observed["lock"],
+        "lock_after": lock_after,
+    }
