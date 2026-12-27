@@ -623,5 +623,24 @@ GET, and the `SUB-01` row differential passes 5/5 both targets on fixture
 sha256 `4a9f4287eb57919b3a4ce58b3adbf7c242cf3bdb399eb99253367d29c6f96bc9`.
 Coverage remains 100 done / 59 not started / 159. Residual submit limits:
 lookup network-exception retries are not added, response buffers stay 16 MiB,
-root `lh submit` remains unwired, CLI-07 opt-in omission, status phrase edges,
-and symlink session mismatch remain unchanged.
+root `lh submit` remains unwired, CLI-07 opt-in omission, the status phrase
+edges at this checkpoint (later resolved in the submission status phrase
+checkpoint), and symlink session mismatch remain unchanged.
+
+## Submission status phrase checkpoint
+
+Resolved the submission HTTP status phrase gap. Added `http_status_phrase` to
+`blood/lh/display.blood` with all 62 Python `HTTPStatus` phrases and the
+`HTTP error` fallback for unregistered codes, and used it in
+`lookup_http_failure` in `blood/lh/submit.blood` while preserving the special
+401 session, 403 permission, 404 not found, 429 rate limited, and 500+
+remote-server categories and error codes. Existing tested phrases stay
+unchanged; a one-off reference/native differential probe on 402, 405, 418,
+425, 451, and 499 matched without adding a shared edge test. Existing
+`SUB-01-lookup-status-and-payload-errors` and
+`SUB-05-post-statuses-and-outcomes` cases pass both targets on fixture sha256
+`115fb88aa30216a7ee547eb66aa9a046a82585b1ec1cb3df170bd3ac4ee166e3`;
+coverage remains 100 done / 59 not started / 159. Residual submit limits
+remain: lookup network-exception retries are not added, response buffers stay
+16 MiB, root `lh submit` remains unwired, CLI-07 opt-in omission, and symlink
+session mismatch.

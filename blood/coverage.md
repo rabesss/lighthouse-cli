@@ -79,6 +79,15 @@ differential passes 5/5 reference and native on fixture sha256
 `4a9f4287eb57919b3a4ce58b3adbf7c242cf3bdb399eb99253367d29c6f96bc9`;
 coverage remains 100 done / 59 not started / 159.
 
+Submission status phrase checkpoint adds the Python `HTTPStatus` phrase table
+as Blood `lh.display.http_status_phrase` and uses it for submit lookup/POST
+fallback statuses while keeping the special 401/403/404/429/5xx categories
+and error codes. Short statuses and unregistered codes match the reference
+without adding a new shared edge test; the existing lookup and POST status
+cases pass both targets on fixture sha256
+`115fb88aa30216a7ee547eb66aa9a046a82585b1ec1cb3df170bd3ac4ee166e3`;
+coverage remains 100 done / 59 not started / 159.
+
 CREATE-01 integration checkpoint adds `blood/lh/assess.blood`, the
 scoped `lh instructor quiz create` dispatch/help updates and the
 `CREATE-01-quiz-create-dry-run` case in the write differential.

@@ -236,11 +236,8 @@ priv fn lookup_http_failure(status: u64) -> Failure {
     if status >= 500 {
         return request_failure("network", "Remote server error (HTTP ${status}).")
     }
-    if status == 400 { return request_failure("validation", "Bad Request (HTTP 400).") }
-    if status == 409 { return request_failure("validation", "Conflict (HTTP 409).") }
-    if status == 410 { return request_failure("validation", "Gone (HTTP 410).") }
-    if status == 422 { return request_failure("validation", "Unprocessable Entity (HTTP 422).") }
-    request_failure("validation", "HTTP error (HTTP ${status}).")
+    let phrase = lh.display.http_status_phrase(status)
+    request_failure("validation", "${phrase} (HTTP ${status}).")
 }
 
 priv fn args_have_json(args: Vec<str>) -> bool {
