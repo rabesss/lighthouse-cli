@@ -10,7 +10,7 @@ const NOT_ON_PAGE_MESSAGE: str = "That question is not on the current page."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 
 pub fn images_help() -> str {
-    "Usage: lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]\n\n  Download the current page's question images to files an agent can view.\n\nOptions:\n  --question INTEGER RANGE  Only this question's images.\n  --dir PATH                Save into this directory instead of a new temporary one.\n  --json                    Output this command's JSON result.\n  --help                    Show this message and exit.\n"
+    "Usage: lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]\n\n  Download the current page's question images to files an agent can view.\n\nOptions:\n  --question INTEGER RANGE  Only this question's images.\n  --dir DIRECTORY           Save into this directory instead of a new temporary one.\n  --json                    Output this command's JSON result.\n  --help                    Show this message and exit.\n"
 }
 
 priv struct ImagesArgs {
