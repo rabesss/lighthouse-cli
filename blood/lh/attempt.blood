@@ -5930,27 +5930,7 @@ pub fn valid_blank_text(text: str) -> bool {
     }
     for c in text.chars() {
         let cp: u32 = c
-        if !page_char_printable_helper(cp) {
-            return false
-        }
-    }
-    true
-}
-
-pub fn page_char_printable_helper(cp: u32) -> bool {
-    if cp == 32 {
-        return true
-    }
-    if cp < 32 || cp == 127 || (cp >= 0x80 && cp <= 0x9f) {
-        return false
-    }
-    if cp == 0x61c || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e) ||
-       (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff || (cp >= 0xfff9 && cp <= 0xfffb) ||
-       (cp >= 0xe0000 && cp <= 0xe007f) {
-        return false
-    }
-    if std.text.Char.check(cp) is .Some(ch) {
-        if std.text.is_whitespace(ch) {
+        if !lh.attempt_page.page_char_printable(cp) {
             return false
         }
     }
@@ -6400,6 +6380,7 @@ pub struct FetchedWritePage {
     pub snap: SnapPage
     pub token: str
     pub seed: str
+    pub has_protection: bool
 }
 
 pub enum FetchWriteResult {
@@ -6407,7 +6388,7 @@ pub enum FetchWriteResult {
     Failure(str, str)
 }
 
-pub fn fetch_write_page(
+pub fn fetch_write_page_without_protection(
     cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
@@ -6452,13 +6433,39 @@ pub fn fetch_write_page(
         .Some(value) => value,
         .None => return .Failure("refused".clone(), REFUSE_LEARNER_FORM.clone()),
     }
-    let token = token_opt ?? return .Failure("refused".clone(), REFUSE_PAGE_PROTECTION.clone())
-    let seed = seed_opt ?? return .Failure("refused".clone(), REFUSE_PAGE_PROTECTION.clone())
+    let has_protection = token_opt is .Some(_) && seed_opt is .Some(_)
+    let token = token_opt ?? ""
+    let seed = seed_opt ?? ""
     .Ok(FetchedWritePage {
         snap: snap,
         token: token,
         seed: seed,
+        has_protection: has_protection,
     })
+}
+
+pub fn fetch_write_page(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    cursor: LearnerCursor,
+) -> FetchWriteResult needs { lh.native.Native } {
+    match fetch_write_page_without_protection(
+        lh.transport.clone_config(cfg),
+        api,
+        course_id,
+        quiz_id,
+        cursor,
+    ) {
+        .Ok(value) => {
+            if !value.has_protection {
+                return .Failure("refused".clone(), REFUSE_PAGE_PROTECTION.clone())
+            }
+            .Ok(value)
+        },
+        .Failure(code, message) => .Failure(code, message),
+    }
 }
 
 pub fn readback_body_for_view(

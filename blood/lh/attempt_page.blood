@@ -1140,7 +1140,7 @@ priv fn unicode_other_or_separator(cp: u32) -> bool {
     false
 }
 
-priv fn page_char_printable(cp: u32) -> bool {
+pub fn page_char_printable(cp: u32) -> bool {
     if cp == 32 {
         return true
     }

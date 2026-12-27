@@ -1736,3 +1736,214 @@ def att_04_answer_confirmation_gates(tc: Any) -> dict[str, Any]:
         raise AssertionError(f"{accept_tag}: accepted answer mismatch: {data!r}, posts={len(page.posts)}")
     assert_no_secrets_in_result(accepted, secrets, accept_tag)
     return {"non_interactive_cancel": True, "opt_in": True, "tty_decline": True, "tty_accept": True}
+
+
+@case(
+    "ATT-04-answer-blank-printable-matrix",
+    "attempt answer refuses nonprintable blank Unicode before saving and accepts combining marks, emoji and trims outer spaces",
+    "ATT-04",
+)
+def att_04_answer_blank_printable_matrix(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    baseline = copy.deepcopy(_decrypt_cursor(tc, path))
+
+    def reset_cursor() -> None:
+        def restore(state: dict[str, Any]) -> None:
+            state.clear()
+            state.update(copy.deepcopy(baseline))
+
+        _rewrite_cursor(tc, path, restore)
+
+    rejected = [
+        ("soft-hyphen-00ad", "a\u00adb"),
+        ("private-use-e000", "a\ue000b"),
+        ("unassigned-0378", "a\u0378b"),
+        ("noncharacter-fdd0", "a\ufdd0b"),
+        ("arabic-number-sign-0600", "a\u0600b"),
+        ("mongolian-vowel-separator-180e", "a\u180eb"),
+        ("private-use-plane15-f0000", "a\U000f0000b"),
+        ("zero-width-space-200b", "a\u200bb"),
+        ("word-joiner-2060", "a\u2060b"),
+        ("no-break-space-00a0", "a\u00a0b"),
+        ("line-separator-2028", "a\u2028b"),
+    ]
+    for name, value in rejected:
+        reset_cursor()
+        page = _Page()
+        _install_answer_routes(tc, page)
+        result = tc.run(
+            _answer_args(tc, json.dumps({"103": [value, "x"]}), yes=True, json_output=True)
+        )
+        tag = _assertion_label(tc, f"blank-refuse-{name}", ASSERT_PARITY)
+        _assert_answer_error(tc, result, f"blank-refuse-{name}", REFUSE_BLANK_TEXT, code="refused")
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+            tag,
+            cookies=cookies,
+        )
+        if page.posts or any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{tag}: rejected blank sent a POST")
+        if _decrypt_cursor(tc, path) != baseline:
+            raise AssertionError(f"{tag}: rejected blank changed the cursor")
+        assert_no_secrets_in_result(result, secrets, tag)
+
+    accepted = [
+        ("combining-acute-0301", "e\u0301", "e\u0301"),
+        ("emoji-1f642", "\U0001f642", "\U0001f642"),
+        ("outer-spaces-trimmed", "  four  ", "four"),
+    ]
+    for name, value, stored in accepted:
+        reset_cursor()
+        page = _Page()
+        _install_answer_routes(tc, page)
+        result = tc.run(
+            _answer_args(tc, json.dumps({"103": [value, "x"]}), yes=True, json_output=True)
+        )
+        tag = _assertion_label(tc, f"blank-accept-{name}", ASSERT_PARITY)
+        data = parse_success(tc, result, tag)
+        if data != _expected_page(page):
+            raise AssertionError(
+                f"{tag}: saved page mismatch: {data!r} != {_expected_page(page)!r}"
+            )
+        if result.stderr != "":
+            raise AssertionError(f"{tag}: unexpected stderr: {result.stderr[:300]!r}")
+        assert_requests(
+            result,
+            [
+                ("GET", WHOAMI_PATH),
+                ("GET", _page_route(1, 30)),
+                ("POST", AUTOSAVE_ROUTE),
+                ("GET", _page_route(1, 30)),
+            ],
+            tag,
+            cookies=cookies,
+        )
+        if len(page.posts) != 1:
+            raise AssertionError(f"{tag}: expected one save POST, got {len(page.posts)}")
+        fields = dict(page.posts[0])
+        if (
+            fields.get("d2l_actionparam") != "3,1,203,300,3"
+            or fields.get("tAtom203_300_601") != stored
+            or fields.get("tAtom203_300_602") != "x"
+        ):
+            raise AssertionError(f"{tag}: posted blank mismatch: {fields!r}")
+        if page.fb != (stored, "x"):
+            raise AssertionError(f"{tag}: stored page answer mismatch: {page.fb!r}")
+        if _decrypt_cursor(tc, path) != baseline:
+            raise AssertionError(f"{tag}: accepted answer changed cursor state")
+        assert_no_secrets_in_result(result, secrets, tag)
+    return {
+        "rejected": [name for name, _ in rejected],
+        "accepted": [name for name, _, _ in accepted],
+        "posts": 1,
+    }
+
+
+@case(
+    "ATT-04-answer-next-validation-before-protection",
+    "attempt answer --next on an unprotected page reports Next and answer refusals before protection while still refusing a valid move for missing protection",
+    "ATT-04",
+)
+def att_04_answer_next_validation_before_protection(tc: Any) -> dict[str, Any]:
+    path, cookies, secrets, _ = _start_cursor(tc)
+    baseline = copy.deepcopy(_decrypt_cursor(tc, path))
+
+    def reset_cursor() -> None:
+        def restore(state: dict[str, Any]) -> None:
+            state.clear()
+            state.update(copy.deepcopy(baseline))
+
+        _rewrite_cursor(tc, path, restore)
+
+    unsupported = _Page(protected=False, extra=LEARNER_BUTTONS + NEXT)
+    unsupported_content = unsupported.content() + _learner_question(
+        4, _radios(4, ["o1", "o2"]), prompt='Which? <img src="x.png">'
+    )
+    variants: list[tuple[str, Any, str, str]] = [
+        ("last-page", _Page(protected=False), '{"101": "o2"}', REFUSE_LEARNER_LAST_PAGE),
+        (
+            "bad-handler",
+            _Page(
+                protected=False,
+                extra=LEARNER_BUTTONS + NEXT,
+                next_handler="GoNextPage(false, 1,3,0);;return false;",
+            ),
+            '{"101": "o2"}',
+            REFUSE_LEARNER_FORM,
+        ),
+        (
+            "not-on-page",
+            _Page(protected=False, extra=LEARNER_BUTTONS + NEXT),
+            '{"999": "o1"}',
+            REFUSE_LEARNER_NOT_ON_PAGE,
+        ),
+        (
+            "not-choice",
+            _Page(protected=False, extra=LEARNER_BUTTONS + NEXT),
+            '{"101": "o9"}',
+            REFUSE_NOT_A_CHOICE,
+        ),
+        (
+            "unanswered",
+            _Page(protected=False, extra=LEARNER_BUTTONS + NEXT),
+            '{"101": "o2"}',
+            REFUSE_LEARNER_UNANSWERED,
+        ),
+        (
+            "unsupported-question",
+            _page_body(
+                unsupported_content,
+                protected=False,
+                extra=LEARNER_BUTTONS + NEXT,
+            ),
+            '{"101": "o2"}',
+            REFUSE_LEARNER_UNSUPPORTED,
+        ),
+        (
+            "fully-answered-control",
+            _Page(
+                protected=False,
+                extra=LEARNER_BUTTONS + NEXT,
+                sc=("o2",),
+                ms=("o11",),
+                fb=("four", "six"),
+                saved=(True, True, True),
+            ),
+            '{"101": "o2"}',
+            REFUSE_PAGE_PROTECTION,
+        ),
+    ]
+    checked: list[str] = []
+    for name, page_like, answers, message in variants:
+        reset_cursor()
+        page_obj: _Page | None = None
+        if isinstance(page_like, _Page):
+            page_obj = page_like
+            _install_answer_routes(tc, page_obj)
+        else:
+
+            def page_reply(_request: Any, body: bytes = page_like) -> Reply:
+                return text_reply(body.decode("utf-8"), content_type="text/html; charset=utf-8")
+
+            _install_answer_routes(tc, _Page(), page1_reply=page_reply)
+        result = tc.run(
+            _answer_args(tc, answers, next_page=True, yes=True, json_output=True)
+        )
+        tag = _assertion_label(tc, f"next-order-{name}", ASSERT_PARITY)
+        _assert_answer_error(tc, result, f"next-order-{name}", message, code="refused")
+        assert_requests(
+            result,
+            [("GET", WHOAMI_PATH), ("GET", _page_route(1, 30))],
+            tag,
+            cookies=cookies,
+        )
+        if any(request.method != "GET" for request in result.requests):
+            raise AssertionError(f"{tag}: unprotected --next refusal sent a POST")
+        if page_obj is not None and page_obj.posts:
+            raise AssertionError(f"{tag}: save post happened before refusal")
+        if _decrypt_cursor(tc, path) != baseline:
+            raise AssertionError(f"{tag}: refusal changed the cursor")
+        assert_no_secrets_in_result(result, secrets, tag)
+        checked.append(name)
+    return {"variants": checked, "requests_each": 2, "posts": 0}

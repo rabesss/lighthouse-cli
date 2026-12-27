@@ -587,20 +587,38 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let fetched = match lh.attempt.fetch_write_page(
-        lh.transport.clone_config(cfg.clone()),
-        api.clone(),
-        parsed.course_id,
-        parsed.quiz_id,
-        cursor.clone(),
-    ) {
-        .Ok(value) => value,
-        .Failure(code, message) => return lh.attempt.attempt_failure(
-            code,
-            message,
-            parsed.json_output,
-            .None,
-        ),
+    let fetched = if parsed.advance {
+        match lh.attempt.fetch_write_page_without_protection(
+            lh.transport.clone_config(cfg.clone()),
+            api.clone(),
+            parsed.course_id,
+            parsed.quiz_id,
+            cursor.clone(),
+        ) {
+            .Ok(value) => value,
+            .Failure(code, message) => return lh.attempt.attempt_failure(
+                code,
+                message,
+                parsed.json_output,
+                .None,
+            ),
+        }
+    } else {
+        match lh.attempt.fetch_write_page(
+            lh.transport.clone_config(cfg.clone()),
+            api.clone(),
+            parsed.course_id,
+            parsed.quiz_id,
+            cursor.clone(),
+        ) {
+            .Ok(value) => value,
+            .Failure(code, message) => return lh.attempt.attempt_failure(
+                code,
+                message,
+                parsed.json_output,
+                .None,
+            ),
+        }
     }
     let applied = fetched.snap.clone()
     let next_plan: std.json.Value = .Null
@@ -654,6 +672,14 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return lh.attempt.attempt_failure(
             "validation",
             TIME_UP_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if !fetched.has_protection {
+        return lh.attempt.attempt_failure(
+            "refused",
+            REFUSE_PAGE_PROTECTION,
             parsed.json_output,
             .None,
         )
