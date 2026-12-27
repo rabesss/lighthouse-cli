@@ -3341,15 +3341,7 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let sub = args[1]
     if sub == "preview" {
-        if args.len() == 2 || (args.len() >= 3 && args[2] == "--help") {
-            emit_out(preview_group_help())
-            return 0
-        }
-        if args.len() >= 4 && has_help_flag(args, 3) {
-            emit_out(preview_leaf_help(args[2].clone()))
-            return 0
-        }
-        return usage_error(args, 2, "lh instructor preview [OPTIONS] COMMAND [ARGS]...", "lh instructor preview", 2)
+        return lh.preview.run(args, lh.transport.clone_config(cfg.clone()))
     }
     if sub == "quiz" {
         if args.len() >= 3 {

@@ -68,6 +68,7 @@ from write_parity import (  # noqa: E402
     cases_attempt_status,
     cases_attempt_timed,
     cases_attempt_unlimited_paging,
+    cases_preview,
     cases_submit,
 )
 from write_parity.support import Case  # noqa: E402
@@ -89,6 +90,7 @@ def _all_cases() -> list[Case]:
         cases_attempt_unlimited_paging,
         cases_attempt_forget,
         cases_attempt_page,
+        cases_preview,
     ):
         for item in module.CASES:
             if item.id in seen:
