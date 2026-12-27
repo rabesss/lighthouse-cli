@@ -1,0 +1,2867 @@
+diff --git a/blood/lh/attempt.blood b/blood/lh/attempt.blood
+index 6a31e54..d3f44a0 100644
+--- a/blood/lh/attempt.blood
++++ b/blood/lh/attempt.blood
+@@ -13,6 +13,7 @@ const NOT_OPEN_MESSAGE: str = "No attempt of this quiz is open in the CLI. Run a
+ const REOPEN_MESSAGE: str = "The last change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
+ const SUBMITTED_MESSAGE: str = "This attempt has been submitted. Run attempt start for a new attempt."
+ const SUBMIT_UNVERIFIED_MESSAGE: str = "The last submission could not be verified. Run attempt verify to check it, or attempt start to continue the attempt if it is still open."
++pub const SAVE_UNVERIFIED_MESSAGE: str = "The last answer save could not be verified. Run attempt page to read what Brightspace stored."
+ const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
+ const ACCOUNT_FORBIDDEN_MESSAGE: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
+ const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
+@@ -171,7 +172,7 @@ priv enum SummaryFetch {
+ }
+ 
+ pub fn attempt_help() -> str {
+-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  page   Read the current page: its questions, options, blanks and saved answers.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
++    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start   Continue the attempt in progress, or start a new one, and read its page.\n  page    Read the current page: its questions, options, blanks and saved answers.\n  images  Download the current page's question images.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+ }
+ 
+ pub fn start_help() -> str {
+@@ -5449,6 +5450,97 @@ priv fn fetch_page_detail(
+     }
+ }
+ 
++pub struct ImagesContext {
++    pub attempt_id: u64
++    pub page: u64
++    pub page_value: std.json.Value
++    pub timer_value: std.json.Value
++    pub cookie_header: str
++}
++
++pub enum ImagesContextResult {
++    Ok(ImagesContext)
++    Failure(str, str)
++}
++
++pub fn read_images_context(
++    cfg: lh.transport.Config,
++    course_id: u64,
++    quiz_id: u64,
++) -> ImagesContextResult needs {
++    lh.native.Native,
++    std.sys.Env,
++    std.sys.Fs,
++    std.sys.Clock,
++} {
++    let cursor = match load_learner_cursor(course_id, quiz_id) {
++        .Absent => return .Failure("refused".clone(), NOT_OPEN_MESSAGE.clone()),
++        .Unreadable => return .Failure("storage".clone(), CHECKPOINT_UNREADABLE_MESSAGE.clone()),
++        .Malformed => return .Failure("validation".clone(), CHECKPOINT_INVALID_MESSAGE.clone()),
++        .Unsafe => return .Failure("storage".clone(), STORE_ERROR_MESSAGE.clone()),
++        .Ok(value) => value,
++    }
++    if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
++        return .Failure("validation".clone(), TIME_UP_MESSAGE.clone())
++    }
++    let api = match open_readonly_api(lh.transport.clone_config(cfg.clone())) {
++        .Ok(value) => value,
++        .Err(message) => return .Failure(attempt_error_code(message.clone()), message),
++    }
++    let cookie_header = lh.store.cookie_header(api.cookies.clone())
++    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
++        .Ok(value) => value,
++        .Failure(code, message) => return .Failure(code, message),
++    }
++    if actor != cursor.actor_id {
++        return .Failure("refused".clone(), OTHER_ACCOUNT_MESSAGE.clone())
++    }
++    if cursor.status == "submitted" {
++        return .Failure("refused".clone(), SUBMITTED_MESSAGE.clone())
++    }
++    if cursor.status == "uncertain" {
++        if cursor.operation == "submit" {
++            return .Failure("refused".clone(), SUBMIT_UNVERIFIED_MESSAGE.clone())
++        }
++        if cursor.operation == "answer" {
++            return .Failure("refused".clone(), SAVE_UNVERIFIED_MESSAGE.clone())
++        }
++        return .Failure("refused".clone(), REOPEN_MESSAGE.clone())
++    }
++    let paths = match cursor_page_request_paths(course_id, quiz_id, cursor.clone()) {
++        .Some(value) => value,
++        .None => return .Failure("validation".clone(), CHECKPOINT_INVALID_MESSAGE.clone()),
++    }
++    let headers = document_headers(paths.1.clone(), true)
++    let body = match fetch_page_detail(
++        lh.transport.clone_config(cfg.clone()),
++        api,
++        paths.0.clone(),
++        headers,
++    ) {
++        .Ok(value) => value,
++        .Expired => return .Failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()),
++        .Failure(code, message) => return .Failure(code, message),
++    }
++    let page_value = match lh.attempt_page.parse_learner_page_body(
++        body,
++        course_id,
++        quiz_id,
++        cursor.attempt_id,
++        cursor.page,
++    ) {
++        .Ok(value) => value,
++        .Invalid => return .Failure("validation".clone(), NOT_CURRENT_MESSAGE.clone()),
++    }
++    .Ok(ImagesContext {
++        attempt_id: cursor.attempt_id,
++        page: cursor.page,
++        page_value: page_value,
++        timer_value: timer_output_value(cursor.timer.clone()),
++        cookie_header: cookie_header,
++    })
++}
++
+ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+     std.sys.Stdio,
+     lh.native.Native,
+diff --git a/blood/lh/attempt_images.blood b/blood/lh/attempt_images.blood
+new file mode 100644
+index 0000000..5f55208
+--- /dev/null
++++ b/blood/lh/attempt_images.blood
+@@ -0,0 +1,911 @@
++namespace lh.attempt_images
++
++const MAX_IMAGE_BYTES: u64 = 5242880
++const IMAGE_TIMEOUT_MS: u64 = 30000
++const REFUSE_IMAGE_SOURCE: str = "This image is not stored on Brightspace, so the CLI does not download it."
++const REFUSE_IMAGE_ROUTE: str = "This image address is a Brightspace page, not a file, so the CLI does not request it."
++const IMAGE_FAILED: str = "The image could not be downloaded."
++const IMAGE_NOT_SAVED: str = "The image could not be saved."
++const NOT_ON_PAGE_MESSAGE: str = "That question is not on the current page."
++const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
++
++pub fn images_help() -> str {
++    "Usage: lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]\n\n  Download the current page's question images to files an agent can view.\n\nOptions:\n  --question INTEGER RANGE  Only this question's images.\n  --dir PATH                Save into this directory instead of a new temporary one.\n  --json                    Output this command's JSON result.\n  --help                    Show this message and exit.\n"
++}
++
++priv struct ImagesArgs {
++    course_id: u64
++    quiz_id: u64
++    question_id: Option<u64>
++    directory: Option<str>
++    json_output: bool
++}
++
++priv enum ImagesParse {
++    Help
++    Usage
++    Ok(ImagesArgs)
++}
++
++priv enum DirOutcome {
++    Ok(str)
++    Failed(str)
++}
++
++priv enum MkdirOutcome {
++    Ok
++    Exists
++    Denied
++    Other
++}
++
++priv struct ImageBytes {
++    body: Vec<u8>
++    media_type: str
++}
++
++priv enum ImageTarget {
++    Ok(str)
++    RefusedSource
++    RefusedRoute
++    Failed
++}
++
++priv enum ImageLoad {
++    Ok(ImageBytes)
++    RefusedSource
++    RefusedRoute
++    Failed
++    SessionExpired
++}
++
++priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
++    try {
++        .Some(std.sys.Fs.stat(path)?)
++    } catch {
++        std.sys.IoError { .. } => .None,
++    }
++}
++
++priv fn normalize_path(raw: str) -> str {
++    if raw.is_empty() {
++        return ".".clone()
++    }
++    let absolute = raw.byte(0) == '/'
++    let parts = Vec.new<str>()
++    for segment in raw.split("/") {
++        if segment.is_empty() || segment == "." {
++            continue
++        }
++        parts.push(segment.clone())
++    }
++    if parts.len() == 0 {
++        if absolute {
++            return "/".clone()
++        }
++        return ".".clone()
++    }
++    let out = if absolute { "/".clone() } else { "".clone() }
++    let i: u64 = 0
++    while i < parts.len() {
++        if i > 0 {
++            out.push("/")
++        }
++        out.push(parts[i].clone())
++        i += 1
++    }
++    out
++}
++
++priv fn parent_dir(path: str) -> str {
++    let end = path.len()
++    while end > 1 && path.byte(end - 1) == '/' {
++        end -= 1
++    }
++    let i = end
++    while i > 0 {
++        i -= 1
++        if path.byte(i) == '/' {
++            if i == 0 {
++                return "/".clone()
++            }
++            return path[..i].clone()
++        }
++    }
++    "".clone()
++}
++
++priv fn join_dir(dir: str, name: str) -> str {
++    if dir == "." {
++        return name.clone()
++    }
++    if dir.ends_with("/") {
++        return "$dir$name"
++    }
++    "$dir/$name"
++}
++
++priv fn try_mkdir(path: str, mode: u32) -> MkdirOutcome needs { std.sys.Fs } {
++    let outcome = try {
++        std.sys.Fs.create_dir_mode(path, mode)?
++        .Ok
++    } catch {
++        std.sys.IoError { kind, .. } => {
++            match kind {
++                .Exists => .Exists,
++                .Denied => .Denied,
++                _ => .Other,
++            }
++        },
++    }
++    outcome
++}
++
++priv fn ensure_dir_tree(path: str, final_mode: u32) -> DirOutcome needs { std.sys.Fs } {
++    match stat_opt(path.clone()) {
++        .Some(st) => {
++            if st.kind is .Dir {
++                return .Ok(path.clone())
++            }
++            return .Failed("Command failed.".clone())
++        },
++        .None => (),
++    }
++    let parent = parent_dir(path.clone())
++    if !parent.is_empty() && parent != path {
++        match ensure_dir_tree(parent.clone(), 511) {
++            .Ok(_) => (),
++            .Failed(msg) => return .Failed(msg),
++        }
++    }
++    match try_mkdir(path.clone(), final_mode) {
++        .Ok => .Ok(path.clone()),
++        .Exists => {
++            match stat_opt(path.clone()) {
++                .Some(st) => {
++                    if st.kind is .Dir {
++                        .Ok(path.clone())
++                    } else {
++                        .Failed("Command failed.".clone())
++                    }
++                },
++                .None => .Failed("Command failed.".clone()),
++            }
++        },
++        .Denied => .Failed("Permission denied.".clone()),
++        .Other => .Failed("Command failed.".clone()),
++    }
++}
++
++priv fn temp_root() -> str needs { std.sys.Env, std.sys.Fs } {
++    let candidates = Vec.new<str>()
++    match std.sys.Env.var_non_empty("TMPDIR") {
++        .Some(value) => candidates.push(value),
++        .None => (),
++    }
++    match std.sys.Env.var_non_empty("TEMP") {
++        .Some(value) => candidates.push(value),
++        .None => (),
++    }
++    match std.sys.Env.var_non_empty("TMP") {
++        .Some(value) => candidates.push(value),
++        .None => (),
++    }
++    candidates.push("/tmp".clone())
++    candidates.push("/var/tmp".clone())
++    candidates.push("/usr/tmp".clone())
++    let i: u64 = 0
++    while i < candidates.len() {
++        let candidate = candidates[i].clone()
++        i += 1
++        match stat_opt(candidate.clone()) {
++            .Some(st) => {
++                if st.kind is .Dir {
++                    return candidate
++                }
++            },
++            .None => (),
++        }
++    }
++    "/tmp".clone()
++}
++
++priv fn make_temp_dir() -> DirOutcome needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
++    let root = temp_root()
++    let attempts: u64 = 0
++    while attempts < 100 {
++        attempts += 1
++        let seed = Vec.filled<u8>(4, 0)
++        if lh.native.Native.random(mut seed) != 1 {
++            return .Failed("Command failed.".clone())
++        }
++        let suffix = std.enc.hex_str(seed)
++        let candidate = join_dir(root.clone(), "lighthouse-quiz-images-${suffix}")
++        match try_mkdir(candidate.clone(), 448) {
++            .Ok => return .Ok(candidate),
++            .Exists => continue,
++            .Denied => return .Failed("Permission denied.".clone()),
++            .Other => return .Failed("Command failed.".clone()),
++        }
++    }
++    .Failed("Command failed.".clone())
++}
++
++priv fn parse_images_args(args: Vec<str>) -> ImagesParse needs { std.sys.Fs } {
++    let positionals = Vec.new<str>()
++    let json_output = false
++    let question_id: Option<u64> = .None
++    let directory: Option<str> = .None
++    let options = true
++    let i: u64 = 3
++    while i < args.len() {
++        let arg = args[i].clone()
++        if options && arg == "--" {
++            options = false
++            i += 1
++            continue
++        }
++        if options && arg == "--help" {
++            return .Help
++        }
++        if options && arg == "--json" {
++            json_output = true
++            i += 1
++            continue
++        }
++        if options && (arg == "--question" || arg.starts_with("--question=")) {
++            let raw = if arg == "--question" {
++                if i + 1 >= args.len() {
++                    return .Usage
++                }
++                i += 1
++                args[i].clone()
++            } else {
++                arg[11..].clone()
++            }
++            let value = lh.attempt.parse_positive_id(raw) ?? return .Usage
++            question_id = .Some(value)
++            i += 1
++            continue
++        }
++        if options && (arg == "--dir" || arg.starts_with("--dir=")) {
++            let raw = if arg == "--dir" {
++                if i + 1 >= args.len() {
++                    return .Usage
++                }
++                i += 1
++                args[i].clone()
++            } else {
++                arg[6..].clone()
++            }
++            directory = .Some(normalize_path(raw))
++            i += 1
++            continue
++        }
++        if options && arg.starts_with("-") && arg != "-" {
++            return .Usage
++        }
++        positionals.push(arg)
++        i += 1
++    }
++    if positionals.len() != 2 {
++        return .Usage
++    }
++    let course_id = lh.attempt.parse_positive_id(positionals[0].clone()) ?? return .Usage
++    let quiz_id = lh.attempt.parse_positive_id(positionals[1].clone()) ?? return .Usage
++    match directory.clone() {
++        .Some(path) => {
++            match stat_opt(path.clone()) {
++                .Some(st) => {
++                    if !(st.kind is .Dir) {
++                        return .Usage
++                    }
++                },
++                .None => (),
++            }
++        },
++        .None => (),
++    }
++    .Ok(ImagesArgs {
++        course_id: course_id,
++        quiz_id: quiz_id,
++        question_id: question_id,
++        directory: directory,
++        json_output: json_output,
++    })
++}
++
++priv fn hex_digit(c: u8) -> Option<u8> {
++    if c >= '0' && c <= '9' {
++        return .Some(c - '0')
++    }
++    if c >= 'a' && c <= 'f' {
++        return .Some(c - 'a' + 10)
++    }
++    if c >= 'A' && c <= 'F' {
++        return .Some(c - 'A' + 10)
++    }
++    .None
++}
++
++priv fn percent_decode_bytes(text: str) -> Vec<u8> {
++    let out = Vec.new<u8>()
++    let i: u64 = 0
++    while i < text.len() {
++        let b = text.byte(i)
++        if b == '%' && i + 2 < text.len() {
++            let hi = hex_digit(text.byte(i + 1))
++            let lo = hex_digit(text.byte(i + 2))
++            if hi is .Some(h) && lo is .Some(l) {
++                out.push((h << 4) | l)
++                i += 3
++                continue
++            }
++        }
++        out.push(b)
++        i += 1
++    }
++    out
++}
++
++priv fn percent_decode_str(text: str) -> str {
++    std.text.from_utf8_lossy(percent_decode_bytes(text))
++}
++
++priv fn posix_normpath(path: str) -> str {
++    if path.is_empty() {
++        return ".".clone()
++    }
++    let absolute = path.byte(0) == '/'
++    let comps = Vec.new<str>()
++    for segment in path.split("/") {
++        if segment.is_empty() || segment == "." {
++            continue
++        }
++        if segment == ".." {
++            if comps.len() > 0 && comps[comps.len() - 1] != ".." {
++                let new_len = comps.len() - 1
++                comps.truncate(new_len)
++            } else if !absolute {
++                comps.push("..".clone())
++            }
++        } else {
++            comps.push(segment.clone())
++        }
++    }
++    if comps.len() == 0 {
++        if absolute {
++            return "/".clone()
++        }
++        return ".".clone()
++    }
++    let out = if absolute { "/".clone() } else { "".clone() }
++    let i: u64 = 0
++    while i < comps.len() {
++        if i > 0 {
++            out.push("/")
++        }
++        out.push(comps[i].clone())
++        i += 1
++    }
++    out
++}
++
++priv fn ltrim_slashes(text: str) -> str {
++    let i: u64 = 0
++    while i < text.len() && text.byte(i) == '/' {
++        i += 1
++    }
++    text[i..].clone()
++}
++
++priv fn valid_image_src(src: str) -> bool {
++    if src.is_empty() || src.len() > 2048 || src.contains("\\") {
++        return false
++    }
++    for c in src.chars() {
++        let cp: u32 = c
++        if cp < 0x21 || cp > 0x7e {
++            return false
++        }
++    }
++    true
++}
++
++priv fn image_target(src: Option<str>) -> ImageTarget {
++    let source = match src {
++        .Some(value) => value,
++        .None => return .RefusedSource,
++    }
++    if !valid_image_src(source.clone()) {
++        return .RefusedSource
++    }
++    let hash_at = std.text.find(source.clone(), "#") ?? source.len()
++    let raw = "${source[..hash_at]}"
++    if raw.is_empty() {
++        return .RefusedSource
++    }
++    let path = ""
++    let query = ""
++    if raw.byte(0) == '/' {
++        if raw.starts_with("//") {
++            return .RefusedSource
++        }
++        let q_at = std.text.find(raw.clone(), "?") ?? raw.len()
++        path = raw[..q_at].clone()
++        if q_at < raw.len() {
++            query = raw[q_at + 1..].clone()
++        }
++    } else {
++        let lower_raw = std.text.ascii_lower_str(raw.clone())
++        if !lower_raw.starts_with("https://") {
++            return .RefusedSource
++        }
++        let rest = "${raw[8..]}"
++        let slash = std.text.find(rest.clone(), "/") ?? rest.len()
++        let qmark = std.text.find(rest.clone(), "?") ?? rest.len()
++        let auth_end = if slash < qmark { slash } else { qmark }
++        let authority = "${rest[..auth_end]}"
++        let remainder = "${rest[auth_end..]}"
++        if authority.is_empty() || authority.contains("@") {
++            return .RefusedSource
++        }
++        let host = ""
++        let port_text = ""
++        let has_port = false
++        if authority.contains(":") {
++            let colon = std.text.find(authority.clone(), ":") ?? authority.len()
++            host = "${authority[..colon]}"
++            port_text = "${authority[colon + 1..]}"
++            has_port = true
++        } else {
++            host = authority.clone()
++        }
++        if std.text.ascii_lower_str(host.clone()) != "lighthouse.manipal.edu" {
++            return .RefusedSource
++        }
++        if has_port && !port_text.is_empty() {
++            let i: u64 = 0
++            let digits_ok = true
++            while i < port_text.len() {
++                let c = port_text.byte(i)
++                if c < '0' || c > '9' {
++                    digits_ok = false
++                    break
++                }
++                i += 1
++            }
++            if !digits_ok {
++                return .RefusedSource
++            }
++            let port = std.num.parse_u64(port_text.clone()) ?? return .RefusedSource
++            if port != 443 {
++                return .RefusedSource
++            }
++        }
++        if remainder.is_empty() {
++            ()
++        } else if remainder.byte(0) == '?' {
++            query = remainder[1..].clone()
++        } else {
++            let q_at = std.text.find(remainder.clone(), "?") ?? remainder.len()
++            path = remainder[..q_at].clone()
++            if q_at < remainder.len() {
++                query = remainder[q_at + 1..].clone()
++            }
++        }
++    }
++    let decoded_path = percent_decode_str(path.clone())
++    let norm = posix_normpath(decoded_path.clone())
++    let route = "/${ltrim_slashes(norm.clone())}/"
++    let lower_route = std.text.ascii_lower_str(route)
++    if lower_route.starts_with("/d2l/lms/quizzing/") || lower_route.starts_with("/d2l/logout") {
++        return .RefusedRoute
++    }
++    for segment in lower_route.split("/") {
++        if segment.ends_with(".d2l") {
++            return .RefusedRoute
++        }
++    }
++    if path.contains(";") {
++        return .Failed
++    }
++    let decoded_bytes = percent_decode_bytes(path.clone())
++    let i: u64 = 0
++    while i < decoded_bytes.len() {
++        let b = decoded_bytes[i]
++        if b < 32 || b == '\\' {
++            return .Failed
++        }
++        i += 1
++    }
++    let decoded_text = std.text.from_utf8_lossy(decoded_bytes)
++    for segment in decoded_text.split("/") {
++        if segment == ".." {
++            return .Failed
++        }
++    }
++    let request_path = if path.is_empty() { "/".clone() } else { path.clone() }
++    if !query.is_empty() {
++        request_path.push("?")
++        request_path.push(query.clone())
++    }
++    .Ok(request_path)
++}
++
++priv fn header_lookup(headers: str, wanted: str) -> str {
++    for raw_line in headers.split("\n") {
++        let line = raw_line.trim()
++        if line.is_empty() {
++            continue
++        }
++        let colon = line.find(":") ?? continue
++        let name = std.text.ascii_lower_str(line[..colon].trim())
++        if name == wanted {
++            return line[colon + 1..].trim().clone()
++        }
++    }
++    "".clone()
++}
++
++priv fn login_redirect(location: str) -> bool {
++    let raw = location.trim()
++    let lower_raw = std.text.ascii_lower_str(raw.clone())
++    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
++        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
++        let rest_start = scheme_end + 3
++        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
++        "${raw[slash..]}"
++    } else if raw.starts_with("/") {
++        raw.clone()
++    } else {
++        return false
++    }
++    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
++    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
++    let cut = if query_at < fragment_at { query_at } else { fragment_at }
++    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
++    let parts = Vec.new<str>()
++    for segment in path_only.split("/") {
++        if !segment.is_empty() {
++            parts.push(segment.clone())
++        }
++    }
++    if parts.len() == 1 && parts[0] == "login" {
++        return true
++    }
++    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
++        return true
++    }
++    parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
++        (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l")
++}
++
++priv fn image_sniff(body: Vec<u8>, content_type: str) -> Option<str> {
++    let semi = std.text.find(content_type.clone(), ";") ?? content_type.len()
++    let media_header = std.text.ascii_lower_str("${content_type[..semi]}".trim())
++    if !(media_header.starts_with("image/") || media_header == "application/octet-stream") {
++        return .None
++    }
++    if body.len() >= 12 &&
++       body[0] == 'R' && body[1] == 'I' && body[2] == 'F' && body[3] == 'F' &&
++       body[8] == 'W' && body[9] == 'E' && body[10] == 'B' && body[11] == 'P' {
++        return .Some("image/webp".clone())
++    }
++    if body.len() >= 8 && body[0] == 137 && body[1] == 80 && body[2] == 78 && body[3] == 71 &&
++       body[4] == 13 && body[5] == 10 && body[6] == 26 && body[7] == 10 {
++        return .Some("image/png".clone())
++    }
++    if body.len() >= 3 && body[0] == 255 && body[1] == 216 && body[2] == 255 {
++        return .Some("image/jpeg".clone())
++    }
++    if body.len() >= 6 && body[0] == 'G' && body[1] == 'I' && body[2] == 'F' &&
++       body[3] == '8' && (body[4] == '7' || body[4] == '9') && body[5] == 'a' {
++        return .Some("image/gif".clone())
++    }
++    .None
++}
++
++priv fn load_image(
++    cfg: lh.transport.Config,
++    cookie: str,
++    src: Option<str>,
++) -> ImageLoad needs { lh.native.Native } {
++    let request_path = match image_target(src) {
++        .Ok(value) => value,
++        .RefusedSource => return .RefusedSource,
++        .RefusedRoute => return .RefusedRoute,
++        .Failed => return .Failed,
++    }
++    let response = lh.transport.http_get_binary(
++        lh.transport.clone_config(cfg),
++        lh.transport.lighthouse_origin(),
++        request_path,
++        cookie,
++        IMAGE_TIMEOUT_MS,
++        MAX_IMAGE_BYTES,
++    )
++    match response {
++        .Err(_) => .Failed,
++        .Ok(resp) => {
++            let status = resp.status
++            if status >= 200 && status < 300 {
++                let content_type = header_lookup(resp.headers.clone(), "content-type".clone())
++                match image_sniff(resp.body.clone(), content_type) {
++                    .Some(media_type) => .Ok(ImageBytes {
++                        body: resp.body,
++                        media_type: media_type,
++                    }),
++                    .None => .Failed,
++                }
++            } else if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
++                let location = header_lookup(resp.headers, "location".clone())
++                if login_redirect(location) {
++                    .SessionExpired
++                } else {
++                    .Failed
++                }
++            } else if status == 401 {
++                .SessionExpired
++            } else {
++                .Failed
++            }
++        },
++    }
++}
++
++priv fn image_suffix(media_type: str) -> str {
++    if media_type == "image/png" {
++        return ".png".clone()
++    }
++    if media_type == "image/jpeg" {
++        return ".jpg".clone()
++    }
++    if media_type == "image/gif" {
++        return ".gif".clone()
++    }
++    ".webp".clone()
++}
++
++pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
++    std.sys.Env,
++    std.sys.Stdio,
++    std.sys.Fs,
++    lh.native.Native,
++    std.sys.Clock,
++} {
++    let parsed = match parse_images_args(args.clone()) {
++        .Help => {
++            lh.attempt.emit_out(images_help())
++            return 0
++        },
++        .Usage => return lh.attempt.usage_failure(
++            args,
++            3,
++            "lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]",
++            "lh student attempt images",
++        ),
++        .Ok(value) => value,
++    }
++    match lh.store.preflight_key(true) {
++        .Ok(_) => (),
++        .NoKey => return lh.attempt.attempt_failure(
++            "storage",
++            lh.sso.no_key_message(),
++            parsed.json_output,
++            .None,
++        ),
++        .UnsafePath => return lh.attempt.attempt_failure(
++            "storage",
++            lh.attempt.STORE_ERROR_MESSAGE.clone(),
++            parsed.json_output,
++            .None,
++        ),
++    }
++    if !lh.store.ensure_dir_ready() {
++        return lh.attempt.attempt_failure(
++            "storage",
++            lh.attempt.STORE_ERROR_MESSAGE.clone(),
++            parsed.json_output,
++            .None,
++        )
++    }
++    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
++    let lock_path_bytes = std.bytes.of_str(lock_path)
++    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
++    if lock_fd == -2 {
++        return lh.attempt.attempt_failure(
++            "refused",
++            lh.attempt.BUSY_LOCK_MESSAGE.clone(),
++            parsed.json_output,
++            .None,
++        )
++    }
++    if lock_fd < 0 {
++        return lh.attempt.attempt_failure(
++            "storage",
++            lh.attempt.STORE_ERROR_MESSAGE.clone(),
++            parsed.json_output,
++            .None,
++        )
++    }
++    defer lh.attempt.release_attempt_lock(lock_fd)
++    let context = match lh.attempt.read_images_context(
++        lh.transport.clone_config(cfg.clone()),
++        parsed.course_id,
++        parsed.quiz_id,
++    ) {
++        .Ok(value) => value,
++        .Failure(code, message) => return lh.attempt.attempt_failure(
++            code,
++            message,
++            parsed.json_output,
++            .None,
++        ),
++    }
++    let page = context.page_value.clone()
++    let questions = match page.get_view("questions") {
++        .Some(value) => value,
++        .None => return lh.attempt.attempt_failure(
++            "storage",
++            "Command failed.".clone(),
++            parsed.json_output,
++            .None,
++        ),
++    }
++    let selected = Vec.new<std.json.Value>()
++    if questions.is_array() {
++        let i: u64 = 0
++        while i < questions.len() {
++            let item = questions.at(i) ?? break
++            i += 1
++            if !item.is_object() {
++                continue
++            }
++            let qid = match item.get_view("question_id") {
++                .Some(value) => value.as_u64() ?? 0,
++                .None => 0,
++            }
++            let keep = match parsed.question_id.clone() {
++                .None => true,
++                .Some(wanted) => qid == wanted,
++            }
++            if keep {
++                selected.push(item.clone())
++            }
++        }
++    }
++    if selected.len() == 0 {
++        return lh.attempt.attempt_failure(
++            "validation",
++            NOT_ON_PAGE_MESSAGE.clone(),
++            parsed.json_output,
++            .None,
++        )
++    }
++    let directory = ""
++    match parsed.directory.clone() {
++        .Some(path) => {
++            match ensure_dir_tree(path.clone(), 448) {
++                .Ok(actual) => directory = actual,
++                .Failed(message) => return lh.attempt.attempt_failure(
++                    "storage",
++                    message,
++                    parsed.json_output,
++                    .None,
++                ),
++            }
++        },
++        .None => {
++            match make_temp_dir() {
++                .Ok(path) => directory = path,
++                .Failed(message) => return lh.attempt.attempt_failure(
++                    "storage",
++                    message,
++                    parsed.json_output,
++                    .None,
++                ),
++            }
++        },
++    }
++    let entries: buf<std.json.Value> = std.buf.new()
++    let q_index: u64 = 0
++    while q_index < selected.len() {
++        let question = selected[q_index].clone()
++        q_index += 1
++        let q_number = match question.get_view("number") {
++            .Some(value) => value.as_u64() ?? 0,
++            .None => 0,
++        }
++        let q_id = match question.get_view("question_id") {
++            .Some(value) => value.as_u64() ?? 0,
++            .None => 0,
++        }
++        let images_value = match question.get_view("images") {
++            .Some(value) => value,
++            .None => continue,
++        }
++        if !images_value.is_array() {
++            continue
++        }
++        let image_index: u64 = 0
++        while image_index < images_value.len() {
++            let image = images_value.at(image_index) ?? break
++            image_index += 1
++            if !image.is_object() {
++                continue
++            }
++            let image_number = match image.get_view("number") {
++                .Some(value) => value.as_u64() ?? 0,
++                .None => 0,
++            }
++            let alt = match image.get_view("alt") {
++                .Some(value) => (value.as_str() ?? "").clone(),
++                .None => "".clone(),
++            }
++            let src: Option<str> = match image.get_view("src") {
++                .Some(value) => match value.as_str() {
++                    .Some(text) => .Some(text.clone()),
++                    .None => .None,
++                },
++                .None => .None,
++            }
++            let entry = lh.attempt.obj()
++            entry.push("question_id", lh.attempt.uintv(q_id))
++            entry.push("image", lh.attempt.uintv(image_number))
++            entry.push("alt", lh.attempt.strv(alt.clone()))
++            match load_image(
++                lh.transport.clone_config(cfg.clone()),
++                context.cookie_header.clone(),
++                src,
++            ) {
++                .RefusedSource => {
++                    entry.push("error", lh.attempt.strv(REFUSE_IMAGE_SOURCE.clone()))
++                },
++                .RefusedRoute => {
++                    entry.push("error", lh.attempt.strv(REFUSE_IMAGE_ROUTE.clone()))
++                },
++                .Failed => {
++                    entry.push("error", lh.attempt.strv(IMAGE_FAILED.clone()))
++                },
++                .SessionExpired => {
++                    return lh.attempt.attempt_failure(
++                        "session_expired",
++                        SESSION_EXPIRED_MESSAGE.clone(),
++                        parsed.json_output,
++                        .None,
++                    )
++                },
++                .Ok(image_data) => {
++                    let suffix = image_suffix(image_data.media_type.clone())
++                    let file_name = "question-${q_number}-image-${image_number}${suffix}"
++                    let file_path = join_dir(directory.clone(), file_name)
++                    let path_bytes = std.bytes.of_str(file_path.clone())
++                    if lh.native.Native.write_image_file(path_bytes, image_data.body.clone()) == 1 {
++                        entry.push("path", lh.attempt.strv(file_path))
++                        entry.push("media_type", lh.attempt.strv(image_data.media_type))
++                    } else {
++                        entry.push("error", lh.attempt.strv(IMAGE_NOT_SAVED.clone()))
++                    }
++                },
++            }
++            entries.push(entry.finish())
++        }
++    }
++    let data = lh.attempt.obj()
++    data.push("mode", lh.attempt.strv("learner".clone()))
++    data.push("course_id", lh.attempt.uintv(parsed.course_id))
++    data.push("quiz_id", lh.attempt.uintv(parsed.quiz_id))
++    data.push("attempt_id", lh.attempt.uintv(context.attempt_id))
++    data.push("page", lh.attempt.uintv(context.page))
++    data.push("directory", lh.attempt.strv(directory))
++    data.push("images", .List { items: entries })
++    data.push("timer", context.timer_value)
++    let value = data.finish()
++    if parsed.json_output {
++        lh.attempt.emit_out("${lh.attempt.ok_envelope(value)}\n")
++    } else {
++        lh.attempt.emit_out("${std.json.encode_pretty(value)}\n")
++    }
++    0
++}
+diff --git a/blood/lh/cli.blood b/blood/lh/cli.blood
+index 3d23927..4ff8b59 100644
+--- a/blood/lh/cli.blood
++++ b/blood/lh/cli.blood
+@@ -3410,6 +3410,9 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+             emit_out(lh.attempt.attempt_help())
+             return 0
+         }
++        if args.len() >= 3 && args[2] == "images" {
++            return lh.attempt_images.run(args, lh.transport.clone_config(cfg))
++        }
+         if args.len() >= 4 && has_help_flag(args, 3) {
+             let action = args[2]
+             if action != "start" && action != "status" && action != "forget" {
+diff --git a/blood/lh/native.blood b/blood/lh/native.blood
+index f0ca442..14e3346 100644
+--- a/blood/lh/native.blood
++++ b/blood/lh/native.blood
+@@ -27,6 +27,7 @@ pub extern service Native {
+     pub fn sha256(data: [u8], mut out: [u8]) -> i32 = "lh_sha256"
+     pub fn set_ca_file(path: [u8]) -> i32 = "lh_set_ca_file"
+     pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 = "lh_chmod_nofollow"
++    pub fn write_image_file(path: [u8], data: [u8]) -> i32 = "lh_write_image_file"
+     pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 = "lh_file_lock"
+     pub fn file_unlock(fd: i32) -> i32 = "lh_file_unlock"
+     pub fn keyring_get(mut out: [u8], mut out_len: [u64]) -> i32 = "lh_keyring_get"
+diff --git a/blood/lh/native.c b/blood/lh/native.c
+index 05a67e4..e11e5c4 100644
+--- a/blood/lh/native.c
++++ b/blood/lh/native.c
+@@ -161,6 +161,39 @@ int lh_chmod_nofollow(const uint8_t *path, size_t n, uint32_t mode) {
+     return ok;
+ }
+ 
++// Write one image over an existing regular file without following symlinks or
++// blocking on special files, then make the result private.
++int lh_write_image_file(const uint8_t *path, size_t path_len,
++                        const uint8_t *data, size_t data_len) {
++    if (!path || path_len == 0 || path_len > 4096 || memchr(path, 0, path_len) != NULL ||
++        (data_len > 0 && !data) || data_len > (size_t)INT32_MAX) {
++        return 0;
++    }
++    char *copy = g_strndup((const char *)path, path_len);
++    int fd = open(copy, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
++                  (mode_t)0600);
++    g_free(copy);
++    if (fd < 0) return 0;
++    struct stat st;
++    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && fchmod(fd, 0600) == 0;
++    size_t offset = 0;
++    while (ok && offset < data_len) {
++        ssize_t written = write(fd, data + offset, data_len - offset);
++        if (written < 0) {
++            if (errno == EINTR) continue;
++            ok = 0;
++            break;
++        }
++        if (written == 0) {
++            ok = 0;
++            break;
++        }
++        offset += (size_t)written;
++    }
++    if (close(fd) != 0) ok = 0;
++    return ok ? 1 : 0;
++}
++
+ // Acquire an exclusive flock on a regular file without following symlinks.
+ // Returns the locked descriptor (>= 0), -1 for an unusable path/file, or -2
+ // when the timeout expires while another process holds the lock.
+diff --git a/blood/tests/write_parity/cases_attempt_images.py b/blood/tests/write_parity/cases_attempt_images.py
+new file mode 100644
+index 0000000..565bb33
+--- /dev/null
++++ b/blood/tests/write_parity/cases_attempt_images.py
+@@ -0,0 +1,1096 @@
++"""Two-sided learner attempt image download cases (ATT-10)."""
++from __future__ import annotations
++
++import fcntl
++import json
++import os
++import stat
++import time
++from pathlib import Path
++from typing import Any
++
++from auth_parity.harness import parse_json_document
++from auth_parity.harness import Reply
++from read_parity.support import expect_exit
++from write_parity.cases_attempt import (
++    ASSERT_PARITY,
++    ASSERT_PARITY_MESSAGE_MAPPING,
++    WHOAMI_PATH,
++    _assert_start_error,
++    _assertion_label,
++    _attempt_frame_route,
++    _decrypt_cursor,
++    _page_route,
++)
++from write_parity.cases_attempt_page import (
++    NATIVE_SESSION_EXPIRED,
++    NOT_CURRENT_MESSAGE,
++    NOT_OPEN_MESSAGE,
++    OTHER_ACCOUNT_MESSAGE,
++    PAGE_PATH,
++    REFERENCE_SESSION_EXPIRED,
++    REOPEN_MESSAGE,
++    SUBMITTED_MESSAGE,
++    SUBMIT_UNVERIFIED_MESSAGE,
++    _assert_page_get_headers,
++    _learner_question,
++    _page_body,
++    _radios,
++    _rewrite_cursor,
++    _rich_body,
++    _rich_expected,
++    _start_cursor,
++)
++from write_parity.cases_attempt_timed import TIME_UP_MESSAGE
++from write_parity.support import (
++    assert_no_secrets_in_result,
++    assert_requests,
++    case_registry,
++    install_routes,
++    json_reply,
++    parse_success,
++    text_reply,
++)
++
++CASES, case = case_registry()
++
++USAGE_MESSAGE = "Invalid command arguments. See --help."
++PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 16
++JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 16
++GIF = b"GIF89a" + b"\0" * 16
++WEBP = b"RIFF\x10\0\0\0WEBPVP8 " + b"\0" * 16
++BMP = b"BM" + b"\0" * 16
++REFUSE_IMAGE_SOURCE = (
++    "This image is not stored on Brightspace, so the CLI does not download it."
++)
++REFUSE_IMAGE_ROUTE = (
++    "This image address is a Brightspace page, not a file, so the CLI does not request it."
++)
++IMAGE_FAILED = "The image could not be downloaded."
++IMAGE_NOT_SAVED = "The image could not be saved."
++NOT_ON_PAGE_MESSAGE = "That question is not on the current page."
++SAVE_UNVERIFIED_MESSAGE = (
++    "The last answer save could not be verified. Run attempt page to read what Brightspace stored."
++)
++BUSY_LOCK_MESSAGE = "Another operation is using this quiz attempt."
++
++
++def _images_args(
++    *,
++    course: str = "10",
++    quiz: str = "20",
++    question: int | None = None,
++    directory: Path | str | None = None,
++    json_output: bool = False,
++) -> list[str]:
++    argv = ["student", "attempt", "images", course, quiz]
++    if question is not None:
++        argv += ["--question", str(question)]
++    if directory is not None:
++        argv += ["--dir", str(directory)]
++    if json_output:
++        argv.append("--json")
++    return argv
++
++
++def _image_reply(
++    body: bytes,
++    content_type: str = "image/png",
++    *,
++    status: int = 200,
++    headers: dict[str, str] | None = None,
++) -> Reply:
++    merged = {"Content-Type": content_type}
++    if headers:
++        merged.update(headers)
++    return Reply(status=status, headers=merged, body=body)
++
++
++def _install_image_routes(
++    tc: Any,
++    body: bytes,
++    images: dict[str, Any] | None = None,
++    *,
++    whoami: int = 4242,
++    page_reply: Any = None,
++) -> None:
++    routes: dict[tuple[str, str], Any] = {
++        ("GET", WHOAMI_PATH): json_reply({"Identifier": whoami}),
++        ("GET", PAGE_PATH): page_reply
++        if page_reply is not None
++        else text_reply(body.decode("utf-8"), content_type="text/html; charset=utf-8"),
++    }
++    for path, reply in (images or {}).items():
++        routes[("GET", path)] = reply
++    install_routes(tc, routes)
++
++
++def _expected_entry(
++    question_id: int,
++    image: int,
++    alt: str,
++    *,
++    path: str | None = None,
++    media_type: str | None = None,
++    error: str | None = None,
++) -> dict[str, Any]:
++    entry: dict[str, Any] = {"question_id": question_id, "image": image, "alt": alt}
++    if error is not None:
++        entry["error"] = error
++    else:
++        entry["path"] = path
++        entry["media_type"] = media_type
++    return entry
++
++
++def _expected_images(
++    directory: Path | str,
++    images: list[dict[str, Any]],
++    *,
++    attempt_id: int = 30,
++    page: int = 1,
++    timer: Any = None,
++) -> dict[str, Any]:
++    return {
++        "mode": "learner",
++        "course_id": 10,
++        "quiz_id": 20,
++        "attempt_id": attempt_id,
++        "page": page,
++        "directory": str(directory),
++        "images": images,
++        "timer": timer,
++    }
++
++
++def _assert_mode(path: Path, expected: int, label: str) -> None:
++    actual = stat.S_IMODE(path.stat().st_mode)
++    if actual != expected:
++        raise AssertionError(f"{label}: mode mismatch {oct(actual)} != {oct(expected)} for {path.name}")
++
++
++def _assert_usage(tc: Any, result: Any, label: str, *, json_mode: bool) -> None:
++    doc = parse_json_document(result.stdout) if json_mode else None
++    if tc.is_native:
++        if json_mode:
++            expect_exit(result, 1, label)
++            expected = {"ok": False, "error": {"code": "usage", "message": USAGE_MESSAGE}}
++            if doc != expected:
++                raise AssertionError(f"{label}: native usage JSON mismatch: {doc!r}")
++        else:
++            expect_exit(result, 2, label)
++            if result.stdout != "":
++                raise AssertionError(f"{label}: native usage wrote stdout: {result.stdout[:200]!r}")
++    else:
++        if json_mode:
++            expect_exit(result, 1, label)
++            if doc != {"error": USAGE_MESSAGE}:
++                raise AssertionError(f"{label}: reference usage JSON mismatch: {doc!r}")
++        else:
++            expect_exit(result, 2, label)
++            if result.stdout != "":
++                raise AssertionError(f"{label}: reference usage wrote stdout: {result.stdout[:200]!r}")
++    if USAGE_MESSAGE not in result.stderr:
++        raise AssertionError(f"{label}: stderr missing usage sentence: {result.stderr[:300]!r}")
++    if "Traceback" in result.stderr or "Traceback" in result.stdout:
++        raise AssertionError(f"{label}: usage error leaked a traceback")
++
++
++@case(
++    "ATT-10-attempt-images-cli-contract",
++    "images help, option parsing and directory validation are offline and sanitized",
++    "ATT-10",
++)
++def att_10_images_cli_contract(tc: Any) -> dict[str, Any]:
++    help_result = tc.run(["student", "attempt", "images", "--help"])
++    expect_exit(help_result, 0, "images help")
++    if help_result.stderr != "":
++        raise AssertionError(f"images help wrote stderr: {help_result.stderr[:300]!r}")
++    for fragment in (
++        "Usage:",
++        "--question",
++        "--dir",
++        "--json",
++        "--help",
++        "Download the current page's question images",
++    ):
++        if fragment not in help_result.stdout:
++            raise AssertionError(f"images help missing {fragment!r}: {help_result.stdout[:500]!r}")
++    if help_result.requests:
++        raise AssertionError("images help contacted the fixture")
++
++    usage_cases = [
++        _images_args(question=0, json_output=True),
++        _images_args(question=-1, json_output=True),
++        ["student", "attempt", "images", "10", "20", "--question", "abc", "--json"],
++        ["student", "attempt", "images", "10", "20", "--bogus", "--json"],
++        ["student", "attempt", "images", "10", "--json"],
++        ["student", "attempt", "images", "0", "20", "--json"],
++    ]
++    cursor = tc.config / "learner-10-20.json"
++    lock = tc.config / "learner-10-20.lock"
++    for index, argv in enumerate(usage_cases):
++        result = tc.run(argv)
++        _assert_usage(tc, result, f"images usage {index}", json_mode=True)
++        if result.requests:
++            raise AssertionError(f"images usage {index} contacted the fixture")
++        if cursor.exists() or lock.exists():
++            raise AssertionError(f"images usage {index} created cursor/lock state")
++
++    human_usage = tc.run(["student", "attempt", "images", "10", "20", "--question", "0"])
++    _assert_usage(tc, human_usage, "images human usage", json_mode=False)
++    if human_usage.requests:
++        raise AssertionError("images human usage contacted the fixture")
++
++    blocker = tc.root / "not-a-directory.txt"
++    blocker.write_text("KEEP_BLOCKER", encoding="utf-8")
++    dir_usage = tc.run(_images_args(directory=blocker, json_output=True))
++    _assert_usage(tc, dir_usage, "images dir-file usage", json_mode=True)
++    if dir_usage.requests:
++        raise AssertionError("images dir-file usage contacted the fixture")
++    if blocker.read_text(encoding="utf-8") != "KEEP_BLOCKER":
++        raise AssertionError("images dir-file usage modified the file")
++    if cursor.exists() or lock.exists():
++        raise AssertionError("images dir-file usage created cursor/lock state")
++
++    dashed = tc.run(["student", "attempt", "images", "10", "20", "--dir", "--json"])
++    expect_exit(dashed, 1, "images dir consumes dash token")
++    if dashed.stdout != "":
++        raise AssertionError(
++            "images dir consumes dash token: expected human output, got "
++            f"{dashed.stdout[:300]!r}"
++        )
++    if dashed.stderr.strip() != NOT_OPEN_MESSAGE:
++        raise AssertionError(
++            f"images dir consumes dash token: stderr mismatch {dashed.stderr[:300]!r}"
++        )
++    if dashed.requests:
++        raise AssertionError("images missing-cursor run contacted the fixture")
++
++    bare = tc.run(["student", "attempt", "images", "10", "20", "--", "--json"])
++    _assert_usage(tc, bare, "images bare double-dash", json_mode=False)
++    return {"usage_cases": len(usage_cases) + 3}
++
++
++@case(
++    "ATT-10-attempt-images-rich-json-human",
++    "current-page images download to a private chosen directory in JSON and human modes",
++    "ATT-10",
++)
++def att_10_images_rich_json_human(tc: Any) -> dict[str, Any]:
++    cursor_path, cookies, secrets, _ = _start_cursor(tc)
++    before_raw = cursor_path.read_bytes()
++    before_state = _decrypt_cursor(tc, cursor_path)
++    images_routes = {
++        "/content/attached.png": _image_reply(PNG, "IMAGE/PNG; charset=binary"),
++        "/content/prompt.png": _image_reply(JPEG, "application/octet-stream"),
++        "/content/choice.png": _image_reply(GIF, "image/png"),
++    }
++    out_json = tc.root / "images-json"
++    _install_image_routes(tc, _rich_body(), images_routes)
++    json_result = tc.run(_images_args(directory=out_json, json_output=True))
++    tag = _assertion_label(tc, "images-rich-json", ASSERT_PARITY)
++    data = parse_success(tc, json_result, tag)
++    expected = _expected_images(
++        out_json,
++        [
++            _expected_entry(101, 1, "attached", path=str(out_json / "question-1-image-1.png"), media_type="image/png"),
++            _expected_entry(101, 2, "graph", path=str(out_json / "question-1-image-2.jpg"), media_type="image/jpeg"),
++            _expected_entry(101, 3, "choice", path=str(out_json / "question-1-image-3.gif"), media_type="image/gif"),
++        ],
++    )
++    if data != expected:
++        raise AssertionError(f"{tag}: data mismatch: {data!r} != {expected!r}")
++    if json_result.stderr != "":
++        raise AssertionError(f"{tag}: unexpected stderr: {json_result.stderr[:400]!r}")
++    expected_requests = [
++        ("GET", WHOAMI_PATH),
++        ("GET", _page_route(1)),
++        ("GET", "/content/attached.png"),
++        ("GET", "/content/prompt.png"),
++        ("GET", "/content/choice.png"),
++    ]
++    assert_requests(json_result, expected_requests, tag, cookies=cookies)
++    _assert_page_get_headers(tc, json_result, tag, _attempt_frame_route(1, 30))
++    _assert_mode(out_json, 0o700, tag)
++    for name, body in (
++        ("question-1-image-1.png", PNG),
++        ("question-1-image-2.jpg", JPEG),
++        ("question-1-image-3.gif", GIF),
++    ):
++        path = out_json / name
++        if path.read_bytes() != body:
++            raise AssertionError(f"{tag}: {name} bytes mismatch")
++        _assert_mode(path, 0o600, tag)
++    if cursor_path.read_bytes() != before_raw or _decrypt_cursor(tc, cursor_path) != before_state:
++        raise AssertionError(f"{tag}: images command changed the cursor")
++    assert_no_secrets_in_result(json_result, secrets, tag)
++
++    out_human = tc.root / "images-human"
++    _install_image_routes(tc, _rich_body(), images_routes)
++    human_result = tc.run(_images_args(directory=out_human))
++    human_tag = "images-rich-human"
++    expect_exit(human_result, 0, human_tag)
++    if human_result.stderr != "":
++        raise AssertionError(f"{human_tag}: unexpected stderr: {human_result.stderr[:400]!r}")
++    human_data = parse_json_document(human_result.stdout)
++    expected_human = _expected_images(
++        out_human,
++        [
++            _expected_entry(101, 1, "attached", path=str(out_human / "question-1-image-1.png"), media_type="image/png"),
++            _expected_entry(101, 2, "graph", path=str(out_human / "question-1-image-2.jpg"), media_type="image/jpeg"),
++            _expected_entry(101, 3, "choice", path=str(out_human / "question-1-image-3.gif"), media_type="image/gif"),
++        ],
++    )
++    if human_data != expected_human:
++        raise AssertionError(f"{human_tag}: data mismatch: {human_data!r} != {expected_human!r}")
++    assert_requests(human_result, expected_requests, human_tag, cookies=cookies)
++    if cursor_path.read_bytes() != before_raw or _decrypt_cursor(tc, cursor_path) != before_state:
++        raise AssertionError(f"{human_tag}: images command changed the cursor")
++    return {"images": 3, "requests": len(expected_requests)}
++
++
++@case(
++    "ATT-10-attempt-images-question-filter-temp-dir",
++    "question filter, empty selection refusal, zero-image success and default private temp directory",
++    "ATT-10",
++)
++def att_10_images_question_filter_temp_dir(tc: Any) -> dict[str, Any]:
++    cursor_path, cookies, secrets, _ = _start_cursor(tc)
++    before_raw = cursor_path.read_bytes()
++    before_state = _decrypt_cursor(tc, cursor_path)
++    body = _page_body(
++        _learner_question(1, _radios(1, ["o1", "o2"]))
++        + _learner_question(
++            2,
++            _radios(2, ["o3", "o4"]),
++            prompt='<p>Graph <img src="/content/b.png" alt="graph"></p>',
++        )
++        + _learner_question(
++            3,
++            _radios(3, ["o5", "o6"]),
++            prompt='<p>Second <img src="/content/c.png" alt="second"></p>',
++        )
++    )
++    images_routes = {
++        "/content/b.png": _image_reply(PNG, "image/png"),
++        "/content/c.png": _image_reply(PNG, "image/png"),
++    }
++    _install_image_routes(tc, body, images_routes)
++    first = tc.run(_images_args(question=102, json_output=True))
++    tag = _assertion_label(tc, "images-filter-temp", ASSERT_PARITY)
++    data = parse_success(tc, first, tag)
++    directory = Path(data["directory"])
++    expected = _expected_images(
++        directory,
++        [
++            _expected_entry(
++                102,
++                1,
++                "graph",
++                path=str(directory / "question-2-image-1.png"),
++                media_type="image/png",
++            )
++        ],
++    )
++    if data != expected:
++        raise AssertionError(f"{tag}: filtered data mismatch: {data!r} != {expected!r}")
++    if directory.parent != tc.tmp or not directory.name.startswith("lighthouse-quiz-images-"):
++        raise AssertionError(f"{tag}: temp directory mismatch: {directory!r}")
++    _assert_mode(directory, 0o700, tag)
++    image_path = directory / "question-2-image-1.png"
++    if image_path.read_bytes() != PNG:
++        raise AssertionError(f"{tag}: saved bytes mismatch")
++    _assert_mode(image_path, 0o600, tag)
++    assert_requests(
++        first,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1)), ("GET", "/content/b.png")],
++        tag,
++        cookies=cookies,
++    )
++    assert_no_secrets_in_result(first, secrets, tag)
++
++    _install_image_routes(tc, body, images_routes)
++    second = tc.run(_images_args(json_output=True))
++    second_tag = _assertion_label(tc, "images-all-temp", ASSERT_PARITY)
++    second_data = parse_success(tc, second, second_tag)
++    second_dir = Path(second_data["directory"])
++    if second_dir == directory or not second_dir.name.startswith("lighthouse-quiz-images-"):
++        raise AssertionError(f"{second_tag}: expected a new temp directory, got {second_dir!r}")
++    expected_second = _expected_images(
++        second_dir,
++        [
++            _expected_entry(
++                102,
++                1,
++                "graph",
++                path=str(second_dir / "question-2-image-1.png"),
++                media_type="image/png",
++            ),
++            _expected_entry(
++                103,
++                1,
++                "second",
++                path=str(second_dir / "question-3-image-1.png"),
++                media_type="image/png",
++            ),
++        ],
++    )
++    if second_data != expected_second:
++        raise AssertionError(f"{second_tag}: all-page images mismatch: {second_data!r}")
++    assert_requests(
++        second,
++        [
++            ("GET", WHOAMI_PATH),
++            ("GET", _page_route(1)),
++            ("GET", "/content/b.png"),
++            ("GET", "/content/c.png"),
++        ],
++        second_tag,
++        cookies=cookies,
++    )
++
++    missing_dir = tc.root / "should-not-exist"
++    _install_image_routes(tc, body, images_routes)
++    missing = tc.run(_images_args(question=999, directory=missing_dir, json_output=True))
++    _assert_start_error(
++        tc,
++        missing,
++        "images-question-missing",
++        classification=ASSERT_PARITY,
++        native_code="validation",
++        native_message=NOT_ON_PAGE_MESSAGE,
++        reference_message=NOT_ON_PAGE_MESSAGE,
++    )
++    assert_requests(
++        missing,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        "images-question-missing",
++        cookies=cookies,
++    )
++    if missing_dir.exists():
++        raise AssertionError("images-question-missing created the output directory")
++
++    empty_dir = tc.root / "zero-images"
++    _install_image_routes(tc, body, images_routes)
++    empty = tc.run(_images_args(question=101, directory=empty_dir, json_output=True))
++    empty_tag = _assertion_label(tc, "images-empty-question", ASSERT_PARITY)
++    empty_data = parse_success(tc, empty, empty_tag)
++    if empty_data != _expected_images(empty_dir, []):
++        raise AssertionError(f"{empty_tag}: data mismatch: {empty_data!r}")
++    _assert_mode(empty_dir, 0o700, empty_tag)
++    if list(empty_dir.iterdir()):
++        raise AssertionError(f"{empty_tag}: empty question wrote files")
++    assert_requests(
++        empty,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        empty_tag,
++        cookies=cookies,
++    )
++    nested = tc.root / "nested" / "deep" / "pictures"
++    _install_image_routes(tc, body, images_routes)
++    nested_result = tc.run(
++        _images_args(question=102, directory=f"{nested}/", json_output=True)
++    )
++    nested_tag = _assertion_label(tc, "images-nested-dir", ASSERT_PARITY)
++    nested_data = parse_success(tc, nested_result, nested_tag)
++    nested_expected = _expected_images(
++        nested,
++        [
++            _expected_entry(
++                102,
++                1,
++                "graph",
++                path=str(nested / "question-2-image-1.png"),
++                media_type="image/png",
++            )
++        ],
++    )
++    if nested_data != nested_expected:
++        raise AssertionError(f"{nested_tag}: data mismatch: {nested_data!r}")
++    _assert_mode(nested, 0o700, nested_tag)
++    _assert_mode(nested / "question-2-image-1.png", 0o600, nested_tag)
++    if cursor_path.read_bytes() != before_raw or _decrypt_cursor(tc, cursor_path) != before_state:
++        raise AssertionError("images filter/temp tests changed the cursor")
++    return {"default_dirs": 2, "empty_images": 0, "nested_dir": True}
++
++
++@case(
++    "ATT-10-attempt-images-url-rules-and-per-image-failures",
++    "same-origin URL filtering, fragments/queries and per-image media failures keep valid downloads",
++    "ATT-10",
++)
++def att_10_images_url_rules(tc: Any) -> dict[str, Any]:
++    cursor_path, cookies, secrets, _ = _start_cursor(tc)
++    before_raw = cursor_path.read_bytes()
++    prompt_parts = [
++        '<img src="https://cdn.example/tri.png" alt="ext">',
++        '<img src="http://lighthouse.manipal.edu/content/http.png" alt="http">',
++        '<img src="https://user:pass@lighthouse.manipal.edu/content/cred.png" alt="cred">',
++        '<img src="https://lighthouse.manipal.edu:8443/content/port.png" alt="port">',
++        '<img src="/d2l/lms/quizzing/user/attempt/x.png" alt="action">',
++        '<img src="/D2L/LMS/Quizzing/user/x.png" alt="case-action">',
++        '<img src="/d2l/lms/%71uizzing/x.png" alt="encoded-action">',
++        '<img src="/d2l/logout" alt="logout">',
++        '<img src="/d2l/x.d2l/y.png" alt="dot-d2l">',
++        '<img src="/content/../fig.png" alt="dots">',
++        '<img src="/content/ok.png#zoom" alt="ok">',
++        '<img src="https://lighthouse.manipal.edu/content/abs.png?x=1#frag" alt="abs">',
++        '<img src="https://LIGHTHOUSE.MANIPAL.EDU/content/upper.png?q=a&amp;b=2" alt="upper">',
++        '<img src="/content/html.png" alt="html">',
++        '<img src="/content/bmp.png" alt="bmp">',
++        '<img src="/content/bad.png" alt="bad">',
++        '<img src="https://lighthouse.manipal.edu:443/content/port443.png" alt="port443">',
++        '<img src="https://lighthouse.manipal.edu:bad/content/badport.png" alt="badport">',
++        '<img src="//cdn.example/proto.png" alt="proto">',
++        '<img src="data:image/png;base64,iVBORw0KGgo=" alt="data">',
++    ]
++    prompt = "<p>" + "".join(prompt_parts) + "</p>"
++    body = _page_body(_learner_question(1, _radios(1, ["o1", "o2"]), prompt=prompt))
++    images_routes = {
++        "/content/ok.png": _image_reply(PNG, "image/png"),
++        "/content/abs.png": _image_reply(JPEG, "application/octet-stream"),
++        "/content/upper.png": _image_reply(WEBP, "image/webp"),
++        "/content/html.png": _image_reply(b"<html>not an image</html>", "text/html; charset=utf-8"),
++        "/content/bmp.png": _image_reply(BMP, "image/png"),
++        "/content/bad.png": _image_reply(b"not an image", "image/png"),
++        "/content/port443.png": _image_reply(PNG, "image/png"),
++    }
++    out_dir = tc.root / "rule-images"
++    _install_image_routes(tc, body, images_routes)
++    result = tc.run(_images_args(directory=out_dir, json_output=True))
++    tag = _assertion_label(tc, "images-url-rules", ASSERT_PARITY)
++    data = parse_success(tc, result, tag)
++    expected_entries = [
++        _expected_entry(101, 1, "ext", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(101, 2, "http", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(101, 3, "cred", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(101, 4, "port", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(101, 5, "action", error=REFUSE_IMAGE_ROUTE),
++        _expected_entry(101, 6, "case-action", error=REFUSE_IMAGE_ROUTE),
++        _expected_entry(101, 7, "encoded-action", error=REFUSE_IMAGE_ROUTE),
++        _expected_entry(101, 8, "logout", error=REFUSE_IMAGE_ROUTE),
++        _expected_entry(101, 9, "dot-d2l", error=REFUSE_IMAGE_ROUTE),
++        _expected_entry(101, 10, "dots", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(
++            101,
++            11,
++            "ok",
++            path=str(out_dir / "question-1-image-11.png"),
++            media_type="image/png",
++        ),
++        _expected_entry(
++            101,
++            12,
++            "abs",
++            path=str(out_dir / "question-1-image-12.jpg"),
++            media_type="image/jpeg",
++        ),
++        _expected_entry(
++            101,
++            13,
++            "upper",
++            path=str(out_dir / "question-1-image-13.webp"),
++            media_type="image/webp",
++        ),
++        _expected_entry(101, 14, "html", error=IMAGE_FAILED),
++        _expected_entry(101, 15, "bmp", error=IMAGE_FAILED),
++        _expected_entry(101, 16, "bad", error=IMAGE_FAILED),
++        _expected_entry(
++            101,
++            17,
++            "port443",
++            path=str(out_dir / "question-1-image-17.png"),
++            media_type="image/png",
++        ),
++        _expected_entry(101, 18, "badport", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(101, 19, "proto", error=REFUSE_IMAGE_SOURCE),
++        _expected_entry(101, 20, "data", error=REFUSE_IMAGE_SOURCE),
++    ]
++    expected = _expected_images(out_dir, expected_entries)
++    if data != expected:
++        raise AssertionError(f"{tag}: data mismatch: {data!r} != {expected!r}")
++    expected_requests = [
++        ("GET", WHOAMI_PATH),
++        ("GET", _page_route(1)),
++        ("GET", "/content/ok.png"),
++        ("GET", "/content/abs.png?x=1"),
++        ("GET", "/content/upper.png?q=a&b=2"),
++        ("GET", "/content/html.png"),
++        ("GET", "/content/bmp.png"),
++        ("GET", "/content/bad.png"),
++        ("GET", "/content/port443.png"),
++    ]
++    assert_requests(result, expected_requests, tag, cookies=cookies)
++    for name, body_bytes in (
++        ("question-1-image-11.png", PNG),
++        ("question-1-image-12.jpg", JPEG),
++        ("question-1-image-13.webp", WEBP),
++        ("question-1-image-17.png", PNG),
++    ):
++        path = out_dir / name
++        if path.read_bytes() != body_bytes:
++            raise AssertionError(f"{tag}: {name} bytes mismatch")
++        _assert_mode(path, 0o600, tag)
++    if cursor_path.read_bytes() != before_raw:
++        raise AssertionError(f"{tag}: images command changed the cursor")
++    assert_no_secrets_in_result(result, secrets, tag)
++    return {"images": len(expected_entries), "saved": 4}
++
++
++@case(
++    "ATT-10-attempt-images-private-files-symlink-fifo",
++    "symlinked and FIFO image targets are refused without blocking while replaced files become private",
++    "ATT-10",
++)
++def att_10_images_private_files(tc: Any) -> dict[str, Any]:
++    cursor_path, cookies, secrets, _ = _start_cursor(tc)
++    before_raw = cursor_path.read_bytes()
++    prompt = (
++        '<p><img src="/content/a.png" alt="a">'
++        '<img src="/content/b.png" alt="b">'
++        '<img src="/content/c.png" alt="c"></p>'
++    )
++    body = _page_body(_learner_question(1, _radios(1, ["o1", "o2"]), prompt=prompt))
++    images_routes = {
++        "/content/a.png": _image_reply(PNG, "image/png"),
++        "/content/b.png": _image_reply(PNG, "image/png"),
++        "/content/c.png": _image_reply(PNG, "image/png"),
++    }
++    out_dir = tc.root / "private-images"
++    out_dir.mkdir()
++    outside = tc.root / "outside-keep.txt"
++    outside.write_bytes(b"KEEP_OUTSIDE")
++    link = out_dir / "question-1-image-1.png"
++    link.symlink_to(outside)
++    fifo = out_dir / "question-1-image-2.png"
++    os.mkfifo(fifo)
++    replaced = out_dir / "question-1-image-3.png"
++    replaced.write_bytes(b"OLD_CONTENT")
++    replaced.chmod(0o644)
++    _install_image_routes(tc, body, images_routes)
++    result = tc.run(_images_args(directory=out_dir, json_output=True), timeout=15.0)
++    tag = _assertion_label(tc, "images-private-files", ASSERT_PARITY)
++    data = parse_success(tc, result, tag)
++    expected = _expected_images(
++        out_dir,
++        [
++            _expected_entry(101, 1, "a", error=IMAGE_NOT_SAVED),
++            _expected_entry(101, 2, "b", error=IMAGE_NOT_SAVED),
++            _expected_entry(
++                101,
++                3,
++                "c",
++                path=str(replaced),
++                media_type="image/png",
++            ),
++        ],
++    )
++    if data != expected:
++        raise AssertionError(f"{tag}: data mismatch: {data!r} != {expected!r}")
++    if not link.is_symlink() or os.readlink(link) != str(outside):
++        raise AssertionError(f"{tag}: symlink target was replaced")
++    if outside.read_bytes() != b"KEEP_OUTSIDE":
++        raise AssertionError(f"{tag}: symlink target was modified")
++    if not stat.S_ISFIFO(os.lstat(fifo).st_mode):
++        raise AssertionError(f"{tag}: FIFO was replaced")
++    if replaced.read_bytes() != PNG:
++        raise AssertionError(f"{tag}: replaced regular file bytes mismatch")
++    _assert_mode(replaced, 0o600, tag)
++    assert_requests(
++        result,
++        [
++            ("GET", WHOAMI_PATH),
++            ("GET", _page_route(1)),
++            ("GET", "/content/a.png"),
++            ("GET", "/content/b.png"),
++            ("GET", "/content/c.png"),
++        ],
++        tag,
++        cookies=cookies,
++    )
++    if cursor_path.read_bytes() != before_raw:
++        raise AssertionError(f"{tag}: images command changed the cursor")
++    assert_no_secrets_in_result(result, secrets, tag)
++    return {"symlink_refused": True, "fifo_refused": True, "replaced_mode": "0600"}
++
++
++@case(
++    "ATT-10-attempt-images-gates-and-errors",
++    "cursor, account, lock, time-up, page and human refusal gates for images",
++    "ATT-10",
++)
++def att_10_images_gates(tc: Any) -> dict[str, Any]:
++    absent_path = tc.config / "learner-10-20.json"
++    absent_lock = tc.config / "learner-10-20.lock"
++    absent = tc.run(_images_args(json_output=True))
++    _assert_start_error(
++        tc,
++        absent,
++        "images-absent",
++        classification=ASSERT_PARITY,
++        native_code="refused",
++        native_message=NOT_OPEN_MESSAGE,
++        reference_message=NOT_OPEN_MESSAGE,
++    )
++    if absent.requests:
++        raise AssertionError("images-absent contacted the fixture")
++    if absent_path.exists():
++        raise AssertionError("images-absent created a cursor")
++    if not absent_lock.is_file():
++        raise AssertionError("images-absent did not create the lock file")
++    _assert_mode(absent_lock, 0o600, "images-absent")
++
++    cursor_path, cookies, _secrets, _ = _start_cursor(tc)
++    body = _page_body(_learner_question(1, _radios(1, ["o1", "o2"])))
++
++    def _state(status: str, operation: str | None) -> Any:
++        def mutate(state: dict[str, Any]) -> None:
++            state["status"] = status
++            state["operation"] = operation
++
++        return mutate
++
++    _install_image_routes(tc, body, None, whoami=9999)
++    before_raw = cursor_path.read_bytes()
++    before_state = _decrypt_cursor(tc, cursor_path)
++    other = tc.run(_images_args(json_output=True))
++    _assert_start_error(
++        tc,
++        other,
++        "images-other-account",
++        classification=ASSERT_PARITY,
++        native_code="refused",
++        native_message=OTHER_ACCOUNT_MESSAGE,
++        reference_message=OTHER_ACCOUNT_MESSAGE,
++    )
++    assert_requests(other, [("GET", WHOAMI_PATH)], "images-other-account", cookies=cookies)
++    if cursor_path.read_bytes() != before_raw:
++        raise AssertionError("images-other-account changed the cursor")
++
++    for label, status, operation, expected_message, message_class in (
++        ("submitted", "submitted", None, SUBMITTED_MESSAGE, ASSERT_PARITY),
++        ("uncertain-answer", "uncertain", "answer", SAVE_UNVERIFIED_MESSAGE, ASSERT_PARITY),
++        (
++            "uncertain-submit",
++            "uncertain",
++            "submit",
++            SUBMIT_UNVERIFIED_MESSAGE,
++            ASSERT_PARITY,
++        ),
++        ("uncertain-next", "uncertain", "next", REOPEN_MESSAGE, ASSERT_PARITY),
++    ):
++        _rewrite_cursor(tc, cursor_path, _state(status, operation))
++        state_raw = cursor_path.read_bytes()
++        _install_image_routes(tc, body, None)
++        result = tc.run(_images_args(json_output=True))
++        _assert_start_error(
++            tc,
++            result,
++            f"images-{label}",
++            classification=message_class,
++            native_code="refused",
++            native_message=expected_message,
++            reference_message=expected_message,
++        )
++        assert_requests(
++            result,
++            [("GET", WHOAMI_PATH)],
++            f"images-{label}",
++            cookies=cookies,
++        )
++        if cursor_path.read_bytes() != state_raw:
++            raise AssertionError(f"images-{label} changed the cursor")
++
++    _rewrite_cursor(tc, cursor_path, _state("active", None))
++    _install_image_routes(tc, body, None)
++    lock_fd = os.open(
++        tc.config / "learner-10-20.lock",
++        os.O_RDWR | os.O_CREAT,
++        0o600,
++    )
++    try:
++        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        busy = tc.run(_images_args(json_output=True))
++        _assert_start_error(
++            tc,
++            busy,
++            "images-busy-lock",
++            classification=ASSERT_PARITY,
++            native_code="refused",
++            native_message=BUSY_LOCK_MESSAGE,
++            reference_message=BUSY_LOCK_MESSAGE,
++        )
++        if busy.requests:
++            raise AssertionError("images-busy-lock contacted the fixture")
++    finally:
++        fcntl.flock(lock_fd, fcntl.LOCK_UN)
++        os.close(lock_fd)
++
++    def _expired_timer(state: dict[str, Any]) -> None:
++        state["status"] = "active"
++        state["operation"] = None
++        state["timer"] = {
++            "limit_seconds": 240,
++            "ends_at": time.time() - 5.0,
++            "clock_offset": 0.0,
++            "auto_submit": True,
++        }
++
++    def _active_untimed(state: dict[str, Any]) -> None:
++        state["status"] = "active"
++        state["operation"] = None
++        state["timer"] = None
++
++    _rewrite_cursor(tc, cursor_path, _expired_timer)
++    expired_raw = cursor_path.read_bytes()
++    _install_image_routes(tc, body, None)
++    timeup = tc.run(_images_args(json_output=True))
++    _assert_start_error(
++        tc,
++        timeup,
++        "images-time-up",
++        classification=ASSERT_PARITY,
++        native_code="validation",
++        native_message=TIME_UP_MESSAGE,
++        reference_message=TIME_UP_MESSAGE,
++    )
++    if timeup.requests:
++        raise AssertionError("images-time-up contacted the fixture")
++    if cursor_path.read_bytes() != expired_raw:
++        raise AssertionError("images-time-up changed the cursor")
++
++    _rewrite_cursor(tc, cursor_path, _active_untimed)
++    active_raw = cursor_path.read_bytes()
++    _install_image_routes(
++        tc,
++        body,
++        None,
++        page_reply=Reply(
++            status=401,
++            headers={"Content-Type": "text/html; charset=utf-8"},
++            body=b"<html>sign in</html>",
++        ),
++    )
++    expired_dir = tc.root / "page-expired-dir"
++    page_expired = tc.run(_images_args(directory=expired_dir, json_output=True))
++    _assert_start_error(
++        tc,
++        page_expired,
++        "images-page-expired",
++        classification=ASSERT_PARITY_MESSAGE_MAPPING,
++        native_code="session_expired",
++        native_message=NATIVE_SESSION_EXPIRED,
++        reference_message=REFERENCE_SESSION_EXPIRED,
++    )
++    assert_requests(
++        page_expired,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        "images-page-expired",
++        cookies=cookies,
++    )
++    if expired_dir.exists():
++        raise AssertionError("images-page-expired created the output directory")
++    if cursor_path.read_bytes() != active_raw:
++        raise AssertionError("images-page-expired changed the cursor")
++
++    _install_image_routes(tc, b"<html><body>not a quiz page</body></html>", None)
++    malformed = tc.run(_images_args(json_output=True))
++    _assert_start_error(
++        tc,
++        malformed,
++        "images-malformed-page",
++        classification=ASSERT_PARITY,
++        native_code="validation",
++        native_message=NOT_CURRENT_MESSAGE,
++        reference_message=NOT_CURRENT_MESSAGE,
++    )
++    assert_requests(
++        malformed,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        "images-malformed-page",
++        cookies=cookies,
++    )
++    if cursor_path.read_bytes() != active_raw:
++        raise AssertionError("images-malformed-page changed the cursor")
++
++    _install_image_routes(tc, body, None)
++    out_missing = tc.root / "human-missing-dir"
++    human_missing = tc.run(_images_args(question=999, directory=out_missing))
++    expect_exit(human_missing, 1, "images-human-not-on-page")
++    if human_missing.stdout != "":
++        raise AssertionError(
++            f"images-human-not-on-page wrote stdout: {human_missing.stdout[:200]!r}"
++        )
++    if human_missing.stderr.strip() != NOT_ON_PAGE_MESSAGE:
++        raise AssertionError(
++            f"images-human-not-on-page stderr mismatch: {human_missing.stderr[:300]!r}"
++        )
++    assert_requests(
++        human_missing,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        "images-human-not-on-page",
++        cookies=cookies,
++    )
++    if out_missing.exists():
++        raise AssertionError("images-human-not-on-page created the directory")
++    if cursor_path.read_bytes() != active_raw:
++        raise AssertionError("images-human-not-on-page changed the cursor")
++    return {"gates": 8}
++
++
++@case(
++    "ATT-10-attempt-images-http-failures-and-redirects",
++    "image HTTP status errors stop or stay per-image, session expiry stops, and redirects stay safe",
++    "ATT-10",
++)
++def att_10_images_http_failures(tc: Any) -> dict[str, Any]:
++    cursor_path, cookies, secrets, _ = _start_cursor(tc)
++    before_raw = cursor_path.read_bytes()
++    before_state = _decrypt_cursor(tc, cursor_path)
++    body = _page_body(
++        _learner_question(
++            1,
++            _radios(1, ["o1", "o2"]),
++            prompt=(
++                '<p><img src="/content/good.png" alt="good">'
++                '<img src="/content/bad.png" alt="bad"></p>'
++            ),
++        )
++    )
++    good_route = {"/content/good.png": _image_reply(PNG, "image/png")}
++    for label, status in (("404", 404), ("403", 403), ("429", 429), ("500", 500)):
++        out_dir = tc.root / f"http-{label}"
++        routes = {
++            **good_route,
++            "/content/bad.png": _image_reply(b"bad response", "text/plain", status=status),
++        }
++        _install_image_routes(tc, body, routes)
++        result = tc.run(_images_args(directory=out_dir, json_output=True))
++        tag = _assertion_label(tc, f"images-http-{label}", ASSERT_PARITY)
++        data = parse_success(tc, result, tag)
++        expected = _expected_images(
++            out_dir,
++            [
++                _expected_entry(
++                    101,
++                    1,
++                    "good",
++                    path=str(out_dir / "question-1-image-1.png"),
++                    media_type="image/png",
++                ),
++                _expected_entry(101, 2, "bad", error=IMAGE_FAILED),
++            ],
++        )
++        if data != expected:
++            raise AssertionError(f"{tag}: data mismatch: {data!r} != {expected!r}")
++        if result.stderr != "":
++            raise AssertionError(f"{tag}: unexpected stderr: {result.stderr[:300]!r}")
++        assert_requests(
++            result,
++            [
++                ("GET", WHOAMI_PATH),
++                ("GET", _page_route(1)),
++                ("GET", "/content/good.png"),
++                ("GET", "/content/bad.png"),
++            ],
++            tag,
++            cookies=cookies,
++        )
++        if (out_dir / "question-1-image-1.png").read_bytes() != PNG:
++            raise AssertionError(f"{tag}: good image was not saved before the failure")
++        if (out_dir / "question-1-image-2.png").exists():
++            raise AssertionError(f"{tag}: failed image wrote a file")
++        assert_no_secrets_in_result(result, secrets, tag)
++
++    for label, headers, message_class in (
++        (
++            "401",
++            {"Content-Type": "text/plain"},
++            "session",
++        ),
++        (
++            "login-redirect",
++            {"Location": "/d2l/login", "Content-Type": "text/html"},
++            "session",
++        ),
++    ):
++        out_dir = tc.root / f"http-{label}"
++        bad_reply = (
++            Reply(status=401, headers=headers, body=b"sign in")
++            if label == "401"
++            else Reply(status=302, headers=headers, body=b"")
++        )
++        _install_image_routes(tc, body, {**good_route, "/content/bad.png": bad_reply})
++        result = tc.run(_images_args(directory=out_dir, json_output=True))
++        tag = f"images-http-{label}"
++        _assert_start_error(
++            tc,
++            result,
++            tag,
++            classification=ASSERT_PARITY_MESSAGE_MAPPING,
++            native_code="session_expired",
++            native_message=NATIVE_SESSION_EXPIRED,
++            reference_message=REFERENCE_SESSION_EXPIRED,
++        )
++        assert_requests(
++            result,
++            [
++                ("GET", WHOAMI_PATH),
++                ("GET", _page_route(1)),
++                ("GET", "/content/good.png"),
++                ("GET", "/content/bad.png"),
++            ],
++            tag,
++            cookies=cookies,
++        )
++        if (out_dir / "question-1-image-1.png").read_bytes() != PNG:
++            raise AssertionError(f"{tag}: good image was not saved before expiry")
++        assert_no_secrets_in_result(result, secrets, tag)
++
++    out_redirect = tc.root / "http-other-redirect"
++    other_redirect = Reply(
++        status=302,
++        headers={
++            "Location": "https://evil.example/secret?x=1",
++            "Content-Type": "text/html",
++        },
++        body=b"",
++    )
++    _install_image_routes(
++        tc, body, {**good_route, "/content/bad.png": other_redirect}
++    )
++    result = tc.run(_images_args(directory=out_redirect, json_output=True))
++    tag = _assertion_label(tc, "images-http-other-redirect", ASSERT_PARITY)
++    data = parse_success(tc, result, tag)
++    expected = _expected_images(
++        out_redirect,
++        [
++            _expected_entry(
++                101,
++                1,
++                "good",
++                path=str(out_redirect / "question-1-image-1.png"),
++                media_type="image/png",
++            ),
++            _expected_entry(101, 2, "bad", error=IMAGE_FAILED),
++        ],
++    )
++    if data != expected:
++        raise AssertionError(f"{tag}: data mismatch: {data!r} != {expected!r}")
++    assert_requests(
++        result,
++        [
++            ("GET", WHOAMI_PATH),
++            ("GET", _page_route(1)),
++            ("GET", "/content/good.png"),
++            ("GET", "/content/bad.png"),
++        ],
++        tag,
++        cookies=cookies,
++    )
++    if "evil.example" in result.stdout + result.stderr:
++        raise AssertionError(f"{tag}: redirect target leaked into output")
++    if cursor_path.read_bytes() != before_raw or _decrypt_cursor(tc, cursor_path) != before_state:
++        raise AssertionError(f"{tag}: HTTP failure scenarios changed the cursor")
++    return {"status_failures": 4, "session_failures": 2, "other_redirect": 1}
+diff --git a/blood/tests/write_parity/cases_attempt_isolation.py b/blood/tests/write_parity/cases_attempt_isolation.py
+new file mode 100644
+index 0000000..9d8b63c
+--- /dev/null
++++ b/blood/tests/write_parity/cases_attempt_isolation.py
+@@ -0,0 +1,633 @@
++"""Two-sided new-state and cursor-boundary comparisons (ATT-21)."""
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import stat
++import time
++from typing import Any
++
++from auth_parity.harness import synthetic_cookies
++from read_parity.support import ORIGIN, expect_exit
++from write_parity.cases_attempt import (
++    ASSERT_INTENTIONAL_DIVERGENCE,
++    ASSERT_PARITY,
++    ASSERT_PARITY_MESSAGE_MAPPING,
++    ASSERT_REFERENCE_BASELINE,
++    CHECKPOINT_INVALID_MESSAGE,
++    TAB_ID,
++    WHOAMI_PATH,
++    _assert_start_error,
++    _assertion_label,
++    _check_fresh_cursor,
++    _decrypt_cursor,
++    _install_attempt_flow,
++    _page_route,
++    _summary_page,
++    start_argv,
++)
++from write_parity.cases_attempt_page import (
++    NATIVE_SESSION_EXPIRED,
++    NOT_OPEN_MESSAGE,
++    OTHER_ACCOUNT_MESSAGE,
++    PAGE_PATH,
++    REFERENCE_SESSION_EXPIRED,
++    _assert_page_get_headers,
++    _attempt_frame_route,
++    _learner_question,
++    _page_body,
++    _radios,
++    _rewrite_cursor,
++    _start_cursor,
++)
++from write_parity.support import (
++    assert_no_secrets_in_result,
++    assert_requests,
++    case_registry,
++    install_routes,
++    json_reply,
++    parse_success,
++    seed_cookies,
++    text_reply,
++)
++
++CASES, case = case_registry()
++
++REFERENCE_INVALID = (
++    "The saved quiz attempt checkpoint is invalid. Run attempt start to replace it."
++)
++ABSENT_STATUS = {
++    "mode": "learner",
++    "status": "absent",
++    "course_id": 10,
++    "quiz_id": 20,
++}
++OLD_MARKERS = (
++    "OLD_ATTEMPT_SENTINEL",
++    "OLD_SESSION_SENTINEL",
++    "OLD_CREDENTIALS_SENTINEL",
++    "OLD_AUTHENTICATOR_SENTINEL",
++    "OLD_RECEIPT_SENTINEL",
++    "OLD_SUBMISSION_SENTINEL",
++    "OLD_BREAKER_SENTINEL",
++)
++
++
++def _status_args(*, json_output: bool = True) -> list[str]:
++    argv = ["student", "attempt", "status", "10", "20"]
++    if json_output:
++        argv.append("--json")
++    return argv
++
++
++def _page_args(*, json_output: bool = True) -> list[str]:
++    argv = ["student", "attempt", "page", "10", "20"]
++    if json_output:
++        argv.append("--json")
++    return argv
++
++
++def _foreign_env_key(tc: Any) -> str:
++    return "LIGHTHOUSE_CONFIG_DIR" if tc.is_native else "LH_CONFIG_DIR"
++
++
++def _own_default_dir(tc: Any) -> Any:
++    return tc.home / ".config" / ("lh" if tc.is_native else "lighthouse-cli")
++
++
++def _foreign_default_dir(tc: Any) -> Any:
++    return tc.home / ".config" / ("lighthouse-cli" if tc.is_native else "lh")
++
++
++def _fingerprint(root: Any) -> dict[str, Any]:
++    result: dict[str, Any] = {}
++    if not root.exists():
++        return result
++    root_stat = os.lstat(root)
++    result["."] = (
++        "dir",
++        stat.S_IMODE(root_stat.st_mode),
++        root_stat.st_mtime_ns,
++    )
++    for path in sorted(root.rglob("*")):
++        rel = path.relative_to(root).as_posix()
++        info = os.lstat(path)
++        mode = stat.S_IMODE(info.st_mode)
++        if stat.S_ISLNK(info.st_mode):
++            result[rel] = ("link", mode, os.readlink(path), info.st_mtime_ns)
++        elif stat.S_ISDIR(info.st_mode):
++            result[rel] = ("dir", mode, info.st_mtime_ns)
++        elif stat.S_ISREG(info.st_mode):
++            result[rel] = ("file", mode, path.read_bytes(), info.st_mtime_ns)
++        else:
++            result[rel] = ("other", stat.S_IFMT(info.st_mode), mode, info.st_mtime_ns)
++    return result
++
++
++def _write_private(path: Any, data: bytes | str) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++    if isinstance(data, str):
++        path.write_text(data, encoding="utf-8")
++    else:
++        path.write_bytes(data)
++    path.chmod(0o600)
++
++
++def _install_simple_page(tc: Any, body: bytes, *, whoami: int = 4242) -> None:
++    install_routes(
++        tc,
++        {
++            ("GET", WHOAMI_PATH): json_reply({"Identifier": whoami}),
++            ("GET", PAGE_PATH): text_reply(
++                body.decode("utf-8"), content_type="text/html; charset=utf-8"
++            ),
++        },
++    )
++
++
++def _assert_no_markers(result: Any, label: str) -> None:
++    combined = result.stdout + result.stderr
++    for marker in OLD_MARKERS:
++        if marker in combined:
++            raise AssertionError(f"{label}: output leaked marker {marker!r}")
++
++
++def _assert_absent_status(
++    tc: Any, result: Any, label: str, *, env: dict[str, str | None]
++) -> None:
++    tag = _assertion_label(tc, label, ASSERT_PARITY)
++    data = parse_success(tc, result, tag)
++    if data != ABSENT_STATUS:
++        raise AssertionError(f"{tag}: status mismatch: {data!r} != {ABSENT_STATUS!r}")
++    if result.stderr != "":
++        raise AssertionError(f"{tag}: unexpected stderr: {result.stderr[:300]!r}")
++    if result.requests:
++        raise AssertionError(f"{tag}: status contacted the fixture")
++    _assert_no_markers(result, tag)
++
++
++def _assert_not_open_page(tc: Any, result: Any, label: str) -> None:
++    _assert_start_error(
++        tc,
++        result,
++        label,
++        classification=ASSERT_PARITY,
++        native_code="refused",
++        native_message=NOT_OPEN_MESSAGE,
++        reference_message=NOT_OPEN_MESSAGE,
++    )
++    if result.requests:
++        raise AssertionError(f"{label}: page contacted the fixture")
++    _assert_no_markers(result, label)
++
++
++@case(
++    "ATT-21-attempt-state-isolation",
++    "new CLI uses only its own config root for start/status/page and never imports old cursors, cookies, receipts or secrets",
++    "ATT-21",
++)
++def att_21_state_isolation(tc: Any) -> dict[str, Any]:
++    own_env = tc.env_name("CONFIG_DIR")
++    foreign_env = _foreign_env_key(tc)
++    own_default = _own_default_dir(tc)
++    foreign_default = _foreign_default_dir(tc)
++
++    # Build a target-valid sealed old session in foreign state, then a
++    # different NEW session in the target's own config root.
++    old_cookies, old_secrets = seed_cookies(tc, synthetic_cookies("OLDISOL"))
++    old_session_bytes = tc.cookie_file.read_bytes()
++    new_cookies, new_secrets = seed_cookies(tc, synthetic_cookies("NEWISOL"))
++
++    # Create a valid target-format cursor, then move it to foreign state with a
++    # different attempt id and remove it from the own root.
++    _install_attempt_flow(
++        tc,
++        _summary_page(),
++        page=1,
++        attempt_id=30,
++        resume=False,
++        process_tab_id=TAB_ID,
++    )
++    setup = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
++    parse_success(tc, setup, "isolation-setup")
++    own_cursor_path = tc.config / "learner-10-20.json"
++    own_cursor_bytes = own_cursor_path.read_bytes()
++
++    foreign_root = tc.root / "foreign-old-config"
++    foreign_root.mkdir(mode=0o700)
++    _write_private(foreign_root / tc.cookie_file.name, old_session_bytes)
++    foreign_cursor = foreign_root / "learner-10-20.json"
++
++    def _to_old_attempt(state: dict[str, Any]) -> None:
++        state["attempt_id"] = 77
++        state["page"] = 1
++
++    foreign_cursor.write_bytes(own_cursor_bytes)
++    foreign_cursor.chmod(0o600)
++    _rewrite_cursor(tc, foreign_cursor, _to_old_attempt)
++    foreign_state = _decrypt_cursor(tc, foreign_cursor)
++    if foreign_state.get("attempt_id") != 77:
++        raise AssertionError(f"foreign cursor setup mismatch: {foreign_state!r}")
++    own_cursor_path.unlink()
++
++    _write_private(foreign_root / "credentials.json", "OLD_CREDENTIALS_SENTINEL")
++    _write_private(foreign_root / "authenticator.json", "OLD_AUTHENTICATOR_SENTINEL")
++    _write_private(foreign_root / "receipt-77.json", "OLD_RECEIPT_SENTINEL")
++    _write_private(foreign_root / "submission-77.json", "OLD_SUBMISSION_SENTINEL")
++    _write_private(foreign_root / "relogin_state.json", "OLD_BREAKER_SENTINEL")
++    _write_private(foreign_root / "renewal.json", "OLD_BREAKER_SENTINEL")
++    foreign_alt_name = "cookies.json" if tc.is_native else "session.json"
++    _write_private(foreign_root / foreign_alt_name, "OLD_SESSION_SENTINEL")
++    foreign_before = _fingerprint(foreign_root)
++
++    # Explicit own env with foreign env also pointing at valid old state:
++    # status/page must stay in the own root and ignore old state.
++    foreign_only_env = {
++        own_env: None,
++        foreign_env: str(foreign_root),
++    }
++    both_env = {foreign_env: str(foreign_root)}
++
++    status_ignored = tc.run(_status_args(), extra_env=both_env)
++    _assert_absent_status(tc, status_ignored, "isolation-status-own", env=both_env)
++    if _fingerprint(foreign_root) != foreign_before:
++        raise AssertionError("status touched foreign old state")
++    if own_cursor_path.exists():
++        raise AssertionError("status created a cursor")
++
++    page_ignored = tc.run(_page_args(), extra_env=both_env)
++    _assert_not_open_page(tc, page_ignored, "isolation-page-own")
++    if _fingerprint(foreign_root) != foreign_before:
++        raise AssertionError("page touched foreign old state")
++    if own_cursor_path.exists():
++        raise AssertionError("page created a cursor")
++
++    # Foreign env ignored when own env is absent: default own root is separate
++    # from the valid old state under the foreign env variable.
++    status_foreign_env = tc.run(_status_args(), extra_env=foreign_only_env)
++    _assert_absent_status(
++        tc, status_foreign_env, "isolation-status-foreign-env", env=foreign_only_env
++    )
++    page_foreign_env = tc.run(_page_args(), extra_env=foreign_only_env)
++    _assert_not_open_page(tc, page_foreign_env, "isolation-page-foreign-env")
++    if _fingerprint(foreign_root) != foreign_before:
++        raise AssertionError("foreign env scenario touched foreign old state")
++    if (own_default / "learner-10-20.json").exists():
++        raise AssertionError("foreign env scenario created a cursor in the own default root")
++
++    # Default roots with both env variables removed: copy the old state into the
++    # other CLI's default tree and verify only the target's own default is used.
++    if foreign_default.exists():
++        shutil.rmtree(foreign_default)
++    foreign_default.parent.mkdir(parents=True, exist_ok=True)
++    shutil.copytree(foreign_root, foreign_default)
++    foreign_default.chmod(0o700)
++    for child in foreign_default.iterdir():
++        if child.is_file():
++            child.chmod(0o600)
++    default_before = _fingerprint(foreign_default)
++    default_env = {own_env: None, foreign_env: None}
++    status_default = tc.run(_status_args(), extra_env=default_env)
++    _assert_absent_status(tc, status_default, "isolation-status-default", env=default_env)
++    page_default = tc.run(_page_args(), extra_env=default_env)
++    _assert_not_open_page(tc, page_default, "isolation-page-default")
++    if _fingerprint(foreign_default) != default_before:
++        raise AssertionError("default-root scenario touched foreign default state")
++    if (own_default / "learner-10-20.json").exists():
++        raise AssertionError("default-root scenario created a cursor in the own default root")
++    if not own_default.is_dir():
++        raise AssertionError("target did not use/create its own default config root")
++
++    # Explicit own env fresh start: foreign cursor (attempt 77), old session and
++    # markers must be ignored; own session cookies are sent and own cursor created.
++    start_env = {foreign_env: str(foreign_root)}
++    if tc.is_native:
++        start_env["PATH"] = "/nonexistent-bin"
++    _install_attempt_flow(
++        tc,
++        _summary_page(),
++        page=1,
++        attempt_id=30,
++        resume=False,
++        process_tab_id=TAB_ID,
++    )
++    start = tc.run(
++        start_argv(tc, yes=True, json_output=True, allow_real_native=True),
++        extra_env=start_env,
++    )
++    start_tag = _assertion_label(tc, "isolation-start-own", ASSERT_PARITY)
++    data = parse_success(tc, start, start_tag)
++    if data.get("attempt_id") != 30 or data.get("page") != 1 or data.get("resumed") is not False:
++        raise AssertionError(f"{start_tag}: unexpected fresh start data: {data!r}")
++    if start.stderr != "":
++        raise AssertionError(f"{start_tag}: unexpected stderr: {start.stderr[:300]!r}")
++    if not start.requests or any(request.cookies != new_cookies for request in start.requests):
++        raise AssertionError(f"{start_tag}: start did not use only the own NEW session cookies")
++    _assert_no_markers(start, start_tag)
++    assert_no_secrets_in_result(start, {**old_secrets, **new_secrets}, start_tag)
++    if _fingerprint(foreign_root) != foreign_before:
++        raise AssertionError("fresh start touched foreign old state")
++    if not own_cursor_path.is_file():
++        raise AssertionError("fresh start did not write the own cursor")
++    if (own_cursor_path.stat().st_mode & 0o777) != 0o600:
++        raise AssertionError("own cursor mode is not 0600")
++    own_state = _decrypt_cursor(tc, own_cursor_path)
++    if own_state.get("attempt_id") != 30 or own_state.get("origin") != ORIGIN:
++        raise AssertionError(f"own cursor mismatch: {own_state!r}")
++    own_raw = own_cursor_path.read_bytes()
++
++    status_own = tc.run(_status_args(), extra_env=both_env)
++    status_tag = _assertion_label(tc, "isolation-status-active", ASSERT_PARITY)
++    status_data = parse_success(tc, status_own, status_tag)
++    expected_status = {
++        "mode": "learner",
++        "status": "active",
++        "course_id": 10,
++        "quiz_id": 20,
++        "attempt_id": 30,
++        "page": 1,
++        "operation": None,
++        "timer": None,
++    }
++    if status_data != expected_status:
++        raise AssertionError(f"{status_tag}: status mismatch: {status_data!r}")
++    if status_own.requests:
++        raise AssertionError(f"{status_tag}: status contacted the fixture")
++
++    _install_simple_page(
++        tc,
++        _page_body(_learner_question(1, _radios(1, ["o1", "o2"]))),
++    )
++    page_own = tc.run(_page_args(), extra_env=both_env)
++    page_tag = _assertion_label(tc, "isolation-page-active", ASSERT_PARITY)
++    page_data = parse_success(tc, page_own, page_tag)
++    if page_data.get("attempt_id") != 30 or page_data.get("page") != 1:
++        raise AssertionError(f"{page_tag}: page mismatch: {page_data!r}")
++    assert_requests(
++        page_own,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        page_tag,
++        cookies=new_cookies,
++    )
++    _assert_page_get_headers(tc, page_own, page_tag, _attempt_frame_route(1, 30))
++    _assert_no_markers(page_own, page_tag)
++    if own_cursor_path.read_bytes() != own_raw:
++        raise AssertionError(f"{page_tag}: page changed the cursor")
++    if _fingerprint(foreign_root) != foreign_before:
++        raise AssertionError("own status/page touched foreign old state")
++
++    # Missing own session but valid foreign old session: start must fail closed
++    # before any request and never import old cookies or secrets.
++    own_cursor_path.unlink()
++    tc.cookie_file.unlink()
++    missing_env = {foreign_env: str(foreign_root)}
++    if tc.is_native:
++        missing_env["PATH"] = "/nonexistent-bin"
++    missing = tc.run(
++        start_argv(tc, yes=True, json_output=True, allow_real_native=True),
++        extra_env=missing_env,
++    )
++    missing_tag = _assertion_label(
++        tc, "isolation-no-own-cookies", ASSERT_PARITY_MESSAGE_MAPPING
++    )
++    _assert_start_error(
++        tc,
++        missing,
++        "isolation-no-own-cookies",
++        classification=ASSERT_PARITY_MESSAGE_MAPPING,
++        native_code="session_expired",
++        native_message=NATIVE_SESSION_EXPIRED,
++        reference_message=REFERENCE_SESSION_EXPIRED,
++    )
++    if missing.requests:
++        raise AssertionError(f"{missing_tag}: missing session start contacted the fixture")
++    _assert_no_markers(missing, missing_tag)
++    if tc.cookie_file.exists() or own_cursor_path.exists():
++        raise AssertionError(f"{missing_tag}: missing session start wrote local session/cursor")
++    if _fingerprint(foreign_root) != foreign_before:
++        raise AssertionError(f"{missing_tag}: missing session start touched foreign old state")
++    if _fingerprint(foreign_default) != default_before:
++        raise AssertionError("missing session start touched foreign default state")
++
++    return {
++        "foreign_roots": 2,
++        "own_cookies_used": True,
++        "old_state_untouched": True,
++        "native_path_less_start": tc.is_native,
++        "start_requests": len(start.requests),
++    }
++
++
++@case(
++    "ATT-21-attempt-binding-schema-read-only",
++    "cursor account/origin/version binding preserves state on refusal and older schema reads safely",
++    "ATT-21",
++)
++def att_21_binding_schema(tc: Any) -> dict[str, Any]:
++    cursor_path, cookies, secrets, _ = _start_cursor(tc)
++    baseline_tag = "binding-baseline"
++    _check_fresh_cursor(tc, cookies, secrets, tag=baseline_tag)
++    if cursor_path.parent != tc.config:
++        raise AssertionError("cursor is not stored in the target config root")
++    raw_before = cursor_path.read_bytes()
++
++    def _set(key: str, value: Any) -> Any:
++        def mutate(state: dict[str, Any]) -> None:
++            state[key] = value
++
++        return mutate
++
++    _install_simple_page(
++        tc,
++        _page_body(_learner_question(1, _radios(1, ["o1", "o2"]))),
++    )
++
++    # Account binding: another actor cannot read the page; restoring the bound
++    # actor recovers without changing the cursor across the refusal.
++    _rewrite_cursor(tc, cursor_path, _set("actor_id", 9999))
++    wrong_actor_raw = cursor_path.read_bytes()
++    wrong_actor_mode = stat.S_IMODE(cursor_path.stat().st_mode)
++    wrong_actor_mtime = cursor_path.stat().st_mtime_ns
++    other = tc.run(_page_args())
++    other_tag = _assertion_label(tc, "binding-other-actor", ASSERT_PARITY)
++    _assert_start_error(
++        tc,
++        other,
++        "binding-other-actor",
++        classification=ASSERT_PARITY,
++        native_code="refused",
++        native_message=OTHER_ACCOUNT_MESSAGE,
++        reference_message=OTHER_ACCOUNT_MESSAGE,
++    )
++    assert_requests(other, [("GET", WHOAMI_PATH)], other_tag, cookies=cookies)
++    if (
++        cursor_path.read_bytes() != wrong_actor_raw
++        or stat.S_IMODE(cursor_path.stat().st_mode) != wrong_actor_mode
++        or cursor_path.stat().st_mtime_ns != wrong_actor_mtime
++    ):
++        raise AssertionError(f"{other_tag}: refusal changed the cursor")
++
++    _rewrite_cursor(tc, cursor_path, _set("actor_id", 4242))
++    restored_raw = cursor_path.read_bytes()
++    recovered = tc.run(_page_args())
++    rec_tag = _assertion_label(tc, "binding-actor-recovered", ASSERT_PARITY)
++    rec_data = parse_success(tc, recovered, rec_tag)
++    if rec_data.get("attempt_id") != 30 or rec_data.get("page") != 1:
++        raise AssertionError(f"{rec_tag}: recovered page mismatch: {rec_data!r}")
++    assert_requests(
++        recovered,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        rec_tag,
++        cookies=cookies,
++    )
++
++    # Origin and schema-version tampering fail locally before auth/network and
++    # preserve bytes; reference replaces invalid cursors on start while native
++    # refuses protectively (established intentional divergence).
++    invalid_classification = (
++        ASSERT_INTENTIONAL_DIVERGENCE if tc.is_native else ASSERT_REFERENCE_BASELINE
++    )
++
++    def _assert_invalid_status_and_page(label: str) -> bytes:
++        before = cursor_path.read_bytes()
++        before_mode = stat.S_IMODE(cursor_path.stat().st_mode)
++        before_mtime = cursor_path.stat().st_mtime_ns
++        status = tc.run(_status_args())
++        _assert_start_error(
++            tc,
++            status,
++            f"{label}-status",
++            classification=invalid_classification,
++            native_code="validation",
++            native_message=CHECKPOINT_INVALID_MESSAGE,
++            reference_message=REFERENCE_INVALID,
++        )
++        if status.requests:
++            raise AssertionError(f"{label}-status contacted the fixture")
++        page = tc.run(_page_args())
++        _assert_start_error(
++            tc,
++            page,
++            f"{label}-page",
++            classification=invalid_classification,
++            native_code="validation",
++            native_message=CHECKPOINT_INVALID_MESSAGE,
++            reference_message=REFERENCE_INVALID,
++        )
++        if page.requests:
++            raise AssertionError(f"{label}-page contacted the fixture")
++        if (
++            cursor_path.read_bytes() != before
++            or stat.S_IMODE(cursor_path.stat().st_mode) != before_mode
++            or cursor_path.stat().st_mtime_ns != before_mtime
++        ):
++            raise AssertionError(f"{label}: invalid cursor was modified")
++        return before
++
++    _rewrite_cursor(tc, cursor_path, _set("origin", "https://other.example"))
++    tampered_origin_raw = _assert_invalid_status_and_page("origin-tamper")
++
++    # Starting a cursor with a tampered origin: reference replaces it with a
++    # fresh verified attempt; native refuses before network and preserves bytes.
++    _install_attempt_flow(
++        tc,
++        _summary_page(),
++        page=1,
++        attempt_id=30,
++        resume=False,
++        process_tab_id=TAB_ID,
++    )
++    if tc.is_native:
++        start = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
++        _assert_start_error(
++            tc,
++            start,
++            "origin-tamper-start",
++            classification=ASSERT_INTENTIONAL_DIVERGENCE,
++            native_code="validation",
++            native_message=CHECKPOINT_INVALID_MESSAGE,
++            reference_message=REFERENCE_INVALID,
++        )
++        if start.requests:
++            raise AssertionError("origin-tamper-start contacted the fixture")
++        if cursor_path.read_bytes() != tampered_origin_raw:
++            raise AssertionError("origin-tamper-start changed the invalid cursor")
++        _rewrite_cursor(tc, cursor_path, _set("origin", ORIGIN))
++    else:
++        tag = _assertion_label(tc, "origin-tamper-start", ASSERT_REFERENCE_BASELINE)
++        start = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
++        data = parse_success(tc, start, tag)
++        if data.get("attempt_id") != 30 or data.get("resumed") is not False:
++            raise AssertionError(f"{tag}: reference did not replace invalid cursor: {data!r}")
++        _check_fresh_cursor(tc, cookies, secrets, tag=tag)
++
++    # Schema version mismatch is rejected locally and preserved; then restore
++    # the valid version for older-schema compatibility checks.
++    if tc.is_native:
++        # Native preserved the originally tampered origin bytes; restore origin.
++        _rewrite_cursor(tc, cursor_path, _set("version", 2))
++    else:
++        _rewrite_cursor(tc, cursor_path, _set("version", 2))
++    _assert_invalid_status_and_page("version-tamper")
++    _rewrite_cursor(tc, cursor_path, _set("version", 1))
++
++    # Older cursor schema without view keys remains readable without rewriting
++    # or adding view fields.
++    def _older_schema(state: dict[str, Any]) -> None:
++        for key in ("tab_id", "frame_page", "show_incorrect_only", "page_state", "timer"):
++            state.pop(key, None)
++        state["page"] = 1
++
++    _rewrite_cursor(tc, cursor_path, _older_schema)
++    old_raw = cursor_path.read_bytes()
++    status_old = tc.run(_status_args())
++    status_tag = _assertion_label(tc, "older-schema-status", ASSERT_PARITY)
++    status_data = parse_success(tc, status_old, status_tag)
++    expected_status = {
++        "mode": "learner",
++        "status": "active",
++        "course_id": 10,
++        "quiz_id": 20,
++        "attempt_id": 30,
++        "page": 1,
++        "operation": None,
++        "timer": None,
++    }
++    if status_data != expected_status:
++        raise AssertionError(f"{status_tag}: status mismatch: {status_data!r}")
++    if status_old.requests:
++        raise AssertionError(f"{status_tag}: status contacted the fixture")
++    if cursor_path.read_bytes() != old_raw:
++        raise AssertionError(f"{status_tag}: status rewrote the older cursor")
++
++    _install_simple_page(
++        tc,
++        _page_body(_learner_question(1, _radios(1, ["o1", "o2"]))),
++    )
++    page_old = tc.run(_page_args())
++    page_tag = _assertion_label(tc, "older-schema-page", ASSERT_PARITY)
++    page_data = parse_success(tc, page_old, page_tag)
++    if page_data.get("attempt_id") != 30 or page_data.get("page") != 1:
++        raise AssertionError(f"{page_tag}: page mismatch: {page_data!r}")
++    assert_requests(
++        page_old,
++        [("GET", WHOAMI_PATH), ("GET", _page_route(1))],
++        page_tag,
++        cookies=cookies,
++    )
++    _assert_page_get_headers(tc, page_old, page_tag, _attempt_frame_route(1, 30))
++    if cursor_path.read_bytes() != old_raw:
++        raise AssertionError(f"{page_tag}: page rewrote the older cursor")
++    if any(
++        key in _decrypt_cursor(tc, cursor_path)
++        for key in ("tab_id", "frame_page", "show_incorrect_only", "page_state", "timer")
++    ):
++        raise AssertionError(f"{page_tag}: reading the older cursor added view keys")
++    if raw_before == old_raw:
++        raise AssertionError("test setup did not differ from the baseline cursor")
++    return {
++        "account_refusal_preserved": True,
++        "origin_version_invalid_preserved": True,
++        "older_schema_read_only": True,
++    }
+diff --git a/blood/tests/write_parity/run_write_differential.py b/blood/tests/write_parity/run_write_differential.py
+index 412a690..5a5ab9a 100644
+--- a/blood/tests/write_parity/run_write_differential.py
++++ b/blood/tests/write_parity/run_write_differential.py
+@@ -61,6 +61,7 @@ from write_parity import (  # noqa: E402
+     cases_attempt,
+     cases_attempt_forget,
+     cases_attempt_headers,
++    cases_attempt_images,
+     cases_attempt_page,
+     cases_attempt_guard,
+     cases_attempt_preflight,
+@@ -88,6 +89,7 @@ def _all_cases() -> list[Case]:
+         cases_attempt_timed,
+         cases_attempt_unlimited_paging,
+         cases_attempt_forget,
++        cases_attempt_images,
+         cases_attempt_page,
+     ):
+         for item in module.CASES:
