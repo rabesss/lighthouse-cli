@@ -611,6 +611,9 @@ priv fn user_error(raw: str) -> str {
     if lower.starts_with("course manifest is a symlinked path") {
         return "Course manifest is a symlinked path; no files were written."
     }
+    if lower.starts_with("legacy .lighthouse.json manifest detected") {
+        return "Legacy .lighthouse.json manifest detected; choose a new output directory."
+    }
     if lower.starts_with("topic path contains a symlinked course directory") {
         return "Topic path contains a symlinked course directory."
     }
@@ -1121,6 +1124,10 @@ priv fn validate_course_destination(root: str, dest: str) -> Option<str> needs {
     if has_symlink_between(manifest_path, normalized_root) ||
        (lstat_opt(manifest_path) is .Some(mst) && mst.kind is .Symlink) {
         return .Some("Course manifest is a symlinked path".clone())
+    }
+    let legacy_manifest_path = "${normalized_dest}/.lighthouse.json"
+    if lstat_opt(legacy_manifest_path) is .Some(_) {
+        return .Some("Legacy .lighthouse.json manifest detected; choose a new output directory.".clone())
     }
     .None
 }
@@ -3634,6 +3641,101 @@ priv fn pipeline_entry_value(entry: EntryRec) -> std.json.Value {
     o.finish()
 }
 
+priv fn manifest_orphan_entries(manifest: Manifest) -> Vec<EntryRec> {
+    let entries = Vec.new<EntryRec>()
+    for item in manifest.entries.clone() {
+        if !item.value.is_object() {
+            continue
+        }
+        let filename = get_entry_str(item.value.clone(), "filename") ?? "".clone()
+        let size = entry_size_u64(item.value.clone()) ?? 0
+        let sha = normalize_sha(get_entry_str(item.value.clone(), "sha256") ?? "".clone())
+        entries.push(EntryRec {
+            topic_id: item.key.clone(),
+            filename: filename,
+            path: "".clone(),
+            size: size,
+            sha256: sha,
+            kind: "file".clone(),
+        })
+    }
+    entries
+}
+
+priv fn sync_orphan_entries(manifest: Manifest, all_plans: Vec<DlTopicPlan>) -> Vec<EntryRec> {
+    let remaining = Vec.new<EntryRec>()
+    for item in manifest_orphan_entries(manifest.clone()) {
+        let live = false
+        for plan in all_plans.clone() {
+            if "${plan.topic_id}" == item.topic_id {
+                live = true
+                break
+            }
+        }
+        if !live {
+            remaining.push(item.clone())
+        }
+    }
+    remaining
+}
+
+priv fn sync_entry_values(entries: Vec<EntryRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for entry in entries {
+        values.push(pipeline_entry_value(entry))
+    }
+    values
+}
+
+priv fn sync_orphan_values(entries: Vec<EntryRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for entry in entries {
+        let o = std.json.object()
+        o.push("topic_id", jstr(entry.topic_id.clone()))
+        o.push("size", jint(entry.size))
+        let kb = std.f64.round_ties_even((entry.size.to_f64() / 1024.0) * 10.0) / 10.0
+        o.push("size_kb", std.json.Value.from_f64(kb))
+        o.push("sha256", jstr(entry.sha256.clone()))
+        values.push(o.finish())
+    }
+    values
+}
+
+priv fn sync_error_values(errors: Vec<ErrRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for err in errors {
+        let o = std.json.object()
+        o.push("error", jstr(user_error(err.message.clone())))
+        if err.topic_id is .Some(tid) {
+            o.push("topic_id", jstr(tid))
+        }
+        values.push(o.finish())
+    }
+    values
+}
+
+priv fn sync_success_json(
+    course_id: u64,
+    course_name: str,
+    dest: str,
+    downloaded: Vec<EntryRec>,
+    skipped: Vec<EntryRec>,
+    updated: Vec<EntryRec>,
+    orphaned: Vec<EntryRec>,
+    errors: Vec<ErrRec>,
+) -> str {
+    let data = std.json.object()
+    data.push("course_id", jint(course_id))
+    data.push("course_name", jstr(course_name))
+    data.push("folder", jstr(dest))
+    data.push("downloaded", jlist(sync_entry_values(downloaded)))
+    data.push("skipped", jlist(sync_entry_values(skipped)))
+    data.push("updated", jlist(sync_entry_values(updated)))
+    data.push("orphaned", jlist(sync_orphan_values(orphaned)))
+    data.push("errors", jlist(sync_error_values(errors)))
+    ok_envelope(std.json.encode(data.finish()))
+}
+
 priv fn safe_error_values(errors: Vec<ErrRec>) -> Vec<std.json.Value> {
     let values = Vec.new<std.json.Value>()
     for err in errors {
@@ -4650,6 +4752,19 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         return 0
     }
+    let manifest_corrupt = false
+    let manifest = if opts.force {
+        Manifest { entries: Vec.new<MEntry>() }
+    } else {
+        match load_manifest(manifest_path.clone()) {
+            .Ok(v) => v,
+            .Corrupt => {
+                manifest_corrupt = true
+                emit_err("Warning: Corrupt manifest; performing full sync.")
+                Manifest { entries: Vec.new<MEntry>() }
+            },
+        }
+    }
     if plans.len() == 0 && !run_assignments {
         if opts.force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
             let fresh = Manifest { entries: Vec.new<MEntry>() }
@@ -4657,24 +4772,35 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 return run_error(opts.json_output, "Command failed.")
             }
         }
+        let empty_err = Vec.new<ErrRec>()
+        if manifest_corrupt {
+            empty_err.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .None,
+                folder_id: .None,
+                file_id: .None,
+            })
+        }
         if opts.json_output {
             let empty_dl = Vec.new<EntryRec>()
-            let empty_err = Vec.new<ErrRec>()
-            let empty_a_dl = Vec.new<AssignmentEntryRec>()
-            let empty_a_err = Vec.new<AssignmentErrRec>()
-            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err, false, empty_a_dl, empty_a_err)}\n")
+            let empty_skipped = Vec.new<EntryRec>()
+            let empty_updated = Vec.new<EntryRec>()
+            if is_sync {
+                let orphaned = manifest_orphan_entries(manifest.clone())
+                emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), empty_dl, empty_skipped, empty_updated, orphaned, empty_err.clone())}\n")
+            } else {
+                let empty_a_dl = Vec.new<AssignmentEntryRec>()
+                let empty_a_err = Vec.new<AssignmentErrRec>()
+                emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err.clone(), false, empty_a_dl, empty_a_err)}\n")
+            }
         } else {
             emit_out("No downloadable files found.\n")
         }
-        return 0
-    }
-    let manifest = if opts.force {
-        Manifest { entries: Vec.new<MEntry>() }
-    } else {
-        match load_manifest(manifest_path.clone()) {
-            .Ok(v) => v,
-            .Corrupt => return run_error(opts.json_output, "Command failed."),
+        if manifest_corrupt {
+            return 1
         }
+        return 0
     }
     let ownership_manifest = if opts.force {
         match load_manifest(manifest_path.clone()) {
@@ -4691,7 +4817,18 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         opts.force,
     )
     let downloaded = Vec.new<EntryRec>()
+    let skipped = Vec.new<EntryRec>()
+    let updated = Vec.new<EntryRec>()
     let errors = Vec.new<ErrRec>()
+    if manifest_corrupt {
+        errors.push(ErrRec {
+            message: "Command failed.".clone(),
+            error_type: "storage".clone(),
+            topic_id: .None,
+            folder_id: .None,
+            file_id: .None,
+        })
+    }
     let total = plans.len()
     let index: u64 = 0
     for plan in plans {
@@ -4701,6 +4838,17 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             plan.path_name.clone()
         } else {
             "${plan.module_path}/${plan.path_name}"
+        }
+        if is_sync {
+            if multi_synced_entry(dest.clone(), plan.clone(), manifest.clone()) is .Some(entry) {
+                skipped.push(entry);
+                continue
+            }
+        }
+        let had_existing = if is_sync {
+            mget(manifest.clone(), "${tid}") is .Some(_)
+        } else {
+            false
         }
         let warnings = Vec.new<str>()
         let dir_result = topic_directory(dest.clone(), planned_rel.clone(), mut warnings, true)
@@ -4865,14 +5013,19 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         } else {
             "${dir_rel}/${chosen_name}"
         }
-        downloaded.push(EntryRec {
+        let record = EntryRec {
             topic_id: "${tid}",
             filename: chosen_name.clone(),
             path: final_rel.clone(),
             size: content.len(),
             sha256: digest,
             kind: "file".clone(),
-        })
+        }
+        if is_sync && had_existing {
+            updated.push(record.clone())
+        } else {
+            downloaded.push(record.clone())
+        }
         if !opts.json_output {
             let kb = content.len() / 1024
             emit_out("  [${index}/${total}] ${final_rel} (${kb} KB)\n")
@@ -4895,7 +5048,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             has_preflight_folders,
         )
     }
-    if downloaded.len() > 0 || a_downloaded.len() > 0 {
+    if downloaded.len() > 0 || updated.len() > 0 || a_downloaded.len() > 0 {
         if !save_manifest(manifest.clone(), manifest_path.clone()) {
             return run_error(opts.json_output, "Command failed.")
         }
@@ -4903,7 +5056,12 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let failed = errors.len() > 0 || a_errors.len() > 0
     let copied_errors = errors.clone()
     if opts.json_output {
-        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, run_assignments, a_downloaded, a_errors)}\n")
+        if is_sync {
+            let orphaned = sync_orphan_entries(manifest.clone(), all_plans.clone())
+            emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), downloaded, skipped, updated, orphaned, copied_errors)}\n")
+        } else {
+            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, run_assignments, a_downloaded, a_errors)}\n")
+        }
     } else {
         if run_assignments && a_downloaded.len() > 0 {
             emit_out("\nAssignments: ${a_downloaded.len()} attachment(s) downloaded\n")
