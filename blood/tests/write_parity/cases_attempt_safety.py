@@ -58,6 +58,10 @@ CASES, case = case_registry()
 CURSOR_NAME = "learner-10-20.json"
 LOCK_NAME = "learner-10-20.lock"
 START_UNKNOWN_MESSAGE = "Quiz start could not be verified. Read the quiz state before starting again."
+NOT_CURRENT_MESSAGE = (
+    "Brightspace did not return a supported current page of this attempt. "
+    "If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
+)
 FRESH_INTENT = {
     "version": 1,
     "origin": ORIGIN,
@@ -854,20 +858,31 @@ def att_02_attempt_start_session_expired_after_identity(tc: Any) -> dict[str, An
     }
 
 
-def _run_pre_post_refusal(
+def _run_pre_post_error(
     tc: Any,
     summary: bytes,
     label: str,
-    message: str,
     *,
+    native_code: str,
+    native_message: str,
+    reference_message: str,
     forbidden: str | None = None,
+    seeded: tuple[dict[str, str], dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    cookies, secrets = seed_cookies(tc)
+    cookies, secrets = seeded if seeded is not None else seed_cookies(tc)
     routes = _start_routes(summary)
     install_routes(tc, routes)
     result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
     tagged = _assertion_label(tc, label, ASSERT_PARITY)
-    _assert_refusal(tc, result, tagged, message)
+    _assert_start_error(
+        tc,
+        result,
+        label,
+        classification=ASSERT_PARITY,
+        native_code=native_code,
+        native_message=native_message,
+        reference_message=reference_message,
+    )
     assert_requests(
         result,
         [
@@ -892,11 +907,31 @@ def _run_pre_post_refusal(
             + (f"?{request.query}" if request.query else "")
             for request in result.requests
         ],
-        "error": message,
+        "native_code": native_code,
+        "error": native_message,
         "cursor_absent": True,
         "lock_after": lock_after,
         "exit": result.exit_code,
     }
+
+
+def _run_pre_post_refusal(
+    tc: Any,
+    summary: bytes,
+    label: str,
+    message: str,
+    *,
+    forbidden: str | None = None,
+) -> dict[str, Any]:
+    return _run_pre_post_error(
+        tc,
+        summary,
+        label,
+        native_code="refused",
+        native_message=message,
+        reference_message=message,
+        forbidden=forbidden,
+    )
 
 
 @case(
@@ -958,6 +993,22 @@ def att_02_attempt_start_protection_mismatch(tc: Any) -> dict[str, Any]:
         "protection-mismatch",
         "Quiz form protection could not be verified. Nothing was started.",
         forbidden=mismatch,
+    )
+
+
+@case(
+    "ATT-02-attempt-start-summary-second-form",
+    "a summary with two forms is rejected as an unsupported page before POST",
+    "ATT-02",
+)
+def att_02_attempt_start_summary_second_form(tc: Any) -> dict[str, Any]:
+    return _run_pre_post_error(
+        tc,
+        _summary_page() + b"<form></form>",
+        "summary-second-form",
+        native_code="validation",
+        native_message=NOT_CURRENT_MESSAGE,
+        reference_message=NOT_CURRENT_MESSAGE,
     )
 
 
