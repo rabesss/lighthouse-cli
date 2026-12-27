@@ -1758,6 +1758,174 @@ struct DlTopicPlan {
     module_path: str
 }
 
+priv fn safe_topic_manifest_filename(filename: str) -> bool {
+    if filename.contains("/") || filename.contains("\\") {
+        return false
+    }
+    let safe = lh.display.safe_display_text_str(filename.clone(), "".clone(), 256)
+    if safe.is_empty() {
+        return false
+    }
+    safe == filename
+}
+
+priv fn path_owner_get(owners: Vec<PathOwner>, path: str) -> Option<str> {
+    let i: u64 = 0
+    while i < owners.len() {
+        let owner = owners.get(i) ?? break
+        if owner.path == path {
+            return .Some(owner.topic_id.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn path_owner_set(mut owners: Vec<PathOwner>, path: str, topic_id: str) {
+    let i: u64 = 0
+    while i < owners.len() {
+        let owner = owners.get(i) ?? break
+        if owner.path == path {
+            owners.set(i, PathOwner { path: path.clone(), topic_id: topic_id.clone() }) ?? ()
+            return
+        }
+        i += 1
+    }
+    owners.push(PathOwner { path: path.clone(), topic_id: topic_id.clone() })
+}
+
+priv fn initialize_topic_owners(
+    dest: str,
+    all_plans: Vec<DlTopicPlan>,
+    ownership: Manifest,
+    force: bool,
+) -> Vec<PathOwner> needs { std.sys.Env, std.sys.Fs } {
+    let owners = Vec.new<PathOwner>()
+    for plan in all_plans {
+        let tid = "${plan.topic_id}"
+        let entry = match mget(ownership.clone(), tid.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !entry.is_object() {
+            continue
+        }
+        let filename = match get_entry_str(entry.clone(), "filename") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !safe_topic_manifest_filename(filename.clone()) {
+            continue
+        }
+        let planned_rel = if plan.module_path.is_empty() {
+            plan.path_name.clone()
+        } else {
+            "${plan.module_path}/${plan.path_name}"
+        }
+        let ignored = Vec.new<str>()
+        let pair = match topic_directory(dest.clone(), planned_rel, mut ignored, false) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let key = std.path.normalize("${pair.dir}/${filename}")
+        let existing = path_owner_get(owners.clone(), key.clone())
+        if existing is .Some(prior) {
+            if prior != tid {
+                if force {
+                    if prior.is_empty() {
+                        path_owner_set(mut owners, key.clone(), tid.clone())
+                    } else {
+                        let prior_id = std.num.parse_u64(prior.clone()) ?? 0
+                        if plan.topic_id < prior_id {
+                            path_owner_set(mut owners, key.clone(), tid.clone())
+                        }
+                    }
+                } else {
+                    path_owner_set(mut owners, key.clone(), "".clone())
+                }
+            }
+        } else {
+            path_owner_set(mut owners, key.clone(), tid.clone())
+        }
+    }
+    owners
+}
+
+priv fn topic_collision_filename(filename: str, tid: str, attempt: u64) -> str needs { lh.native.Native } {
+    let dot = std.text.rfind(filename.clone(), ".") ?? filename.len()
+    let suffix = if dot > 0 && dot + 1 < filename.len() {
+        filename[dot..].clone()
+    } else {
+        "".clone()
+    }
+    let stem = if suffix.is_empty() {
+        filename.clone()
+    } else {
+        filename[..dot].clone()
+    }
+    let token = if tid.len() > 20 {
+        let digest = sha256_hex(std.bytes.of_str(tid.clone()))
+        if digest.len() >= 16 {
+            digest[..16].clone()
+        } else {
+            digest.clone()
+        }
+    } else {
+        tid.clone()
+    }
+    let attempt_suffix = if attempt > 1 { "-${attempt}" } else { "".clone() }
+    let marker = "--topic-${token}${attempt_suffix}"
+    let marker_and_suffix = "${marker}${suffix}"
+    let budget = if 218 > marker_and_suffix.len() { 218 - marker_and_suffix.len() } else { 0 }
+    let kept = ""
+    let count: u64 = 0
+    for c in stem.chars() {
+        let size = std.text.len(std.text.from_scalar(c))
+        if count + size > budget {
+            break
+        }
+        std.text.push_char(mut kept, c)
+        count += size
+    }
+    let out_stem = if kept.is_empty() { "topic".clone() } else { kept }
+    "${out_stem}${marker}${suffix}"
+}
+
+priv fn reserve_topic_path(
+    dir: str,
+    filename: str,
+    tid: str,
+    mut owners: Vec<PathOwner>,
+    allow_unowned_overwrite: bool,
+) -> TextResult needs { std.sys.Fs, lh.native.Native } {
+    let attempt: u64 = 0
+    while true {
+        let candidate_name = if attempt == 0 {
+            filename.clone()
+        } else {
+            topic_collision_filename(filename.clone(), tid.clone(), attempt)
+        }
+        let candidate = std.path.normalize("${dir}/${candidate_name}")
+        if lstat_opt(candidate.clone()) is .Some(st) {
+            if st.kind is .Symlink {
+                return .Err("Topic filename is a symlink; refusing to overwrite it".clone())
+            }
+        }
+        let owner_opt = path_owner_get(owners.clone(), candidate.clone())
+        let accept = if owner_opt is .Some(owner_id) {
+            owner_id == tid || (allow_unowned_overwrite && owner_id.is_empty())
+        } else {
+            allow_unowned_overwrite || lstat_opt(candidate.clone()) is .None
+        }
+        if accept {
+            path_owner_set(mut owners, candidate.clone(), tid.clone())
+            return .Ok(candidate)
+        }
+        attempt += 1
+    }
+    .Err("Command failed.".clone())
+}
+
 struct MultiCourseRun {
     org_id: u64
     course_name: str
@@ -1845,20 +2013,20 @@ priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopic
     }
 }
 
-priv fn disposition_filename_with_fallback(disp: str, fallback: str) -> str {
+priv fn content_disposition_raw(disp: str) -> str {
     if disp.is_empty() {
-        return fallback.clone()
+        return "".clone()
     }
     let lower = std.text.lower(disp.clone())
-    let at = std.text.find(lower, "filename=") ?? return fallback.clone()
+    let at = std.text.find(lower, "filename=") ?? return "".clone()
     let start = at + 9
     while start < disp.len() && (disp.byte(start) == ' ' || disp.byte(start) == '\t') {
         start += 1
     }
     if start >= disp.len() {
-        return fallback.clone()
+        return "".clone()
     }
-    let raw = if disp.byte(start) == '"' {
+    if disp.byte(start) == '"' {
         let content_start = start + 1
         let rest = disp[content_start..].clone()
         let end_offset = try {
@@ -1866,15 +2034,34 @@ priv fn disposition_filename_with_fallback(disp: str, fallback: str) -> str {
         } catch {
             std.NotFound { .. } => rest.len(),
         }
-        disp[content_start..content_start + end_offset].clone()
-    } else {
-        let rest = disp[start..].clone()
-        let end_offset = try {
-            std.text.find(rest.clone(), ";")?
-        } catch {
-            std.NotFound { .. } => rest.len(),
-        }
-        rest[..end_offset].trim().clone()
+        return disp[content_start..content_start + end_offset].clone()
+    }
+    let rest = disp[start..].clone()
+    let end_offset = try {
+        std.text.find(rest.clone(), ";")?
+    } catch {
+        std.NotFound { .. } => rest.len(),
+    }
+    rest[..end_offset].trim().clone()
+}
+
+priv fn safe_topic_filename(raw: str, tid: u64) -> str {
+    let candidate = lh.display.safe_display_text_str(raw.clone(), "".clone(), 256)
+    if candidate.is_empty() {
+        return "topic_${tid}".clone()
+    }
+    let sanitized = lh.display.sanitize_filename(candidate.clone())
+    let safe = lh.display.safe_display_text_str(sanitized.clone(), "".clone(), 256)
+    if safe.is_empty() {
+        return "topic_${tid}".clone()
+    }
+    lh.display.fit_filename(safe, 218)
+}
+
+priv fn disposition_filename_with_fallback(disp: str, fallback: str) -> str {
+    let raw = content_disposition_raw(disp)
+    if raw.is_empty() {
+        return fallback.clone()
     }
     let decoded = lh.display.unquote_percent(raw)
     let clean = lh.display.sanitize_filename(decoded)
@@ -1885,7 +2072,11 @@ priv fn disposition_filename_with_fallback(disp: str, fallback: str) -> str {
 }
 
 priv fn disposition_filename(disp: str, tid: u64) -> str {
-    disposition_filename_with_fallback(disp, "topic_${tid}")
+    let raw = content_disposition_raw(disp)
+    if raw.is_empty() {
+        return "topic_${tid}".clone()
+    }
+    safe_topic_filename(raw, tid)
 }
 
 priv fn attachment_disposition_filename(disp: str, aid: u64) -> str {
@@ -2665,8 +2856,7 @@ priv fn fetch_topic_html(mut api: lh.api.Api, course_id: u64, tid: u64) -> HtmlT
     let clean = lh.display.sanitize_filename(title.clone())
     let sanitized = if clean.is_empty() { fallback.clone() } else { clean.clone() }
     let named = if sanitized.ends_with(".html") { sanitized.clone() } else { "${sanitized}.html" }
-    let filename = lh.display.fit_filename(named, 255)
-    HtmlTopicData { ok: true, body: std.bytes.of_str(content), filename: filename }
+    HtmlTopicData { ok: true, body: std.bytes.of_str(content), filename: named }
 }
 
 priv fn synced_at_now() -> str needs { std.sys.Clock } {
@@ -2984,7 +3174,7 @@ priv fn run_multi_course(
     let all_plans = Vec.new<DlTopicPlan>()
     flatten_modules(mods_val, "", mut all_plans, 0)
     let plans = Vec.new<DlTopicPlan>()
-    for plan in all_plans {
+    for plan in all_plans.clone() {
         let topic_type = std.text.lower(plan.type_name.clone())
         let include = (topic_type == "file" && selection.include_file) ||
             (topic_type == "html" && selection.include_html)
@@ -3113,6 +3303,20 @@ priv fn run_multi_course(
             },
         }
     }
+    let ownership_manifest = if force {
+        match load_manifest(manifest_path.clone()) {
+            .Ok(v) => v,
+            .Corrupt => Manifest { entries: Vec.new<MEntry>() },
+        }
+    } else {
+        manifest.clone()
+    }
+    let path_owners = initialize_topic_owners(
+        dest.clone(),
+        all_plans.clone(),
+        ownership_manifest,
+        force,
+    )
     let downloaded = Vec.new<EntryRec>()
     let errors = Vec.new<ErrRec>()
     let total = plans.len()
@@ -3120,6 +3324,32 @@ priv fn run_multi_course(
     for plan in plans.clone() {
         index += 1
         let tid = plan.topic_id
+        let planned_rel = if plan.module_path.is_empty() {
+            plan.path_name.clone()
+        } else {
+            "${plan.module_path}/${plan.path_name}"
+        }
+        let warnings = Vec.new<str>()
+        let dir_result = topic_directory(dest.clone(), planned_rel.clone(), mut warnings, true)
+        let warning_i: u64 = 0
+        while warning_i < warnings.len() {
+            let warning = warnings.get(warning_i) ?? "".clone()
+            warning_i += 1
+            emit_err("Warning: ${warning}")
+        }
+        let pair = match dir_result {
+            .Ok(v) => v,
+            .Err(msg) => {
+                errors.push(ErrRec {
+                    message: msg.clone(),
+                    error_type: error_code(msg),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
         let content = Vec.new<u8>()
         let filename = ""
         if std.text.lower(plan.type_name.clone()) == "html" {
@@ -3135,7 +3365,7 @@ priv fn run_multi_course(
                 continue
             }
             content = html.body.clone()
-            filename = html.filename.clone()
+            filename = safe_topic_filename(html.filename.clone(), tid)
         } else {
             let file_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}/file"
             let raw = match lh.api.get_raw(mut api, file_path, raw_size_limit()) {
@@ -3170,8 +3400,33 @@ priv fn run_multi_course(
             })
             continue
         }
-        let warnings = Vec.new<str>()
-        let pair = match topic_directory(dest.clone(), rel_path.clone(), mut warnings, false) {
+        if has_symlink_between(pair.dir.clone(), pair.course_root.clone()) {
+            errors.push(ErrRec {
+                message: "Topic path contains a symlinked course directory".clone(),
+                error_type: "validation".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        if !make_dir_ok(pair.dir.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let chosen = match reserve_topic_path(
+            pair.dir.clone(),
+            filename.clone(),
+            "${tid}",
+            mut path_owners,
+            force,
+        ) {
             .Ok(v) => v,
             .Err(msg) => {
                 errors.push(ErrRec {
@@ -3184,7 +3439,32 @@ priv fn run_multi_course(
                 continue
             },
         }
-        if !make_dir_ok(pair.dir.clone()) {
+        let resolved_root = resolve_path(pair.course_root.clone()) ?? pair.course_root.clone()
+        let resolved_file = match resolve_path(chosen.clone()) {
+            .Some(v) => v,
+            .None => {
+                errors.push(ErrRec {
+                    message: "Topic file path escapes the course root".clone(),
+                    error_type: "validation".clone(),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        if relative_under(pair.course_root.clone(), chosen.clone()) is .None ||
+           relative_under(resolved_root, resolved_file) is .None {
+            errors.push(ErrRec {
+                message: "Topic file path escapes the course root".clone(),
+                error_type: "validation".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        if !atomic_write_file(chosen.clone(), content.clone()) {
             errors.push(ErrRec {
                 message: "Command failed.".clone(),
                 error_type: "storage".clone(),
@@ -3194,18 +3474,8 @@ priv fn run_multi_course(
             })
             continue
         }
-        let full_path = "${pair.dir}/${filename}"
-        if !atomic_write_file(full_path.clone(), content.clone()) {
-            errors.push(ErrRec {
-                message: "Command failed.".clone(),
-                error_type: "storage".clone(),
-                topic_id: .Some("${tid}"),
-                folder_id: .None,
-                file_id: .None,
-            })
-            continue
-        }
-        if !manifest_add_topic(mut manifest, "${tid}", content.clone(), filename.clone(), plan.last_modified.clone()) {
+        let chosen_name = std.path.file_name(chosen.clone()) ?? "".clone()
+        if !manifest_add_topic(mut manifest, "${tid}", content.clone(), chosen_name.clone(), plan.last_modified.clone()) {
             errors.push(ErrRec {
                 message: "Command failed.".clone(),
                 error_type: "storage".clone(),
@@ -3216,10 +3486,16 @@ priv fn run_multi_course(
             continue
         }
         let digest = sha256_hex(content.clone())
+        let dir_rel = relative_under(pair.course_root.clone(), pair.dir.clone()) ?? "".clone()
+        let final_rel = if dir_rel.is_empty() {
+            chosen_name.clone()
+        } else {
+            "${dir_rel}/${chosen_name}"
+        }
         downloaded.push(EntryRec {
             topic_id: "${tid}",
-            filename: filename.clone(),
-            path: rel_path.clone(),
+            filename: chosen_name.clone(),
+            path: final_rel.clone(),
             size: content.len(),
             sha256: digest,
             kind: "file".clone(),
@@ -4173,7 +4449,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let all_plans = Vec.new<DlTopicPlan>()
     flatten_modules(mods_val, "", mut all_plans, 0)
     let plans = Vec.new<DlTopicPlan>()
-    for plan in all_plans {
+    for plan in all_plans.clone() {
         let topic_type = std.text.lower(plan.type_name.clone())
         let include = (topic_type == "file" && selection.include_file) ||
             (topic_type == "html" && selection.include_html)
@@ -4288,6 +4564,20 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .Corrupt => return run_error(opts.json_output, "Command failed."),
         }
     }
+    let ownership_manifest = if opts.force {
+        match load_manifest(manifest_path.clone()) {
+            .Ok(v) => v,
+            .Corrupt => Manifest { entries: Vec.new<MEntry>() },
+        }
+    } else {
+        manifest.clone()
+    }
+    let path_owners = initialize_topic_owners(
+        dest.clone(),
+        all_plans.clone(),
+        ownership_manifest,
+        opts.force,
+    )
     let downloaded = Vec.new<EntryRec>()
     let errors = Vec.new<ErrRec>()
     let total = plans.len()
@@ -4295,6 +4585,32 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     for plan in plans {
         index += 1
         let tid = plan.topic_id
+        let planned_rel = if plan.module_path.is_empty() {
+            plan.path_name.clone()
+        } else {
+            "${plan.module_path}/${plan.path_name}"
+        }
+        let warnings = Vec.new<str>()
+        let dir_result = topic_directory(dest.clone(), planned_rel.clone(), mut warnings, true)
+        let warning_i: u64 = 0
+        while warning_i < warnings.len() {
+            let warning = warnings.get(warning_i) ?? "".clone()
+            warning_i += 1
+            emit_err("Warning: ${warning}")
+        }
+        let pair = match dir_result {
+            .Ok(v) => v,
+            .Err(msg) => {
+                errors.push(ErrRec {
+                    message: msg.clone(),
+                    error_type: error_code(msg),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
         let content = Vec.new<u8>()
         let filename = ""
         if std.text.lower(plan.type_name.clone()) == "html" {
@@ -4310,7 +4626,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 continue
             }
             content = html.body.clone()
-            filename = html.filename.clone()
+            filename = safe_topic_filename(html.filename.clone(), tid)
         } else {
             let file_path = "/d2l/api/le/1.93/${course_id}/content/topics/${tid}/file"
             let raw = match lh.api.get_raw(mut api, file_path, raw_size_limit()) {
@@ -4345,8 +4661,33 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             })
             continue
         }
-        let warnings = Vec.new<str>()
-        let pair = match topic_directory(dest.clone(), rel_path.clone(), mut warnings, false) {
+        if has_symlink_between(pair.dir.clone(), pair.course_root.clone()) {
+            errors.push(ErrRec {
+                message: "Topic path contains a symlinked course directory".clone(),
+                error_type: "validation".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        if !make_dir_ok(pair.dir.clone()) {
+            errors.push(ErrRec {
+                message: "Command failed.".clone(),
+                error_type: "storage".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let chosen = match reserve_topic_path(
+            pair.dir.clone(),
+            filename.clone(),
+            "${tid}",
+            mut path_owners,
+            opts.force,
+        ) {
             .Ok(v) => v,
             .Err(msg) => {
                 errors.push(ErrRec {
@@ -4359,7 +4700,32 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 continue
             },
         }
-        if !make_dir_ok(pair.dir.clone()) {
+        let resolved_root = resolve_path(pair.course_root.clone()) ?? pair.course_root.clone()
+        let resolved_file = match resolve_path(chosen.clone()) {
+            .Some(v) => v,
+            .None => {
+                errors.push(ErrRec {
+                    message: "Topic file path escapes the course root".clone(),
+                    error_type: "validation".clone(),
+                    topic_id: .Some("${tid}"),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        if relative_under(pair.course_root.clone(), chosen.clone()) is .None ||
+           relative_under(resolved_root, resolved_file) is .None {
+            errors.push(ErrRec {
+                message: "Topic file path escapes the course root".clone(),
+                error_type: "validation".clone(),
+                topic_id: .Some("${tid}"),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        if !atomic_write_file(chosen.clone(), content.clone()) {
             errors.push(ErrRec {
                 message: "Command failed.".clone(),
                 error_type: "storage".clone(),
@@ -4369,18 +4735,8 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             })
             continue
         }
-        let full_path = "${pair.dir}/${filename}"
-        if !atomic_write_file(full_path.clone(), content.clone()) {
-            errors.push(ErrRec {
-                message: "Command failed.".clone(),
-                error_type: "storage".clone(),
-                topic_id: .Some("${tid}"),
-                folder_id: .None,
-                file_id: .None,
-            })
-            continue
-        }
-        if !manifest_add_topic(mut manifest, "${tid}", content.clone(), filename.clone(), plan.last_modified.clone()) {
+        let chosen_name = std.path.file_name(chosen.clone()) ?? "".clone()
+        if !manifest_add_topic(mut manifest, "${tid}", content.clone(), chosen_name.clone(), plan.last_modified.clone()) {
             errors.push(ErrRec {
                 message: "Command failed.".clone(),
                 error_type: "storage".clone(),
@@ -4391,17 +4747,23 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             continue
         }
         let digest = sha256_hex(content.clone())
+        let dir_rel = relative_under(pair.course_root.clone(), pair.dir.clone()) ?? "".clone()
+        let final_rel = if dir_rel.is_empty() {
+            chosen_name.clone()
+        } else {
+            "${dir_rel}/${chosen_name}"
+        }
         downloaded.push(EntryRec {
             topic_id: "${tid}",
-            filename: filename.clone(),
-            path: rel_path.clone(),
+            filename: chosen_name.clone(),
+            path: final_rel.clone(),
             size: content.len(),
             sha256: digest,
             kind: "file".clone(),
         })
         if !opts.json_output {
             let kb = content.len() / 1024
-            emit_out("  [${index}/${total}] ${rel_path} (${kb} KB)\n")
+            emit_out("  [${index}/${total}] ${final_rel} (${kb} KB)\n")
         }
     }
     let a_downloaded = Vec.new<AssignmentEntryRec>()
