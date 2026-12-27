@@ -4483,3 +4483,641 @@ def fb_02_assignment_feedback_payload_secrecy_dry_run(tc: Any) -> dict[str, Any]
     if failures:
         raise AssertionError("FB-02 failed: " + " | ".join(failures))
     return {"scenarios": counter}
+
+
+# ---------------------------------------------------------------------------
+# FB-03 — draft feedback preflight target validation
+# ---------------------------------------------------------------------------
+
+FB03_COURSE = 12
+FB03_FOLDER = 34
+FB03_USER = 56
+FB03_COMMENT = "Synthetic FB03_COMMENT_CANARY target probe."
+FB03_VISIBILITY = "draft: not published, not visible to the learner, no score"
+FB03_ROOT = "/d2l/api/le/1.93"
+FB03_FOLDER_PATH = f"{FB03_ROOT}/{FB03_COURSE}/dropbox/folders/{FB03_FOLDER}"
+FB03_SUBMISSIONS_PATH = f"{FB03_FOLDER_PATH}/submissions/user/{FB03_USER}"
+FB03_HIDDEN = "FB03_HIDDEN_RESPONSE_NEVER_PRINT"
+FB03_ONE = "Brightspace did not return exactly one submission record for this user. Nothing was sent."
+FB03_NO_ENTITY = "The submission record has no entity. Nothing was sent."
+FB03_GROUP_ENTITY = "This is not an individual submission; group feedback is not supported. Nothing was sent."
+FB03_OTHER_USER = "The submission record belongs to a different user. Nothing was sent."
+FB03_NO_SUB = "This user has no submission in this assignment. Nothing was sent."
+FB03_BAD_STATUS = "The submission record has no readable status. Nothing was sent."
+FB03_PUBLISHED = (
+    "Feedback for this submission is already published; it is never turned back into a draft. "
+    "Nothing was sent."
+)
+FB03_INCOMPLETE = "The existing feedback is incomplete or has an unexpected shape. Nothing was sent."
+FB03_BAD_STATE = "The existing feedback's draft state could not be read. Nothing was sent."
+FB03_SCORE = "The existing draft has a score, which a comment-only save could clear. Nothing was sent."
+FB03_ATTACH = (
+    "The existing draft has rubric assessments or attachments, which a comment-only save could clear. "
+    "Nothing was sent."
+)
+FB03_SHAPE = "The existing feedback has an unexpected shape. Nothing was sent."
+FB03_MISSING_FEEDBACK = "The submission record is incomplete. Nothing was sent."
+FB03_DRAFT_NONE = (
+    "The submission is marked as having draft feedback, but none was returned. Nothing was sent."
+)
+FB03_REPLACE = (
+    "This submission already has a draft comment. Pass --replace-draft to replace it. Nothing was sent."
+)
+FB03_UNREADABLE_REPLACE = (
+    "This submission already has draft feedback whose comment could not be read. "
+    "Pass --replace-draft to replace it. Nothing was sent."
+)
+FB03_GROUP_FOLDER = "This is a group assignment; group feedback is not supported. Nothing was sent."
+FB03_UNREADABLE_ASSIGNMENT = "Brightspace returned an unreadable assignment. Nothing was sent."
+FB03_UNREADABLE_RECORD = "Brightspace returned an unreadable record. Nothing was sent."
+FB03_403 = (
+    "Brightspace refused reading this assignment or user's submissions (HTTP 403); "
+    "your account cannot assess this assignment. Nothing was sent."
+)
+FB03_404 = "No such course, assignment or user submission (HTTP 404). Nothing was sent."
+
+
+@case(
+    "FB-03-assignment-feedback-preflight-target-validation",
+    "draft feedback preflight target validation, replacement rules and refusal secrecy with zero writes",
+    "FB-03",
+)
+def fb_03_assignment_feedback_preflight_target_validation(tc: Any) -> dict[str, Any]:
+    _, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+    files = tc.root / "fb03-files"
+    files.mkdir(mode=0o700, exist_ok=True)
+    files.chmod(0o700)
+    comment = files / "comment.txt"
+    comment.write_bytes(FB03_COMMENT.encode("utf-8"))
+    comment.chmod(0o600)
+    counter = 0
+    unset = object()
+
+    def _base() -> list[str]:
+        if tc.is_native:
+            return ["instructor", "assignment", "feedback", "draft"]
+        return ["instructor", "assignment-feedback"]
+
+    def _folder() -> dict[str, Any]:
+        return {"Id": FB03_FOLDER, "Name": "Synthetic assignment", "GroupTypeId": None}
+
+    def _base_entity() -> dict[str, Any]:
+        return {
+            "Entity": {
+                "EntityId": FB03_USER,
+                "EntityType": "User",
+                "DisplayName": "Synthetic Learner",
+            },
+            "Status": 1,
+            "Feedback": None,
+            "Submissions": [
+                {
+                    "Id": 901,
+                    "SubmittedBy": {"Id": str(FB03_USER), "DisplayName": "Synthetic Learner"},
+                    "Files": [],
+                }
+            ],
+        }
+
+    def _entity_with(feedback: Any = None, **overrides: Any) -> dict[str, Any]:
+        entity = _base_entity()
+        entity["Feedback"] = feedback
+        entity.update(overrides)
+        return entity
+
+    def _draft_fb(content: str = "Older synthetic draft", **overrides: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "Score": None,
+            "Feedback": {"Text": content, "Html": None},
+            "RubricAssessments": [],
+            "IsGraded": False,
+            "Files": [],
+            "Links": [],
+            "GradedSymbol": None,
+        }
+        out.update(overrides)
+        return out
+
+    def _without(mapping: dict[str, Any], *keys: str) -> dict[str, Any]:
+        return {key: value for key, value in mapping.items() if key not in keys}
+
+    def _no_leak(result: Any, label: str) -> None:
+        assert_no_secrets_in_result(result, secrets, label)
+        output = result.stdout + result.stderr
+        for marker in (
+            "FB03_COMMENT_CANARY",
+            FB03_COMMENT,
+            FB03_HIDDEN,
+            str(comment),
+        ):
+            if marker in output:
+                raise AssertionError(f"{label}: output leaked {marker!r}: {output[:400]!r}")
+
+    def _run(
+        label: str,
+        *,
+        folder_payload: Any = unset,
+        submissions_payload: Any = unset,
+        folder_status: int | None = None,
+        submissions_status: int | None = None,
+        folder_raw: bool = False,
+        submissions_raw: bool = False,
+        replace_draft: bool = False,
+        json_mode: bool = True,
+        expected_submissions: bool = True,
+    ) -> Any:
+        nonlocal counter
+        counter += 1
+        if folder_raw:
+            folder_route = lambda _request: text_reply("{not-json", 200, "application/json")
+        elif folder_status is not None:
+            folder_route = lambda _request, s=folder_status: json_reply(
+                {"Detail": FB03_HIDDEN}, status=s
+            )
+        else:
+            folder_value = _folder() if folder_payload is unset else folder_payload
+            folder_route = lambda _request, p=folder_value: json_reply(p)
+        if submissions_raw:
+            submissions_route = lambda _request: text_reply("{not-json", 200, "application/json")
+        elif submissions_status is not None:
+            submissions_route = lambda _request, s=submissions_status: json_reply(
+                {"Detail": FB03_HIDDEN}, status=s
+            )
+        else:
+            submissions_value = (
+                [_base_entity()] if submissions_payload is unset else submissions_payload
+            )
+            submissions_route = lambda _request, p=submissions_value: json_reply(p)
+        install_routes(
+            tc,
+            {
+                ("GET", FB03_FOLDER_PATH): folder_route,
+                ("GET", FB03_SUBMISSIONS_PATH): submissions_route,
+            },
+        )
+        argv = [
+            *_base(),
+            str(FB03_COURSE),
+            str(FB03_FOLDER),
+            str(FB03_USER),
+            "--file",
+            str(comment),
+            "--dry-run",
+        ]
+        if replace_draft:
+            argv.append("--replace-draft")
+        if json_mode:
+            argv.append("--json")
+        result = tc.run(argv)
+        if tree_state(tc.config) != config_before:
+            raise AssertionError(f"{label}: config tree changed")
+        expected_paths = [FB03_FOLDER_PATH]
+        if expected_submissions:
+            expected_paths.append(FB03_SUBMISSIONS_PATH)
+        seen = [(request.method, request.path) for request in result.requests]
+        expected = [("GET", path) for path in expected_paths]
+        if seen != expected:
+            raise AssertionError(f"{label}: unexpected fixture requests: {seen!r} != {expected!r}")
+        if any(method != "GET" for method, _path in seen):
+            raise AssertionError(f"{label}: preflight issued a write: {seen!r}")
+        _no_leak(result, label)
+        return result
+
+    def _details() -> dict[str, Any]:
+        return {
+            "course_id": FB03_COURSE,
+            "folder_id": FB03_FOLDER,
+            "user_id": FB03_USER,
+            "data": None,
+        }
+
+    def _assert_refused(
+        label: str,
+        result: Any,
+        message: str,
+        *,
+        json_mode: bool = True,
+    ) -> None:
+        if json_mode:
+            details = _details()
+            _assert_plain_failure(
+                tc,
+                result,
+                label,
+                message,
+                native_code="refused",
+                native_details=details,
+                reference_doc={**details, "error": message},
+            )
+        else:
+            expect_exit(result, 1, label)
+            if result.stdout != "":
+                raise AssertionError(
+                    f"{label}: expected empty human stdout, got {result.stdout[:300]!r}"
+                )
+            actual = canonical_message(stderr_error_line(result))
+            if actual != canonical_message(message):
+                raise AssertionError(
+                    f"{label}: stderr message mismatch: {actual!r} != {message!r}"
+                )
+
+    def _expected_doc(replaces_draft: bool) -> dict[str, Any]:
+        return {
+            "course_id": FB03_COURSE,
+            "folder_id": FB03_FOLDER,
+            "user_id": FB03_USER,
+            "host": "lighthouse.manipal.edu",
+            "dry_run": True,
+            "operation": "save-draft-feedback",
+            "visibility": FB03_VISIBILITY,
+            "replaces_draft": replaces_draft,
+            "feedback_characters": len(FB03_COMMENT),
+        }
+
+    def _assert_success(label: str, result: Any, replaces_draft: bool) -> None:
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(f"{label}: expected empty stderr, got {result.stderr[:300]!r}")
+        data = parse_success(tc, result, label)
+        expected = _expected_doc(replaces_draft)
+        if data != expected:
+            raise AssertionError(f"{label}: dry-run document mismatch: {data!r} != {expected!r}")
+
+    def _check(label: str, fn: Any) -> None:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    def _run_refusal(
+        label: str,
+        *,
+        message: str,
+        submissions_payload: Any = unset,
+        folder_payload: Any = unset,
+        folder_status: int | None = None,
+        submissions_status: int | None = None,
+        folder_raw: bool = False,
+        submissions_raw: bool = False,
+        replace_draft: bool = False,
+        json_mode: bool = True,
+        expected_submissions: bool = True,
+    ) -> None:
+        result = _run(
+            label,
+            folder_payload=folder_payload,
+            submissions_payload=submissions_payload,
+            folder_status=folder_status,
+            submissions_status=submissions_status,
+            folder_raw=folder_raw,
+            submissions_raw=submissions_raw,
+            replace_draft=replace_draft,
+            json_mode=json_mode,
+            expected_submissions=expected_submissions,
+        )
+        _assert_refused(label, result, message, json_mode=json_mode)
+
+    def _run_success(
+        label: str,
+        *,
+        replaces_draft: bool,
+        submissions_payload: Any,
+        replace_draft: bool,
+    ) -> None:
+        result = _run(
+            label,
+            submissions_payload=submissions_payload,
+            replace_draft=replace_draft,
+        )
+        _assert_success(label, result, replaces_draft)
+
+    # Accepted target shapes and non-replacement drafts.
+    accepted = (
+        ("accepted-single-object", _base_entity(), False),
+        ("accepted-one-item-list", [_base_entity()], False),
+        ("accepted-status-digit-string", [_entity_with(None, Status="1")], False),
+        (
+            "accepted-empty-draft-text-empty",
+            [_entity_with(_draft_fb(content=""), Status=1)],
+            False,
+        ),
+        (
+            "accepted-empty-draft-both-empty",
+            [_entity_with(_draft_fb(Feedback={"Text": "", "Html": ""}), Status=2)],
+            False,
+        ),
+    )
+    for label, payload, replaces in accepted:
+        _check(
+            label,
+            lambda label=label, payload=payload, replaces=replaces: _run_success(
+                label,
+                replaces_draft=replaces,
+                submissions_payload=payload,
+                replace_draft=False,
+            ),
+        )
+
+    # Existing or unreadable comments require --replace-draft and are replaceable.
+    replace_required = (
+        ("existing-text-needs-replace", [_entity_with(_draft_fb(), Status=2)], False, FB03_REPLACE),
+        (
+            "existing-html-only-needs-replace",
+            [_entity_with(_draft_fb(Feedback={"Text": None, "Html": "<p>Old</p>"}), Status=2)],
+            False,
+            FB03_REPLACE,
+        ),
+        (
+            "existing-html-only-missing-text-needs-replace",
+            [_entity_with(_draft_fb(Feedback={"Html": "<p>Old</p>"}), Status=2)],
+            False,
+            FB03_REPLACE,
+        ),
+        (
+            "unreadable-rich-null-needs-replace",
+            [_entity_with(_draft_fb(Feedback=None), Status=2)],
+            False,
+            FB03_UNREADABLE_REPLACE,
+        ),
+        (
+            "unreadable-rich-empty-object-needs-replace",
+            [_entity_with(_draft_fb(Feedback={}), Status=2)],
+            False,
+            FB03_UNREADABLE_REPLACE,
+        ),
+        (
+            "unreadable-rich-null-parts-needs-replace",
+            [_entity_with(_draft_fb(Feedback={"Text": None, "Html": None}), Status=2)],
+            False,
+            FB03_UNREADABLE_REPLACE,
+        ),
+    )
+    for label, payload, replace_flag, message in replace_required:
+        _check(
+            label,
+            lambda label=label, payload=payload, replace_flag=replace_flag, message=message: (
+                _run_refusal(
+                    label,
+                    message=message,
+                    submissions_payload=payload,
+                    replace_draft=replace_flag,
+                )
+            ),
+        )
+
+    replaceable = (
+        ("existing-text-replace", [_entity_with(_draft_fb(), Status=2)]),
+        (
+            "existing-html-only-replace",
+            [_entity_with(_draft_fb(Feedback={"Text": None, "Html": "<p>Old</p>"}), Status=2)],
+        ),
+        (
+            "unreadable-rich-null-replace",
+            [_entity_with(_draft_fb(Feedback=None), Status=2)],
+        ),
+        (
+            "unreadable-rich-empty-object-replace",
+            [_entity_with(_draft_fb(Feedback={}), Status=2)],
+        ),
+        (
+            "unreadable-rich-null-parts-replace",
+            [_entity_with(_draft_fb(Feedback={"Text": None, "Html": None}), Status=2)],
+        ),
+    )
+    for label, payload in replaceable:
+        _check(
+            label,
+            lambda label=label, payload=payload: _run_success(
+                label,
+                replaces_draft=True,
+                submissions_payload=payload,
+                replace_draft=True,
+            ),
+        )
+
+    # Draft status with no feedback object is inconsistent and cannot be replaced.
+    _check(
+        "draft-status-without-feedback-refused",
+        lambda: _run_refusal(
+            "draft-status-without-feedback-refused",
+            message=FB03_DRAFT_NONE,
+            submissions_payload=[_entity_with(None, Status=2)],
+        ),
+    )
+    _check(
+        "draft-status-without-feedback-replace-refused",
+        lambda: _run_refusal(
+            "draft-status-without-feedback-replace-refused",
+            message=FB03_DRAFT_NONE,
+            submissions_payload=[_entity_with(None, Status=2)],
+            replace_draft=True,
+        ),
+    )
+
+    missing_entity = _without(_base_entity(), "Entity")
+    missing_submissions = _without(_base_entity(), "Submissions")
+    missing_status = _without(_base_entity(), "Status")
+    missing_feedback_key = _without(_base_entity(), "Feedback")
+    feedback_missing = tuple(
+        (
+            f"feedback-missing-{key}",
+            [_entity_with(_without(_draft_fb(), key), Status=1)],
+            FB03_INCOMPLETE,
+        )
+        for key in (
+            "Score",
+            "Feedback",
+            "RubricAssessments",
+            "IsGraded",
+            "Files",
+            "Links",
+            "GradedSymbol",
+        )
+    )
+    refusals: list[tuple[str, Any, str]] = [
+        ("empty-list", [], FB03_ONE),
+        ("two-entities", [_base_entity(), _base_entity()], FB03_ONE),
+        ("top-level-number", 5, FB03_ONE),
+        ("top-level-string", "text", FB03_ONE),
+        ("one-item-nonobject", [5], FB03_ONE),
+        ("missing-entity", missing_entity, FB03_NO_ENTITY),
+        ("entity-not-object", _entity_with(Entity="user"), FB03_NO_ENTITY),
+        ("no-entity-id", _entity_with(Entity={"EntityType": "User"}), FB03_OTHER_USER),
+        ("other-user", _entity_with(Entity={"EntityType": "User", "EntityId": FB03_USER + 1}), FB03_OTHER_USER),
+        ("bool-user-id", _entity_with(Entity={"EntityType": "User", "EntityId": True}), FB03_OTHER_USER),
+        ("string-user-id", _entity_with(Entity={"EntityType": "User", "EntityId": str(FB03_USER)}), FB03_OTHER_USER),
+        ("group-entity", _entity_with(Entity={"EntityType": "Group", "EntityId": FB03_USER}), FB03_GROUP_ENTITY),
+        ("missing-entity-type", _entity_with(Entity={"EntityId": FB03_USER}), FB03_GROUP_ENTITY),
+        ("numeric-entity-type", _entity_with(Entity={"EntityType": 1, "EntityId": FB03_USER}), FB03_GROUP_ENTITY),
+        ("no-submissions", _entity_with(Submissions=[]), FB03_NO_SUB),
+        ("submissions-not-list", _entity_with(Submissions="1"), FB03_NO_SUB),
+        ("missing-submissions", missing_submissions, FB03_NO_SUB),
+        ("missing-status", missing_status, FB03_BAD_STATUS),
+        ("bool-status", _entity_with(None, Status=True), FB03_BAD_STATUS),
+        ("unknown-status", _entity_with(None, Status=7), FB03_BAD_STATUS),
+        ("negative-status", _entity_with(None, Status=-1), FB03_BAD_STATUS),
+        ("digit-string-out-of-range", _entity_with(None, Status="4"), FB03_BAD_STATUS),
+        ("published-name-status", _entity_with(None, Status="Published"), FB03_BAD_STATUS),
+        ("published-status", _entity_with(_draft_fb(), Status=3), FB03_PUBLISHED),
+        ("published-digit-string", _entity_with(_draft_fb(), Status="3"), FB03_PUBLISHED),
+        ("unsubmitted-status", _entity_with(None, Status=0), FB03_NO_SUB),
+        ("unsubmitted-digit-string", _entity_with(None, Status="0"), FB03_NO_SUB),
+        ("feedback-key-absent", missing_feedback_key, FB03_MISSING_FEEDBACK),
+        ("feedback-not-object", _entity_with("text"), FB03_INCOMPLETE),
+        ("empty-feedback-object", _entity_with({}), FB03_INCOMPLETE),
+        *feedback_missing,
+        ("graded-feedback", _entity_with(_draft_fb(IsGraded=True)), FB03_PUBLISHED),
+        ("string-is-graded", _entity_with(_draft_fb(IsGraded="false")), FB03_BAD_STATE),
+        ("numeric-is-graded", _entity_with(_draft_fb(IsGraded=1)), FB03_BAD_STATE),
+        ("draft-score", _entity_with(_draft_fb(Score=7)), FB03_SCORE),
+        ("zero-score", _entity_with(_draft_fb(Score=0)), FB03_SCORE),
+        ("graded-symbol", _entity_with(_draft_fb(GradedSymbol="A")), FB03_SCORE),
+        ("rubric", _entity_with(_draft_fb(RubricAssessments=[{"RubricId": 1}])), FB03_ATTACH),
+        ("files", _entity_with(_draft_fb(Files=[{"FileId": 1}])), FB03_ATTACH),
+        ("links", _entity_with(_draft_fb(Links=[{"LinkId": 1}])), FB03_ATTACH),
+        ("rubric-null", _entity_with(_draft_fb(RubricAssessments=None)), FB03_SHAPE),
+        ("files-not-list", _entity_with(_draft_fb(Files="x")), FB03_SHAPE),
+        ("links-not-list", _entity_with(_draft_fb(Links={})), FB03_SHAPE),
+        ("rich-feedback-not-object", _entity_with(_draft_fb(Feedback="text")), FB03_SHAPE),
+        ("rich-text-not-string", _entity_with(_draft_fb(Feedback={"Text": 5, "Html": ""})), FB03_SHAPE),
+        ("rich-html-not-string", _entity_with(_draft_fb(Feedback={"Text": "", "Html": ["x"]})), FB03_SHAPE),
+        ("rich-both-not-string", _entity_with(_draft_fb(Feedback={"Text": None, "Html": ["x"]})), FB03_SHAPE),
+    ]
+    for label, payload, message in refusals:
+        _check(
+            label,
+            lambda label=label, payload=payload, message=message: _run_refusal(
+                label,
+                message=message,
+                submissions_payload=payload,
+                replace_draft=True,
+            ),
+        )
+
+    # Folder-level refusals and unreadable records stop before the submissions GET.
+    _check(
+        "group-folder-with-user-shaped-record",
+        lambda: _run_refusal(
+            "group-folder-with-user-shaped-record",
+            message=FB03_GROUP_FOLDER,
+            folder_payload={**_folder(), "GroupTypeId": 77},
+            submissions_payload=[_base_entity()],
+            replace_draft=True,
+            expected_submissions=False,
+        ),
+    )
+    _check(
+        "group-folder-string-id",
+        lambda: _run_refusal(
+            "group-folder-string-id",
+            message=FB03_GROUP_FOLDER,
+            folder_payload={**_folder(), "GroupTypeId": "group"},
+            submissions_payload=[_base_entity()],
+            replace_draft=True,
+            expected_submissions=False,
+        ),
+    )
+    _check(
+        "folder-not-object",
+        lambda: _run_refusal(
+            "folder-not-object",
+            message=FB03_UNREADABLE_ASSIGNMENT,
+            folder_payload=["not", "a", "folder"],
+            replace_draft=True,
+            expected_submissions=False,
+        ),
+    )
+    _check(
+        "folder-scalar",
+        lambda: _run_refusal(
+            "folder-scalar",
+            message=FB03_UNREADABLE_ASSIGNMENT,
+            folder_payload=5,
+            replace_draft=True,
+            expected_submissions=False,
+        ),
+    )
+    _check(
+        "folder-malformed-json",
+        lambda: _run_refusal(
+            "folder-malformed-json",
+            message=FB03_UNREADABLE_RECORD,
+            folder_raw=True,
+            replace_draft=True,
+            expected_submissions=False,
+        ),
+    )
+    _check(
+        "submissions-malformed-json",
+        lambda: _run_refusal(
+            "submissions-malformed-json",
+            message=FB03_UNREADABLE_RECORD,
+            submissions_raw=True,
+            replace_draft=True,
+        ),
+    )
+
+    # Permission and identity failures stay fixed, hidden bodies never print, no writes.
+    for label, status, message, folder_side in (
+        ("folder-http-403", 403, FB03_403, True),
+        ("folder-http-404", 404, FB03_404, True),
+        ("submissions-http-403", 403, FB03_403, False),
+        ("submissions-http-404", 404, FB03_404, False),
+    ):
+        _check(
+            label,
+            lambda label=label, status=status, message=message, folder_side=folder_side: (
+                _run_refusal(
+                    label,
+                    message=message,
+                    folder_status=status if folder_side else None,
+                    submissions_status=None if folder_side else status,
+                    replace_draft=True,
+                    expected_submissions=not folder_side,
+                )
+            ),
+        )
+
+    # Representative human-mode refusals use the plain message on stderr and no stdout.
+    _check(
+        "human-published-refusal",
+        lambda: _run_refusal(
+            "human-published-refusal",
+            message=FB03_PUBLISHED,
+            submissions_payload=[_entity_with(_draft_fb(), Status=3)],
+            replace_draft=True,
+            json_mode=False,
+        ),
+    )
+    _check(
+        "human-group-folder-refusal",
+        lambda: _run_refusal(
+            "human-group-folder-refusal",
+            message=FB03_GROUP_FOLDER,
+            folder_payload={**_folder(), "GroupTypeId": 77},
+            submissions_payload=[_base_entity()],
+            replace_draft=True,
+            json_mode=False,
+            expected_submissions=False,
+        ),
+    )
+    _check(
+        "human-folder-403-refusal",
+        lambda: _run_refusal(
+            "human-folder-403-refusal",
+            message=FB03_403,
+            folder_status=403,
+            replace_draft=True,
+            json_mode=False,
+            expected_submissions=False,
+        ),
+    )
+
+    assert_no_secrets_in_config(tc, secrets)
+    if tree_state(tc.config) != config_before:
+        failures.append("final: config tree changed")
+    if failures:
+        raise AssertionError("FB-03 failed: " + " | ".join(failures))
+    return {"scenarios": counter}
