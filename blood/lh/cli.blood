@@ -2901,7 +2901,7 @@ priv fn role_group_help(group: str) -> str {
         return "Usage: lh instructor [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assessment workflows and submission records.\n\n  Choosing this group does not grant an instructor role or impersonate\n  another user; Lighthouse enforces your role in each course.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Create assignments, list submissions.\n  quiz        Create quizzes, list quiz questions and attempts.\n"
     }
     if group == "student" {
-        return "Usage: lh student [OPTIONS] COMMAND [ARGS]...\n\n  Student assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Show your assignment submission history.\n"
+        return "Usage: lh student [OPTIONS] COMMAND [ARGS]...\n\n  Student assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Show your assignment submission history.\n  attempt     Take your own graded quiz attempts as a learner.\n"
     }
     if group == "assessment" {
         return "Usage: lh assessment [OPTIONS] COMMAND [ARGS]...\n\n  Read assessment records for a course.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Show or list assignment folders.\n  quiz        Show or list quizzes.\n"
@@ -3288,6 +3288,9 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     let sub = args[1]
+    if sub == "attempt" {
+        return lh.attempt.run(args, lh.transport.clone_config(cfg))
+    }
     if sub == "assignment" {
         if args.len() >= 3 && args[2] == "history" {
             return run_role_leaf(args, 3, cfg, 2, "student_history".clone(), "lh student assignment history COURSE FOLDER [OPTIONS]".clone(), "lh student assignment history".clone())

@@ -49,14 +49,14 @@ from auth_parity.harness import (  # noqa: E402
     ensure_user_namespace,
     generate_tls_material,
 )
-from write_parity import cases_assessment_create, cases_submit  # noqa: E402
+from write_parity import cases_assessment_create, cases_attempt, cases_submit  # noqa: E402
 from write_parity.support import Case  # noqa: E402
 
 
 def _all_cases() -> list[Case]:
     selected: list[Case] = []
     seen: set[str] = set()
-    for module in (cases_submit, cases_assessment_create):
+    for module in (cases_submit, cases_assessment_create, cases_attempt):
         for item in module.CASES:
             if item.id in seen:
                 raise RuntimeError(f"duplicate write-parity case id: {item.id}")

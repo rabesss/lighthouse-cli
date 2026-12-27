@@ -725,3 +725,27 @@ equality token rather than Python `json.dumps(..., sort_keys=True)` sha256, the
 display HTML unescape subset stays small by design, and CSRF
 429/Retry-After/BodyTooLarge/401/403 login-redirect and unattended session
 renewal remain out of scope without new auth tests.
+
+## Learner attempt dry-run partial recovery checkpoint
+
+Recovered the inactive learner worker's ATT-01 dry-run slice from the frozen
+private snapshot `/tmp/lh-attempt-guard2/snapshot/blood` based on `7d4e70e`,
+without modifying that tree. Integrated only `blood/lh/attempt.blood`
+(sha256 `8e7672c57c411f9368a9d009371f0a9a685f6c2f10c2dbca8ef6ec6526b69f4f`),
+`blood/tests/write_parity/cases_attempt.py` (sha256
+`0aa141935a17575ef5b12471ce39a8d35b5c98223a7c34480fbde68fb4bde6fa`), the
+`student attempt` help/dispatch hunk in `blood/lh/cli.blood`, and
+`cases_attempt` runner wiring. The slice exposes no transport or real-write
+path: `--dry-run` prints the local plan without credentials or network requests;
+non-dry runs stop at non-TTY/`--yes` cancellation, missing
+`--allow-real-graded-attempt` refusal, or the fixed "quiz settings could not
+be read" validation failure, never calling `lh.transport`. The private guard2
+recheck and the integrated rerun of `ATT-01-attempt-start-dry-run` both pass
+two-sided with 13 reference checks and 14 native checks (the native-only
+no-opt-in refusal gate); integrated fixture sha256
+`22f1df9fc97f0c13334a33500dede197ed6dc423a2a52d943c4de2e90efc86e9`, JSON
+`/tmp/lh-att-01-integrated.json`. `ATT-01` remains not started in coverage
+(100 done / 59 not started / 159); this is partial evidence only pending
+eligibility work, and no other ATT rows, auth tests or shared CLI edge tests
+were opened. Source backup `rewrite/att-01-partial.zip`; evidence
+`rewrite/att-01-evidence/write-parity-slice1.json`.

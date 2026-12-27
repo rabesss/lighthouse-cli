@@ -1,0 +1,298 @@
+namespace lh.attempt
+
+pub const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
+const NEEDS_YES_MESSAGE: str = "Operation cancelled. Use --yes for non-interactive quiz attempt changes."
+const NEEDS_OPT_IN_MESSAGE: str = "Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write."
+const MAX_ID: u64 = 999999999999999999
+
+priv struct StartArgs {
+    course_id: u64
+    quiz_id: u64
+    yes: bool
+    dry_run: bool
+    json_output: bool
+    allow_real: bool
+}
+
+priv enum StartParse {
+    Help
+    Usage
+    Ok(StartArgs)
+}
+
+pub fn attempt_help() -> str {
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n"
+}
+
+pub fn start_help() -> str {
+    "Usage: lh student attempt start COURSE_ID QUIZ_ID [OPTIONS]\n\n  Continue the attempt in progress, or start a new one, and read its page.\n\n  Once an attempt is open, until it is submitted only that attempt is\n  continued, where Brightspace has it; no new attempt is started. A timed\n  attempt's limit is read here, once; later commands count down from it.\n\n  A new attempt uses one of your allowed attempts and is graded.\n  On a timed quiz its clock starts and keeps running.\n\n  This remote write requires --allow-real-graded-attempt. --dry-run prints\n  the plan without opening credentials or making network requests.\n\nOptions:\n  --yes                        Skip the interactive confirmation prompt.\n  --dry-run                    Print the plan without opening credentials or network.\n  --allow-real-graded-attempt  Required opt-in for a real graded attempt change.\n  --json                       Output this command's JSON result.\n  --help                       Show this message and exit.\n"
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn strv(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn boolv(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn uintv(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn ok_envelope(value: std.json.Value) -> str {
+    let doc = obj()
+    doc.push("ok", boolv(true))
+    doc.push("data", value)
+    std.json.encode(doc.finish())
+}
+
+priv fn fail_envelope(code: str, message: str) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    std.json.encode(doc.finish())
+}
+
+priv fn fail_envelope_details(code: str, message: str, details: std.json.Value) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    doc.push("details", details)
+    std.json.encode(doc.finish())
+}
+
+priv fn cancelled_details() -> std.json.Value {
+    let details = obj()
+    details.push("cancelled", boolv(true))
+    details.finish()
+}
+
+priv fn attempt_failure(
+    code: str,
+    message: str,
+    json_output: bool,
+    details: Option<std.json.Value>,
+) -> u8 needs { std.sys.Stdio } {
+    emit_err(message)
+    if json_output {
+        match details {
+            .Some(value) => emit_out("${fail_envelope_details(code, message, value)}\n"),
+            .None => emit_out("${fail_envelope(code, message)}\n"),
+        }
+    }
+    1
+}
+
+priv fn parse_positive_id(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value == 0 || value > MAX_ID {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn parse_start_args(args: Vec<str>) -> StartParse {
+    let positionals = Vec.new<str>()
+    let json_output = false
+    let dry_run = false
+    let yes = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-graded-attempt" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let quiz_id = match parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(StartArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        yes: yes,
+        dry_run: dry_run,
+        json_output: json_output,
+        allow_real: allow_real,
+    })
+}
+
+priv fn args_request_json(args: Vec<str>, from: u64) -> bool {
+    let i = from
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn usage_failure(args: Vec<str>, from: u64, usage: str, path: str) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: $usage\nTry '$path --help' for help.\n\nError: $USAGE_MESSAGE")
+    if args_request_json(args, from) {
+        emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
+        1
+    } else {
+        2
+    }
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+} {
+    if args.len() == 2 || (args.len() >= 3 && args[2] == "--help") {
+        emit_out(attempt_help())
+        return 0
+    }
+    if args.len() >= 3 && args[2] == "start" {
+        return run_start(args, cfg)
+    }
+    return usage_failure(
+        args,
+        2,
+        "lh student attempt [OPTIONS] COMMAND [ARGS]...",
+        "lh student attempt",
+    )
+}
+
+priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+} {
+    let parsed = match parse_start_args(args.clone()) {
+        .Help => {
+            emit_out(start_help())
+            return 0
+        },
+        .Usage => return usage_failure(
+            args,
+            3,
+            "lh student attempt start [OPTIONS] COURSE_ID QUIZ_ID",
+            "lh student attempt start",
+        ),
+        .Ok(value) => value,
+    }
+    if parsed.dry_run {
+        let doc = obj()
+        doc.push("mode", strv("learner"))
+        doc.push("operation", strv("start"))
+        doc.push("course_id", uintv(parsed.course_id))
+        doc.push("quiz_id", uintv(parsed.quiz_id))
+        doc.push("dry_run", boolv(true))
+        let options = obj()
+        doc.push("options", options.finish())
+        let value = doc.finish()
+        if parsed.json_output {
+            emit_out("${ok_envelope(value)}\n")
+        } else {
+            emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        return attempt_failure(
+            "cancelled",
+            NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(cancelled_details()),
+        )
+    }
+    if !parsed.allow_real {
+        return attempt_failure("refused", NEEDS_OPT_IN_MESSAGE, parsed.json_output, .None)
+    }
+    return attempt_failure(
+        "validation",
+        "The quiz settings could not be read, so nothing was started.",
+        parsed.json_output,
+        .None,
+    )
+}
