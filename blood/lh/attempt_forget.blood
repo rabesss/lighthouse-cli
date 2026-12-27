@@ -1,0 +1,221 @@
+namespace lh.attempt_forget
+
+priv struct ForgetArgs {
+    course_id: u64
+    quiz_id: u64
+    yes: bool
+    json_output: bool
+}
+
+priv enum ForgetParse {
+    Help
+    Usage
+    Ok(ForgetArgs)
+}
+
+pub fn forget_help() -> str {
+    "Usage: lh student attempt forget COURSE_ID QUIZ_ID [OPTIONS]\n\n  Drop the CLI's record of this quiz's attempt; Brightspace keeps the attempt.\n\n  For an attempt that ended outside the CLI and cannot be verified. The\n  next start may then begin a new graded attempt.\n\nOptions:\n  --yes   Skip the interactive confirmation prompt.\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+priv fn forget_question(course_id: u64, quiz_id: u64) -> str {
+    "Forget the CLI's record of your attempt at quiz ${quiz_id} in course ${course_id}? Brightspace keeps the attempt, and the next start may begin a new graded attempt."
+}
+
+priv fn parse_forget_args(args: Vec<str>) -> ForgetParse {
+    let positionals = Vec.new<str>()
+    let json_output = false
+    let yes = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = match lh.attempt.parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let quiz_id = match lh.attempt.parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(ForgetArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        yes: yes,
+        json_output: json_output,
+    })
+}
+
+priv enum ConfirmForget {
+    Confirmed
+    Declined
+}
+
+priv fn confirm_forget(course_id: u64, quiz_id: u64) -> ConfirmForget needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = forget_question(course_id, quiz_id)
+    while true {
+        try {
+            std.sys.Stdio.write_err_bytes("${question} [y/N]: ")?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                std.sys.Stdio.eprintln("Error: invalid input")
+            },
+            _ => return .Declined,
+        }
+    }
+    .Declined
+}
+
+pub fn run_forget(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let parsed = match parse_forget_args(args.clone()) {
+        .Help => {
+            lh.attempt.emit_out(forget_help())
+            return 0
+        },
+        .Usage => return lh.attempt.usage_failure(
+            args,
+            3,
+            "lh student attempt forget [OPTIONS] COURSE_ID QUIZ_ID",
+            "lh student attempt forget",
+        ),
+        .Ok(value) => value,
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        return lh.attempt.attempt_failure(
+            "cancelled",
+            lh.attempt.NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(lh.attempt.cancelled_details()),
+        )
+    }
+    if !parsed.yes {
+        match confirm_forget(parsed.course_id, parsed.quiz_id) {
+            .Confirmed => (),
+            .Declined => {
+                return lh.attempt.attempt_failure(
+                    "cancelled",
+                    lh.attempt.NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(lh.attempt.cancelled_details()),
+                )
+            },
+        }
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return lh.attempt.attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.BUSY_LOCK_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer lh.attempt.release_attempt_lock(lock_fd)
+    let name = "learner-${parsed.course_id}-${parsed.quiz_id}.json"
+    let forgotten = match lh.store.delete_learner_cursor(
+        name,
+        lh.transport.lighthouse_origin(),
+        lh.attempt.SUMMARY_MAX_BYTES,
+    ) {
+        .Ok(value) => value,
+        .Store => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let doc = lh.attempt.obj()
+    doc.push("mode", lh.attempt.strv("learner"))
+    doc.push("course_id", lh.attempt.uintv(parsed.course_id))
+    doc.push("quiz_id", lh.attempt.uintv(parsed.quiz_id))
+    doc.push("forgotten", lh.attempt.boolv(forgotten))
+    let value = doc.finish()
+    if parsed.json_output {
+        lh.attempt.emit_out("${lh.attempt.ok_envelope(value)}\n")
+    } else {
+        lh.attempt.emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
+}

@@ -1,7 +1,7 @@
 namespace lh.attempt
 
 pub const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
-const NEEDS_YES_MESSAGE: str = "Operation cancelled. Use --yes for non-interactive quiz attempt changes."
+pub const NEEDS_YES_MESSAGE: str = "Operation cancelled. Use --yes for non-interactive quiz attempt changes."
 const NEEDS_OPT_IN_MESSAGE: str = "Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write."
 const MAX_ID: u64 = 999999999999999999
 const WHOAMI_PATH: str = "/d2l/api/lp/1.47/users/whoami"
@@ -20,10 +20,10 @@ const START_NO_ID_MESSAGE: str = "The last quiz start could not be verified, and
 const OTHER_UNSETTLED_MESSAGE: str = "A change by a different signed-in account to this quiz could not be verified. Sign in as that account and run attempt start to settle it."
 const OTHER_ATTEMPT_MESSAGE: str = "Brightspace has a different attempt in progress than the one the CLI was taking, so the CLI did not take it over. Run attempt verify to check whether the CLI's attempt was submitted, or attempt forget to drop the CLI's record of it."
 const START_UNKNOWN_MESSAGE: str = "Quiz start could not be verified. Read the quiz state before starting again."
-const BUSY_LOCK_MESSAGE: str = "Another operation is using this quiz attempt."
-const STORE_ERROR_MESSAGE: str = "Local sign-in data could not be read or written."
+pub const BUSY_LOCK_MESSAGE: str = "Another operation is using this quiz attempt."
+pub const STORE_ERROR_MESSAGE: str = "Local sign-in data could not be read or written."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
-const SUMMARY_MAX_BYTES: u64 = 2097152
+pub const SUMMARY_MAX_BYTES: u64 = 2097152
 const PAGE_TIMEOUT_MS: u64 = 30000
 const UNIX_EPOCH_TICKS: u64 = 621355968000000000
 const EARLIEST_OPEN_TICKS: u64 = 630822816000000000
@@ -139,14 +139,14 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n"
 }
 
 pub fn start_help() -> str {
     "Usage: lh student attempt start COURSE_ID QUIZ_ID [OPTIONS]\n\n  Continue the attempt in progress, or start a new one, and read its page.\n\n  Once an attempt is open, until it is submitted only that attempt is\n  continued, where Brightspace has it; no new attempt is started. A timed\n  attempt's limit is read here, once; later commands count down from it.\n\n  A new attempt uses one of your allowed attempts and is graded.\n  On a timed quiz its clock starts and keeps running.\n\n  This remote write requires --allow-real-graded-attempt. --dry-run prints\n  the plan without opening credentials or making network requests.\n\nOptions:\n  --yes                        Skip the interactive confirmation prompt.\n  --dry-run                    Print the plan without opening credentials or network.\n  --allow-real-graded-attempt  Required opt-in for a real graded attempt change.\n  --json                       Output this command's JSON result.\n  --help                       Show this message and exit.\n"
 }
 
-priv fn emit_out(text: str) needs { std.sys.Stdio } {
+pub fn emit_out(text: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
     } catch {
@@ -197,23 +197,23 @@ priv fn confirm_start(course_id: u64, quiz_id: u64) -> ConfirmStart needs {
     .Declined
 }
 
-priv fn obj() -> std.json.ObjectBuilder {
+pub fn obj() -> std.json.ObjectBuilder {
     std.json.object()
 }
 
-priv fn strv(text: str) -> std.json.Value {
+pub fn strv(text: str) -> std.json.Value {
     .Str { value: text.clone() }
 }
 
-priv fn boolv(value: bool) -> std.json.Value {
+pub fn boolv(value: bool) -> std.json.Value {
     .Bool { value: value }
 }
 
-priv fn uintv(value: u64) -> std.json.Value {
+pub fn uintv(value: u64) -> std.json.Value {
     std.json.Value.from_u64(value)
 }
 
-priv fn ok_envelope(value: std.json.Value) -> str {
+pub fn ok_envelope(value: std.json.Value) -> str {
     let doc = obj()
     doc.push("ok", boolv(true))
     doc.push("data", value)
@@ -241,13 +241,13 @@ priv fn fail_envelope_details(code: str, message: str, details: std.json.Value) 
     std.json.encode(doc.finish())
 }
 
-priv fn cancelled_details() -> std.json.Value {
+pub fn cancelled_details() -> std.json.Value {
     let details = obj()
     details.push("cancelled", boolv(true))
     details.finish()
 }
 
-priv fn attempt_failure(
+pub fn attempt_failure(
     code: str,
     message: str,
     json_output: bool,
@@ -263,7 +263,7 @@ priv fn attempt_failure(
     1
 }
 
-priv fn parse_positive_id(raw: str) -> Option<u64> {
+pub fn parse_positive_id(raw: str) -> Option<u64> {
     let text = raw.trim()
     if text.is_empty() {
         return .None
@@ -372,7 +372,7 @@ priv fn args_request_json(args: Vec<str>, from: u64) -> bool {
     false
 }
 
-priv fn usage_failure(args: Vec<str>, from: u64, usage: str, path: str) -> u8 needs { std.sys.Stdio } {
+pub fn usage_failure(args: Vec<str>, from: u64, usage: str, path: str) -> u8 needs { std.sys.Stdio } {
     emit_err("Usage: $usage\nTry '$path --help' for help.\n\nError: $USAGE_MESSAGE")
     if args_request_json(args, from) {
         emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
@@ -3723,7 +3723,7 @@ priv fn parse_learner_page_body(
     .Ok(out.finish())
 }
 
-priv fn release_attempt_lock(fd: i32) needs { lh.native.Native } {
+pub fn release_attempt_lock(fd: i32) needs { lh.native.Native } {
     let _ = lh.native.Native.file_unlock(fd)
 }
 
@@ -4709,6 +4709,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if args.len() >= 3 && args[2] == "start" {
         return run_start(args, cfg)
+    }
+    if args.len() >= 3 && args[2] == "forget" {
+        return lh.attempt_forget.run_forget(args)
     }
     return usage_failure(
         args,

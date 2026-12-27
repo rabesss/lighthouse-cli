@@ -802,6 +802,43 @@ pub fn delete_authenticator() -> DeleteOutcome needs { lh.native.Native, std.sys
     .Ok(true)
 }
 
+pub fn delete_learner_cursor(
+    name: str,
+    origin: str,
+    max_size: u64,
+) -> DeleteOutcome needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let outcome = read_blob(name.clone(), "learner_attempt".clone(), origin, max_size)
+    match outcome {
+        .Ok(_) => (),
+        .Missing => return .Ok(false),
+        .Locked => return .Store,
+        .Corrupt => return .Store,
+        .Unsafe => return .Store,
+    }
+    let dir = config_dir()
+    if has_symlink_component(dir) {
+        return .Store
+    }
+    let path = "$dir/$name"
+    if has_symlink_component(path) {
+        return .Store
+    }
+    let existing = lstat_opt(path)
+    let st = match existing {
+        .Some(value) => value,
+        .None => return .Ok(false),
+    }
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return .Store
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Store,
+    }
+    .Ok(true)
+}
+
 pub enum DeleteOutcome {
     Ok(bool)
     Store
