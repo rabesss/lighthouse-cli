@@ -90,6 +90,18 @@ struct AssignmentEntryRec {
     filename: str
     path: str
     size_kb: f64
+    has_size: bool
+}
+
+struct AssignmentSyncOutcome {
+    ok: bool
+    message: str
+    entry: AssignmentEntryRec
+}
+
+struct AssignmentPathSnapshot {
+    key: str
+    encoded: str
 }
 
 struct AssignmentErrRec {
@@ -2033,7 +2045,13 @@ struct MultiCourseRun {
     planned: Vec<DlTopicPlan>
     downloaded: Vec<EntryRec>
     skipped: Vec<EntryRec>
+    updated: Vec<EntryRec>
+    orphaned: Vec<EntryRec>
     errors: Vec<ErrRec>
+    a_downloaded: Vec<AssignmentEntryRec>
+    a_skipped: Vec<AssignmentEntryRec>
+    a_updated: Vec<AssignmentEntryRec>
+    a_errors: Vec<AssignmentErrRec>
     manifest_total: u64
     empty: bool
     fatal: bool
@@ -2429,6 +2447,640 @@ priv fn assignment_selector_preflight(
     }
 }
 
+priv fn json_set_str_field(value: std.json.Value, field: str, new_value: std.json.Value) -> std.json.Value {
+    if !value.is_object() {
+        return value.clone()
+    }
+    let keys = match value.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => return value.clone(),
+    }
+    let values = match value.clone() {
+        .Object { values, .. } => values.clone(),
+        _ => return value.clone(),
+    }
+    let out = std.json.object()
+    let found = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys.get(i)
+        let val = values.get(i)
+        if key == field {
+            out.push(key.clone(), new_value.clone())
+            found = true
+        } else {
+            out.push(key.clone(), val.clone())
+        }
+        i += 1
+    }
+    if !found {
+        out.push(field, new_value)
+    }
+    out.finish()
+}
+
+priv fn assignment_folder_dir(course_root: str, safe_folder: str) -> TextResult needs { std.sys.Fs } {
+    let assignments_root = "${course_root}/Assignments"
+    let folder_dir = "${assignments_root}/${safe_folder}"
+    if has_symlink_between(assignments_root.clone(), course_root.clone()) {
+        return .Err("Assignments directory is a symlink or resolves outside the course root".clone())
+    }
+    if lstat_opt(assignments_root.clone()) is .Some(st) {
+        if !(st.kind is .Dir) {
+            return .Err("Assignments path is not a directory".clone())
+        }
+    }
+    if has_symlink_between(folder_dir.clone(), course_root.clone()) {
+        return .Err("Assignment folder is a symlink or escapes the course root".clone())
+    }
+    if lstat_opt(folder_dir.clone()) is .Some(st) {
+        if !(st.kind is .Dir) {
+            return .Err("Assignment folder path is not a directory".clone())
+        }
+    }
+    .Ok(folder_dir)
+}
+
+priv fn assignment_size_field(value: std.json.Value) -> Option<u64> {
+    let encoded = std.json.encode(value.clone())
+    if encoded.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < encoded.len() {
+        let c = encoded.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let parsed = std.num.parse_u64(encoded) ?? return .None
+    .Some(parsed)
+}
+
+priv fn attachment_expected_size(att: std.json.Value) -> Option<u64> {
+    if att.get_view("Size") is .Some(value) {
+        return assignment_size_field(value.to_owned())
+    }
+    .Some(0)
+}
+
+priv fn assignment_path_owners(course_root: str, manifest: Manifest) -> Vec<PathOwner> needs { std.sys.Fs } {
+    let owners = Vec.new<PathOwner>()
+    for entry in manifest.entries.clone() {
+        if !entry.key.starts_with("assignment_") || !entry.value.is_object() {
+            continue
+        }
+        let prior = manifest_attachment_path(course_root.clone(), entry.value.clone(), .None) ?? continue
+        let replaced = false
+        let i: u64 = 0
+        while i < owners.len() {
+            let current = owners.get(i) ?? break
+            if current.path == prior {
+                if current.topic_id != entry.key {
+                    owners.set(i, PathOwner { path: prior.clone(), topic_id: "".clone() }) ?? ()
+                }
+                replaced = true
+                break
+            }
+            i += 1
+        }
+        if !replaced {
+            owners.push(PathOwner { path: prior.clone(), topic_id: entry.key.clone() })
+        }
+    }
+    owners
+}
+
+priv fn assignment_claim_entry(
+    course_root: str,
+    manifest: Manifest,
+    folder_dir: str,
+    att_key: str,
+    owners: Vec<PathOwner>,
+    mut claimed_paths: Vec<str>,
+) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let entry = mget(manifest, att_key.clone()) ?? return .None
+    if !entry.is_object() {
+        return .None
+    }
+    let prior_path = manifest_attachment_path(course_root, entry.clone(), .Some(folder_dir.clone())) ?? return .None
+    let owner_opt = path_owner_get(owners, prior_path.clone())
+    let allowed = match owner_opt {
+        .Some(owner_key) => {
+            if owner_key == att_key {
+                true
+            } else if owner_key.is_empty() {
+                !claimed_paths.contains(prior_path.clone())
+            } else {
+                false
+            }
+        },
+        .None => !claimed_paths.contains(prior_path.clone()),
+    }
+    if !allowed {
+        return .None
+    }
+    if !claimed_paths.contains(prior_path.clone()) {
+        claimed_paths.push(prior_path)
+    }
+    .Some(entry)
+}
+
+priv fn assignment_matching_local(
+    course_root: str,
+    folder_dir: str,
+    existing: std.json.Value,
+    expected_size: Option<u64>,
+) -> Option<str> needs { std.sys.Fs, lh.native.Native } {
+    if !existing.is_object() {
+        return .None
+    }
+    let filename = get_entry_str(existing.clone(), "filename") ?? return .None
+    if !safe_manifest_component(filename.clone()) {
+        return .None
+    }
+    let entry_size = entry_size_u64(existing.clone()) ?? return .None
+    let expected = match expected_size {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if entry_size != expected {
+        return .None
+    }
+    let expected_sha = normalize_sha(get_entry_str(existing.clone(), "sha256") ?? "".clone())
+    if expected_sha.is_empty() {
+        return .None
+    }
+    let candidate = manifest_attachment_path(course_root, existing.clone(), .Some(folder_dir.clone())) ?? return .None
+    let base = std.path.file_name(candidate.clone()) ?? return .None
+    if base != filename {
+        return .None
+    }
+    let st = lstat_opt(candidate.clone()) ?? return .None
+    if !(st.kind is .File) || st.len != entry_size {
+        return .None
+    }
+    if !file_sha_matches(candidate.clone(), entry_size, expected_sha) {
+        return .None
+    }
+    .Some(candidate)
+}
+
+priv fn assignment_write_entry(
+    course_root: str,
+    folder_dir: Option<str>,
+    entry: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if !entry.is_object() {
+        return .None
+    }
+    if entry.get_view("path") is .Some(value) {
+        if value.as_str() is .Some(text) {
+            if !text.is_empty() {
+                return .Some(entry.clone())
+            }
+        } else {
+            return .Some(entry.clone())
+        }
+    }
+    let parent = match folder_dir {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    let candidate = manifest_attachment_path(course_root, entry.clone(), .Some(parent)) ?? return .None
+    if lstat_opt(candidate) is .Some(_) {
+        return .None
+    }
+    .Some(entry.clone())
+}
+
+priv fn assignment_reserved_disambiguate(
+    dir: str,
+    filename: str,
+    reserved: Vec<str>,
+) -> str needs { std.sys.Fs } {
+    let dot = std.text.rfind(filename.clone(), ".") ?? filename.len()
+    let stem = if dot > 0 && dot < filename.len() {
+        filename[..dot].clone()
+    } else {
+        filename.clone()
+    }
+    let suffix = if dot > 0 && dot < filename.len() {
+        filename[dot..].clone()
+    } else {
+        "".clone()
+    }
+    let counter: u64 = 0
+    while true {
+        let candidate_name = if counter == 0 {
+            filename.clone()
+        } else {
+            "${stem}_${counter}${suffix}"
+        }
+        let candidate = std.path.normalize("${dir}/${candidate_name}")
+        if lstat_opt(candidate.clone()) is .None && !reserved.contains(candidate) {
+            return candidate_name
+        }
+        counter += 1
+    }
+    filename.clone()
+}
+
+priv fn assignment_paths_snapshot(manifest: Manifest) -> Vec<AssignmentPathSnapshot> {
+    let snapshot = Vec.new<AssignmentPathSnapshot>()
+    for entry in manifest.entries {
+        if !entry.key.starts_with("assignment_") || !entry.value.is_object() {
+            continue
+        }
+        let encoded = if entry.value.get_view("path") is .Some(path_value) {
+            std.json.encode(path_value.to_owned())
+        } else {
+            "null".clone()
+        }
+        snapshot.push(AssignmentPathSnapshot {
+            key: entry.key.clone(),
+            encoded: encoded,
+        })
+    }
+    snapshot
+}
+
+priv fn assignment_paths_equal(a: Vec<AssignmentPathSnapshot>, b: Vec<AssignmentPathSnapshot>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for item in a {
+        let found = false
+        for other in b.clone() {
+            if item.key == other.key && item.encoded == other.encoded {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+priv fn assignment_sync_fail(fid: u64, aid: u64, message: str) -> AssignmentSyncOutcome {
+    AssignmentSyncOutcome {
+        ok: false,
+        message: message.clone(),
+        entry: AssignmentEntryRec {
+            file_id: aid,
+            folder_id: fid,
+            filename: "".clone(),
+            path: "".clone(),
+            size_kb: 0.0,
+            has_size: false,
+        },
+    }
+}
+
+priv fn sync_download_assignment(
+    mut api: lh.api.Api,
+    course_id: u64,
+    course_root: str,
+    safe_folder: str,
+    fid: u64,
+    aid: u64,
+    att_key: str,
+    existing_entry: Option<std.json.Value>,
+    mut claimed_paths: Vec<str>,
+    mut manifest: Manifest,
+) -> AssignmentSyncOutcome needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let folder_dir = match assignment_folder_dir(course_root.clone(), safe_folder) {
+        .Ok(v) => v,
+        .Err(msg) => return assignment_sync_fail(fid, aid, msg),
+    }
+    let att_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${fid}/attachments/${aid}"
+    let raw = match lh.api.get_raw(mut api, att_path, raw_size_limit()) {
+        .Ok(value) => value,
+        .Err(msg) => return assignment_sync_fail(fid, aid, msg),
+    }
+    let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
+    let raw_name = attachment_disposition_filename(disp, aid)
+    let sanitized_name = lh.display.safe_attachment_filename(raw_name, aid, true)
+    if !make_dir_ok(folder_dir.clone()) {
+        return assignment_sync_fail(fid, aid, "Command failed.".clone())
+    }
+    let existing_path: Option<str> = match existing_entry {
+        .Some(value) => manifest_attachment_path(course_root.clone(), value, .Some(folder_dir.clone())),
+        .None => .None,
+    }
+    let chosen_path = ""
+    let chosen_name = ""
+    if existing_path is .Some(path_value) {
+        chosen_path = path_value.clone()
+        chosen_name = std.path.file_name(path_value) ?? return assignment_sync_fail(fid, aid, "Command failed.".clone())
+    } else {
+        let picked = assignment_reserved_disambiguate(folder_dir.clone(), sanitized_name, claimed_paths.clone())
+        chosen_name = picked.clone()
+        let full = std.path.normalize("${folder_dir}/${picked}")
+        claimed_paths.push(full.clone())
+        chosen_path = full
+    }
+    if relative_under(course_root.clone(), chosen_path.clone()) is .None ||
+       has_symlink_between(chosen_path.clone(), course_root.clone()) ||
+       (lstat_opt(chosen_path.clone()) is .Some(st) && st.kind is .Symlink) {
+        return assignment_sync_fail(
+            fid,
+            aid,
+            "Assignment attachment path is symlinked or escapes the course root".clone(),
+        )
+    }
+    let resolved_root = match resolve_path(course_root.clone()) {
+        .Some(v) => v,
+        .None => return assignment_sync_fail(fid, aid, "Unable to validate assignment attachment path".clone()),
+    }
+    let resolved_file = match resolve_path(chosen_path.clone()) {
+        .Some(v) => v,
+        .None => return assignment_sync_fail(fid, aid, "Unable to validate assignment attachment path".clone()),
+    }
+    if relative_under(resolved_root, resolved_file) is .None {
+        return assignment_sync_fail(
+            fid,
+            aid,
+            "Assignment attachment path is symlinked or escapes the course root".clone(),
+        )
+    }
+    if !atomic_write_file(chosen_path.clone(), raw.body.clone()) {
+        return assignment_sync_fail(fid, aid, "Command failed.".clone())
+    }
+    let rel_path = match relative_under(course_root.clone(), chosen_path.clone()) {
+        .Some(v) => v,
+        .None => return assignment_sync_fail(fid, aid, "Command failed.".clone()),
+    }
+    if !manifest_add_assignment(
+        mut manifest,
+        att_key,
+        raw.body.clone(),
+        chosen_name.clone(),
+        rel_path.clone(),
+    ) {
+        return assignment_sync_fail(fid, aid, "Command failed.".clone())
+    }
+    let kb = std.f64.round_ties_even((raw.body.len().to_f64() / 1024.0) * 10.0) / 10.0
+    AssignmentSyncOutcome {
+        ok: true,
+        message: "".clone(),
+        entry: AssignmentEntryRec {
+            file_id: aid,
+            folder_id: fid,
+            filename: chosen_name,
+            path: rel_path,
+            size_kb: kb,
+            has_size: true,
+        },
+    }
+}
+
+priv fn sync_assignments_for_course(
+    mut api: lh.api.Api,
+    course_id: u64,
+    dest: str,
+    mut manifest: Manifest,
+    mut downloaded: Vec<AssignmentEntryRec>,
+    mut skipped: Vec<AssignmentEntryRec>,
+    mut updated: Vec<AssignmentEntryRec>,
+    mut errors: Vec<AssignmentErrRec>,
+) needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let folders_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/"
+    let folders = match lh.api.get_paged(mut api, folders_path, "Objects") {
+        .Ok(value) => value,
+        .Err(msg) => {
+            errors.push(AssignmentErrRec {
+                message: msg.clone(),
+                error_type: "assignment_list".clone(),
+                folder_id: .None,
+                file_id: .None,
+            })
+            return
+        },
+    }
+    let course_root = match course_boundary(dest) {
+        .Ok(value) => value,
+        .Err(msg) => {
+            errors.push(AssignmentErrRec {
+                message: msg.clone(),
+                error_type: "".clone(),
+                folder_id: .None,
+                file_id: .None,
+            })
+            return
+        },
+    }
+    let owners = assignment_path_owners(course_root.clone(), manifest.clone())
+    let claimed_paths = Vec.new<str>()
+    let seen = Vec.new<u64>()
+    for folder in folders {
+        if !folder.is_object() {
+            errors.push(AssignmentErrRec {
+                message: "Assignment folders have an invalid response shape.".clone(),
+                error_type: "assignment_list".clone(),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let folder_id_opt: Option<u64> = if folder.get_view("Id") is .Some(value) {
+            assignment_strict_id(value.to_owned())
+        } else {
+            .None
+        }
+        let fid = match folder_id_opt {
+            .Some(value) => value,
+            .None => {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment record has an invalid identifier.".clone(),
+                    error_type: "assignment_data".clone(),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        if seen.contains(fid) {
+            continue
+        }
+        let view = assignment_folder_view(mut api, course_id, fid, folder.clone())
+        if !view.ok {
+            errors.push(AssignmentErrRec {
+                message: view.error_message.clone(),
+                error_type: view.error_type.clone(),
+                folder_id: .Some(fid),
+                file_id: .None,
+            })
+            continue
+        }
+        if !view.attachments.is_array() {
+            errors.push(AssignmentErrRec {
+                message: "Assignment attachments have an invalid response shape.".clone(),
+                error_type: "assignment_data".clone(),
+                folder_id: .Some(fid),
+                file_id: .None,
+            })
+            continue
+        }
+        seen.push(fid)
+        let safe_folder = lh.display.safe_assignment_folder_name(view.name.clone(), fid, true)
+        let folder_dir_opt: Option<str> = match assignment_folder_dir(course_root.clone(), safe_folder.clone()) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        let attachments = view.attachments.clone()
+        let ai: u64 = 0
+        while ai < attachments.len() {
+            let att = attachments.at(ai) ?? break
+            ai += 1
+            if !att.is_object() {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment attachments have an invalid response shape.".clone(),
+                    error_type: "assignment_data".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .None,
+                })
+                continue
+            }
+            let att_id_opt: Option<u64> = if att.get_view("Id") is .Some(value) {
+                assignment_strict_id(value.to_owned())
+            } else {
+                .None
+            }
+            let aid = match att_id_opt {
+                .Some(value) => value,
+                .None => {
+                    errors.push(AssignmentErrRec {
+                        message: "Assignment record has an invalid identifier.".clone(),
+                        error_type: "assignment_data".clone(),
+                        folder_id: .Some(fid),
+                        file_id: .None,
+                    })
+                    continue
+                },
+            }
+            let is_file = true
+            if att.get_view("Type") is .Some(value) {
+                if value.as_str() is .Some(type_text) {
+                    if type_text != "File" {
+                        is_file = false
+                    }
+                } else {
+                    is_file = false
+                }
+            }
+            if !is_file {
+                continue
+            }
+            let att_key = "assignment_${fid}_${aid}"
+            let manifest_entry_opt = mget(manifest.clone(), att_key.clone())
+            let existing: Option<std.json.Value> = if folder_dir_opt is .Some(dir) {
+                assignment_claim_entry(
+                    course_root.clone(),
+                    manifest.clone(),
+                    dir.clone(),
+                    att_key.clone(),
+                    owners.clone(),
+                    mut claimed_paths,
+                )
+            } else {
+                .None
+            }
+            let matched: Option<str> = if existing is .Some(existing_val) {
+                if folder_dir_opt is .Some(dir) {
+                    assignment_matching_local(
+                        course_root.clone(),
+                        dir.clone(),
+                        existing_val.clone(),
+                        attachment_expected_size(att.clone()),
+                    )
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if matched is .Some(matched_path) {
+                if relative_under(course_root.clone(), matched_path.clone()) is .Some(rel) {
+                    let matched_name = std.path.file_name(matched_path.clone()) ?? "".clone()
+                    if existing is .Some(existing_val) {
+                        let updated_entry = json_set_str_field(
+                            existing_val.clone(),
+                            "path",
+                            jstr(rel.clone()),
+                        )
+                        mset(mut manifest, att_key.clone(), updated_entry)
+                    }
+                    skipped.push(AssignmentEntryRec {
+                        file_id: aid,
+                        folder_id: fid,
+                        filename: matched_name,
+                        path: rel,
+                        size_kb: 0.0,
+                        has_size: false,
+                    })
+                    continue
+                }
+            }
+            let write_entry: Option<std.json.Value> = if existing is .Some(existing_val) {
+                assignment_write_entry(
+                    course_root.clone(),
+                    folder_dir_opt.clone(),
+                    existing_val.clone(),
+                )
+            } else {
+                .None
+            }
+            let outcome = sync_download_assignment(
+                mut api,
+                course_id,
+                course_root.clone(),
+                safe_folder.clone(),
+                fid,
+                aid,
+                att_key.clone(),
+                write_entry.clone(),
+                mut claimed_paths,
+                mut manifest,
+            )
+            if outcome.ok {
+                let is_update = if manifest_entry_opt is .Some(entry_val) {
+                    entry_val.is_object()
+                } else {
+                    false
+                }
+                if is_update {
+                    updated.push(outcome.entry.clone())
+                } else {
+                    downloaded.push(outcome.entry.clone())
+                }
+            } else {
+                errors.push(AssignmentErrRec {
+                    message: outcome.message.clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+            }
+        }
+    }
+}
+
 priv fn download_assignments_for_course(
     mut api: lh.api.Api,
     course_id: u64,
@@ -2685,6 +3337,7 @@ priv fn download_assignments_for_course(
                 filename: chosen.clone(),
                 path: rel_path.clone(),
                 size_kb: kb,
+                has_size: true,
             })
         }
     }
@@ -2706,7 +3359,9 @@ priv fn assignment_entry_values(entries: Vec<AssignmentEntryRec>) -> Vec<std.jso
         o.push("folder_id", jint(entry.folder_id))
         o.push("filename", jstr(entry.filename.clone()))
         o.push("path", jstr(entry.path.clone()))
-        o.push("size_kb", std.json.Value.from_f64(entry.size_kb))
+        if entry.has_size {
+            o.push("size_kb", std.json.Value.from_f64(entry.size_kb))
+        }
         values.push(o.finish())
     }
     values
@@ -3186,6 +3841,7 @@ priv fn run_multi_course(
     force: bool,
     types: str,
     is_sync: bool,
+    include_assignments: bool,
 ) -> MultiCourseRun needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -3205,6 +3861,12 @@ priv fn run_multi_course(
                 topic_count: 0,
                 planned: Vec.new<DlTopicPlan>(),
                 downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+                updated: Vec.new<EntryRec>(),
+                orphaned: Vec.new<EntryRec>(),
+                a_downloaded: Vec.new<AssignmentEntryRec>(),
+                a_skipped: Vec.new<AssignmentEntryRec>(),
+                a_updated: Vec.new<AssignmentEntryRec>(),
+                a_errors: Vec.new<AssignmentErrRec>(),
                 errors: Vec.new<ErrRec>(),
                 manifest_total: 0,
                 empty: false,
@@ -3222,6 +3884,12 @@ priv fn run_multi_course(
             topic_count: 0,
             planned: Vec.new<DlTopicPlan>(),
             downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+            updated: Vec.new<EntryRec>(),
+            orphaned: Vec.new<EntryRec>(),
+            a_downloaded: Vec.new<AssignmentEntryRec>(),
+            a_skipped: Vec.new<AssignmentEntryRec>(),
+            a_updated: Vec.new<AssignmentEntryRec>(),
+            a_errors: Vec.new<AssignmentErrRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: false,
@@ -3240,6 +3908,12 @@ priv fn run_multi_course(
                 topic_count: 0,
                 planned: Vec.new<DlTopicPlan>(),
                 downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+                updated: Vec.new<EntryRec>(),
+                orphaned: Vec.new<EntryRec>(),
+                a_downloaded: Vec.new<AssignmentEntryRec>(),
+                a_skipped: Vec.new<AssignmentEntryRec>(),
+                a_updated: Vec.new<AssignmentEntryRec>(),
+                a_errors: Vec.new<AssignmentErrRec>(),
                 errors: Vec.new<ErrRec>(),
                 manifest_total: 0,
                 empty: false,
@@ -3257,6 +3931,12 @@ priv fn run_multi_course(
             topic_count: 0,
             planned: Vec.new<DlTopicPlan>(),
             downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+            updated: Vec.new<EntryRec>(),
+            orphaned: Vec.new<EntryRec>(),
+            a_downloaded: Vec.new<AssignmentEntryRec>(),
+            a_skipped: Vec.new<AssignmentEntryRec>(),
+            a_updated: Vec.new<AssignmentEntryRec>(),
+            a_errors: Vec.new<AssignmentErrRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: false,
@@ -3306,6 +3986,12 @@ priv fn run_multi_course(
             topic_count: plans.len(),
             planned: Vec.new<DlTopicPlan>(),
             downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+            updated: Vec.new<EntryRec>(),
+            orphaned: Vec.new<EntryRec>(),
+            a_downloaded: Vec.new<AssignmentEntryRec>(),
+            a_skipped: Vec.new<AssignmentEntryRec>(),
+            a_updated: Vec.new<AssignmentEntryRec>(),
+            a_errors: Vec.new<AssignmentErrRec>(),
             errors: errs,
             manifest_total: 0,
             empty: false,
@@ -3322,6 +4008,12 @@ priv fn run_multi_course(
             topic_count: plans.len(),
             planned: plans.clone(),
             downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+            updated: Vec.new<EntryRec>(),
+            orphaned: Vec.new<EntryRec>(),
+            a_downloaded: Vec.new<AssignmentEntryRec>(),
+            a_skipped: Vec.new<AssignmentEntryRec>(),
+            a_updated: Vec.new<AssignmentEntryRec>(),
+            a_errors: Vec.new<AssignmentErrRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: false,
@@ -3329,7 +4021,7 @@ priv fn run_multi_course(
             fatal_message: "".clone(),
         }
     }
-    if plans.len() == 0 {
+    if plans.len() == 0 && !(is_sync && include_assignments) {
         if force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
             let fresh = Manifest { entries: Vec.new<MEntry>() }
             if !save_manifest(fresh, manifest_path.clone()) {
@@ -3349,6 +4041,12 @@ priv fn run_multi_course(
                     topic_count: 0,
                     planned: Vec.new<DlTopicPlan>(),
                     downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+                    updated: Vec.new<EntryRec>(),
+                    orphaned: Vec.new<EntryRec>(),
+                    a_downloaded: Vec.new<AssignmentEntryRec>(),
+                    a_skipped: Vec.new<AssignmentEntryRec>(),
+                    a_updated: Vec.new<AssignmentEntryRec>(),
+                    a_errors: Vec.new<AssignmentErrRec>(),
                     errors: errs,
                     manifest_total: 0,
                     empty: true,
@@ -3365,6 +4063,12 @@ priv fn run_multi_course(
             topic_count: 0,
             planned: Vec.new<DlTopicPlan>(),
             downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+            updated: Vec.new<EntryRec>(),
+            orphaned: Vec.new<EntryRec>(),
+            a_downloaded: Vec.new<AssignmentEntryRec>(),
+            a_skipped: Vec.new<AssignmentEntryRec>(),
+            a_updated: Vec.new<AssignmentEntryRec>(),
+            a_errors: Vec.new<AssignmentErrRec>(),
             errors: Vec.new<ErrRec>(),
             manifest_total: 0,
             empty: true,
@@ -3394,6 +4098,12 @@ priv fn run_multi_course(
                     topic_count: plans.len(),
                     planned: Vec.new<DlTopicPlan>(),
                     downloaded: Vec.new<EntryRec>(), skipped: Vec.new<EntryRec>(),
+                    updated: Vec.new<EntryRec>(),
+                    orphaned: Vec.new<EntryRec>(),
+                    a_downloaded: Vec.new<AssignmentEntryRec>(),
+                    a_skipped: Vec.new<AssignmentEntryRec>(),
+                    a_updated: Vec.new<AssignmentEntryRec>(),
+                    a_errors: Vec.new<AssignmentErrRec>(),
                     errors: errs,
                     manifest_total: 0,
                     empty: false,
@@ -3419,6 +4129,7 @@ priv fn run_multi_course(
     )
     let downloaded = Vec.new<EntryRec>()
     let skipped = Vec.new<EntryRec>()
+    let updated = Vec.new<EntryRec>()
     let errors = Vec.new<ErrRec>()
     let total = plans.len()
     let index: u64 = 0
@@ -3438,6 +4149,11 @@ priv fn run_multi_course(
                 },
                 .None => (),
             }
+        }
+        let had_existing = if is_sync {
+            mget(manifest.clone(), "${tid}") is .Some(_)
+        } else {
+            false
         }
         let warnings = Vec.new<str>()
         let dir_result = topic_directory(dest.clone(), planned_rel.clone(), mut warnings, true)
@@ -3602,16 +4318,43 @@ priv fn run_multi_course(
         } else {
             "${dir_rel}/${chosen_name}"
         }
-        downloaded.push(EntryRec {
+        let record = EntryRec {
             topic_id: "${tid}",
             filename: chosen_name.clone(),
             path: final_rel.clone(),
             size: content.len(),
             sha256: digest,
             kind: "file".clone(),
-        })
+        }
+        if is_sync && had_existing {
+            updated.push(record.clone())
+        } else {
+            downloaded.push(record.clone())
+        }
     }
-    if downloaded.len() > 0 {
+    let a_downloaded = Vec.new<AssignmentEntryRec>()
+    let a_skipped = Vec.new<AssignmentEntryRec>()
+    let a_updated = Vec.new<AssignmentEntryRec>()
+    let a_errors = Vec.new<AssignmentErrRec>()
+    let assignment_paths_before = assignment_paths_snapshot(manifest.clone())
+    if is_sync && include_assignments {
+        sync_assignments_for_course(
+            mut api,
+            course_id,
+            dest.clone(),
+            mut manifest,
+            mut a_downloaded,
+            mut a_skipped,
+            mut a_updated,
+            mut a_errors,
+        )
+    }
+    let assignment_paths_changed = !assignment_paths_equal(
+        assignment_paths_before,
+        assignment_paths_snapshot(manifest.clone()),
+    )
+    if downloaded.len() > 0 || updated.len() > 0 || a_downloaded.len() > 0 ||
+       a_updated.len() > 0 || assignment_paths_changed {
         if !save_manifest(manifest.clone(), manifest_path.clone()) {
             errors.push(ErrRec {
                 message: "Command failed.".clone(),
@@ -3622,6 +4365,17 @@ priv fn run_multi_course(
             })
         }
     }
+    let orphaned = if is_sync {
+        sync_orphan_entries_filtered(
+            manifest.clone(),
+            all_plans.clone(),
+            a_downloaded.clone(),
+            a_skipped.clone(),
+            a_updated.clone(),
+        )
+    } else {
+        Vec.new<EntryRec>()
+    }
     MultiCourseRun {
         org_id: course_id,
         course_name: course_name.clone(),
@@ -3631,7 +4385,13 @@ priv fn run_multi_course(
         planned: Vec.new<DlTopicPlan>(),
         downloaded: downloaded.clone(),
         skipped: skipped.clone(),
+        updated: updated.clone(),
+        orphaned: orphaned.clone(),
         errors: errors.clone(),
+        a_downloaded: a_downloaded.clone(),
+        a_skipped: a_skipped.clone(),
+        a_updated: a_updated.clone(),
+        a_errors: a_errors.clone(),
         manifest_total: manifest.entries.len(),
         empty: false,
         fatal: false,
@@ -3755,6 +4515,32 @@ priv fn sync_orphan_entries(manifest: Manifest, all_plans: Vec<DlTopicPlan>) -> 
     remaining
 }
 
+priv fn sync_orphan_entries_filtered(
+    manifest: Manifest,
+    all_plans: Vec<DlTopicPlan>,
+    a_downloaded: Vec<AssignmentEntryRec>,
+    a_skipped: Vec<AssignmentEntryRec>,
+    a_updated: Vec<AssignmentEntryRec>,
+) -> Vec<EntryRec> {
+    let live_keys = Vec.new<str>()
+    for entry in a_downloaded {
+        live_keys.push("assignment_${entry.folder_id}_${entry.file_id}")
+    }
+    for entry in a_skipped {
+        live_keys.push("assignment_${entry.folder_id}_${entry.file_id}")
+    }
+    for entry in a_updated {
+        live_keys.push("assignment_${entry.folder_id}_${entry.file_id}")
+    }
+    let remaining = Vec.new<EntryRec>()
+    for item in sync_orphan_entries(manifest, all_plans) {
+        if !live_keys.contains(item.topic_id.clone()) {
+            remaining.push(item.clone())
+        }
+    }
+    remaining
+}
+
 priv fn sync_entry_values(entries: Vec<EntryRec>) -> Vec<std.json.Value> {
     let values = Vec.new<std.json.Value>()
     for entry in entries {
@@ -3802,6 +4588,11 @@ priv fn sync_success_json(
     updated: Vec<EntryRec>,
     orphaned: Vec<EntryRec>,
     errors: Vec<ErrRec>,
+    include_assignments: bool,
+    a_downloaded: Vec<AssignmentEntryRec>,
+    a_skipped: Vec<AssignmentEntryRec>,
+    a_updated: Vec<AssignmentEntryRec>,
+    a_errors: Vec<AssignmentErrRec>,
 ) -> str {
     let data = std.json.object()
     data.push("course_id", jint(course_id))
@@ -3812,6 +4603,12 @@ priv fn sync_success_json(
     data.push("updated", jlist(sync_entry_values(updated)))
     data.push("orphaned", jlist(sync_orphan_values(orphaned)))
     data.push("errors", jlist(sync_error_values(errors)))
+    if include_assignments {
+        data.push("assignments_downloaded", jlist(assignment_entry_values(a_downloaded)))
+        data.push("assignments_skipped", jlist(assignment_entry_values(a_skipped)))
+        data.push("assignments_updated", jlist(assignment_entry_values(a_updated)))
+        data.push("assignment_errors", jlist(assignment_error_values(a_errors)))
+    }
     ok_envelope(std.json.encode(data.finish()))
 }
 
@@ -3894,6 +4691,9 @@ priv fn tracked_entries(run: MultiCourseRun) -> Vec<EntryRec> {
     for entry in run.downloaded.clone() {
         entries.push(entry.clone())
     }
+    for entry in run.updated.clone() {
+        entries.push(entry.clone())
+    }
     entries
 }
 
@@ -3949,18 +4749,26 @@ priv fn multi_course_json(run: MultiCourseRun, sem_name: str, root: str, dry_run
         skipped.push(pipeline_entry_value(entry))
     }
     course.push("skipped", jlist(skipped))
-    course.push("updated", jlist(Vec.new<std.json.Value>()))
+    let updated = Vec.new<std.json.Value>()
+    for entry in run.updated.clone() {
+        updated.push(pipeline_entry_value(entry))
+    }
+    course.push("updated", jlist(updated))
     if is_sync {
-        course.push("orphaned", jlist(Vec.new<std.json.Value>()))
+        let orphaned = Vec.new<std.json.Value>()
+        for entry in run.orphaned.clone() {
+            orphaned.push(pipeline_entry_value(entry))
+        }
+        course.push("orphaned", jlist(orphaned))
     }
     course.push("duplicates", jlist(duplicate_values(tracked_entries(run.clone()))))
     course.push("errors", jlist(safe_error_values(run.errors.clone())))
-    course.push("assignments_downloaded", jlist(Vec.new<std.json.Value>()))
+    course.push("assignments_downloaded", jlist(assignment_entry_values(run.a_downloaded.clone())))
     if is_sync {
-        course.push("assignments_skipped", jlist(Vec.new<std.json.Value>()))
-        course.push("assignments_updated", jlist(Vec.new<std.json.Value>()))
+        course.push("assignments_skipped", jlist(assignment_entry_values(run.a_skipped.clone())))
+        course.push("assignments_updated", jlist(assignment_entry_values(run.a_updated.clone())))
     }
-    course.push("assignment_errors", jlist(Vec.new<std.json.Value>()))
+    course.push("assignment_errors", jlist(assignment_error_values(run.a_errors.clone())))
     course.finish()
 }
 
@@ -3969,7 +4777,7 @@ priv fn render_multi_human(run: MultiCourseRun, dry_run: bool, include_assignmen
         emit_err("Error: ${user_error(run.fatal_message.clone())}")
         return true
     }
-    let failed = run.errors.len() > 0
+    let failed = run.errors.len() > 0 || run.a_errors.len() > 0
     if dry_run {
         emit_out("Would download ${run.topic_count} files to ${run.dest}/\n\n")
         let lines = ""
@@ -3991,7 +4799,16 @@ priv fn render_multi_human(run: MultiCourseRun, dry_run: bool, include_assignmen
     }
     if is_sync {
         let parts = "Synced ${run.course_name.clone()}: ${run.downloaded.len()} new"
-        parts = "${parts}, 0 updated, ${run.skipped.len()} skipped, 0 orphaned, ${run.errors.len()} errors"
+        if run.a_downloaded.len() > 0 {
+            parts = "${parts}, ${run.a_downloaded.len()} assignment new"
+        }
+        if run.a_updated.len() > 0 {
+            parts = "${parts}, ${run.a_updated.len()} assignment updated"
+        }
+        parts = "${parts}, ${run.updated.len()} updated, ${run.skipped.len()} skipped, ${run.orphaned.len()} orphaned, ${run.errors.len()} errors"
+        if run.a_errors.len() > 0 {
+            parts = "${parts}, ${run.a_errors.len()} assignment errors"
+        }
         emit_out("${parts}\n")
         return failed
     }
@@ -4144,8 +4961,11 @@ priv fn run_multi_scope(
     let failed = false
     let count_downloaded: u64 = 0
     let count_skipped: u64 = 0
+    let count_updated: u64 = 0
     let count_errors: u64 = 0
     let count_duplicates: u64 = 0
+    let count_a_downloaded: u64 = 0
+    let count_a_errors: u64 = 0
     for cid in combined.clone() {
         let cname = course_name_for(courses.clone(), cid)
         let run = run_multi_course(
@@ -4157,6 +4977,7 @@ priv fn run_multi_scope(
             force,
             types.clone(),
             is_sync,
+            include_assignments,
         )
         if run.fatal {
             count_errors += 1
@@ -4167,9 +4988,12 @@ priv fn run_multi_scope(
         } else {
             count_downloaded += run.downloaded.len()
             count_skipped += run.skipped.len()
+            count_updated += run.updated.len()
             count_errors += run.errors.len()
             count_duplicates += duplicate_count(tracked_entries(run.clone()))
-            if run.errors.len() > 0 {
+            count_a_downloaded += run.a_downloaded.len()
+            count_a_errors += run.a_errors.len()
+            if run.errors.len() > 0 || run.a_errors.len() > 0 {
                 failed = true
             }
         }
@@ -4197,11 +5021,11 @@ priv fn run_multi_scope(
         summary.push("courses_checked", jint(combined.len()))
         summary.push("downloaded", jint(count_downloaded))
         summary.push("skipped", jint(count_skipped))
-        summary.push("updated", jint(0))
+        summary.push("updated", jint(count_updated))
         summary.push("duplicates", jint(count_duplicates))
         summary.push("errors", jint(count_errors))
-        summary.push("assignments_downloaded", jint(0))
-        summary.push("assignment_errors", jint(0))
+        summary.push("assignments_downloaded", jint(count_a_downloaded))
+        summary.push("assignment_errors", jint(count_a_errors))
         let env = std.json.object()
         let sem_obj = std.json.object()
         sem_obj.push("id", jint(semester.id))
@@ -4885,7 +5709,11 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             let empty_skipped = Vec.new<EntryRec>()
             let empty_updated = Vec.new<EntryRec>()
             if is_sync {
-                emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), empty_dl, empty_skipped, empty_updated, empty_orphaned.clone(), empty_err.clone())}\n")
+                let empty_a_dl = Vec.new<AssignmentEntryRec>()
+                let empty_a_skipped = Vec.new<AssignmentEntryRec>()
+                let empty_a_updated = Vec.new<AssignmentEntryRec>()
+                let empty_a_err = Vec.new<AssignmentErrRec>()
+                emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), empty_dl, empty_skipped, empty_updated, empty_orphaned.clone(), empty_err.clone(), false, empty_a_dl, empty_a_skipped, empty_a_updated, empty_a_err)}\n")
             } else {
                 let empty_a_dl = Vec.new<AssignmentEntryRec>()
                 let empty_a_err = Vec.new<AssignmentErrRec>()
@@ -5133,23 +5961,44 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
     }
     let a_downloaded = Vec.new<AssignmentEntryRec>()
+    let a_skipped = Vec.new<AssignmentEntryRec>()
+    let a_updated = Vec.new<AssignmentEntryRec>()
     let a_errors = Vec.new<AssignmentErrRec>()
+    let assignment_paths_before = assignment_paths_snapshot(manifest.clone())
     if run_assignments {
-        let selected_id_for_phase = if selected_assignment { assignment_id } else { 0 }
-        download_assignments_for_course(
-            mut api,
-            course_id,
-            dest.clone(),
-            mut manifest,
-            mut a_downloaded,
-            mut a_errors,
-            selected_id_for_phase,
-            selected_assignment,
-            preflight_folders.clone(),
-            has_preflight_folders,
-        )
+        if is_sync {
+            sync_assignments_for_course(
+                mut api,
+                course_id,
+                dest.clone(),
+                mut manifest,
+                mut a_downloaded,
+                mut a_skipped,
+                mut a_updated,
+                mut a_errors,
+            )
+        } else {
+            let selected_id_for_phase = if selected_assignment { assignment_id } else { 0 }
+            download_assignments_for_course(
+                mut api,
+                course_id,
+                dest.clone(),
+                mut manifest,
+                mut a_downloaded,
+                mut a_errors,
+                selected_id_for_phase,
+                selected_assignment,
+                preflight_folders.clone(),
+                has_preflight_folders,
+            )
+        }
     }
-    if downloaded.len() > 0 || updated.len() > 0 || a_downloaded.len() > 0 {
+    let assignment_paths_changed = !assignment_paths_equal(
+        assignment_paths_before,
+        assignment_paths_snapshot(manifest.clone()),
+    )
+    if downloaded.len() > 0 || updated.len() > 0 || a_downloaded.len() > 0 ||
+       a_updated.len() > 0 || assignment_paths_changed {
         if !save_manifest(manifest.clone(), manifest_path.clone()) {
             return run_error(opts.json_output, "Command failed.")
         }
@@ -5158,17 +6007,32 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let copied_errors = errors.clone()
     if opts.json_output {
         if is_sync {
-            let orphaned = sync_orphan_entries(manifest.clone(), all_plans.clone())
-            emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), downloaded, skipped, updated, orphaned, copied_errors)}\n")
+            let orphaned = sync_orphan_entries_filtered(
+                manifest.clone(),
+                all_plans.clone(),
+                a_downloaded.clone(),
+                a_skipped.clone(),
+                a_updated.clone(),
+            )
+            emit_out("${sync_success_json(course_id, course_name.clone(), dest.clone(), downloaded, skipped, updated, orphaned, copied_errors, run_assignments, a_downloaded, a_skipped, a_updated, a_errors)}\n")
         } else {
             emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, run_assignments, a_downloaded, a_errors)}\n")
         }
     } else {
         if is_sync {
-            let orphan_count = sync_orphan_entries(manifest.clone(), all_plans.clone()).len()
+            let orphan_count = sync_orphan_entries_filtered(
+                manifest.clone(),
+                all_plans.clone(),
+                a_downloaded.clone(),
+                a_skipped.clone(),
+                a_updated.clone(),
+            ).len()
             let parts = "Synced ${course_name.clone()}: ${downloaded.len()} new"
             if a_downloaded.len() > 0 {
                 parts = "${parts}, ${a_downloaded.len()} assignment new"
+            }
+            if a_updated.len() > 0 {
+                parts = "${parts}, ${a_updated.len()} assignment updated"
             }
             parts = "${parts}, ${updated.len()} updated, ${skipped.len()} skipped, ${orphan_count} orphaned, ${errors.len()} errors"
             if a_errors.len() > 0 {
