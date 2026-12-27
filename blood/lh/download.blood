@@ -1688,19 +1688,18 @@ priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopic
     }
 }
 
-priv fn disposition_filename(disp: str, tid: u64) -> str {
-    let fallback = "topic_${tid}"
+priv fn disposition_filename_with_fallback(disp: str, fallback: str) -> str {
     if disp.is_empty() {
-        return fallback
+        return fallback.clone()
     }
     let lower = std.text.lower(disp.clone())
-    let at = std.text.find(lower, "filename=") ?? return fallback
+    let at = std.text.find(lower, "filename=") ?? return fallback.clone()
     let start = at + 9
     while start < disp.len() && (disp.byte(start) == ' ' || disp.byte(start) == '\t') {
         start += 1
     }
     if start >= disp.len() {
-        return fallback
+        return fallback.clone()
     }
     let raw = if disp.byte(start) == '"' {
         let content_start = start + 1
@@ -1723,9 +1722,17 @@ priv fn disposition_filename(disp: str, tid: u64) -> str {
     let decoded = lh.display.unquote_percent(raw)
     let clean = lh.display.sanitize_filename(decoded)
     if clean.is_empty() || clean == "." || clean == ".." {
-        return fallback
+        return fallback.clone()
     }
     clean
+}
+
+priv fn disposition_filename(disp: str, tid: u64) -> str {
+    disposition_filename_with_fallback(disp, "topic_${tid}")
+}
+
+priv fn attachment_disposition_filename(disp: str, aid: u64) -> str {
+    disposition_filename_with_fallback(disp, "attachment_${aid}")
 }
 
 priv fn safe_unknown_type(raw: str) -> bool {
@@ -1749,6 +1756,447 @@ priv fn safe_unknown_type(raw: str) -> bool {
         i += 1
     }
     true
+}
+
+struct AssignmentFolderView {
+    name: str
+    attachments: std.json.Value
+    ok: bool
+    error_message: str
+    error_type: str
+}
+
+priv fn assignment_strict_id(value: std.json.Value) -> Option<u64> {
+    if value.as_bool() is .Some(_) { return .None }
+    if value.as_str() is .Some(_) { return .None }
+    let encoded = std.json.encode(value.clone())
+    if encoded.is_empty() { return .None }
+    let first = encoded.byte(0)
+    if !(first >= '0' && first <= '9') { return .None }
+    if encoded.contains(".") || encoded.contains("e") || encoded.contains("E") { return .None }
+    if value.as_i64() is .Some(n) {
+        if n > 0 { return .Some(n.to_u64()) }
+    }
+    if value.as_u64() is .Some(n) {
+        if n > 0 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn assignment_folder_name(folder: std.json.Value, detail: std.json.Value, has_detail: bool) -> str {
+    let name = ""
+    if folder.get_view("Name") is .Some(value) {
+        if value.as_str() is .Some(text) {
+            name = text.clone()
+        }
+    }
+    if has_detail {
+        if detail.get_view("Name") is .Some(value) {
+            if value.as_str() is .Some(text) {
+                name = text.clone()
+            } else {
+                name = "".clone()
+            }
+        }
+    }
+    name
+}
+
+priv fn assignment_folder_view(
+    mut api: lh.api.Api,
+    course_id: u64,
+    fid: u64,
+    folder: std.json.Value,
+) -> AssignmentFolderView needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    if folder.get_view("Attachments") is .Some(value) {
+        let name = assignment_folder_name(folder.clone(), .Null, false)
+        return AssignmentFolderView {
+            name: name,
+            attachments: value.to_owned(),
+            ok: true,
+            error_message: "".clone(),
+            error_type: "".clone(),
+        }
+    }
+    let detail_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${fid}"
+    let detail = match lh.api.get_value(mut api, detail_path) {
+        .Ok(value) => value,
+        .Err(msg) => {
+            return AssignmentFolderView {
+                name: "".clone(),
+                attachments: .Null,
+                ok: false,
+                error_message: msg.clone(),
+                error_type: "".clone(),
+            }
+        },
+    }
+    if !detail.is_object() {
+        return AssignmentFolderView {
+            name: "".clone(),
+            attachments: .Null,
+            ok: false,
+            error_message: "Assignment response has an invalid shape.".clone(),
+            error_type: "assignment_data".clone(),
+        }
+    }
+    let detail_id: Option<u64> = if detail.get_view("Id") is .Some(value) {
+        assignment_strict_id(value.clone())
+    } else {
+        .None
+    }
+    let actual_id = match detail_id {
+        .Some(value) => value,
+        .None => {
+            return AssignmentFolderView {
+                name: "".clone(),
+                attachments: .Null,
+                ok: false,
+                error_message: "Assignment record has an invalid identifier.".clone(),
+                error_type: "assignment_data".clone(),
+            }
+        },
+    }
+    if actual_id != fid {
+        return AssignmentFolderView {
+            name: "".clone(),
+            attachments: .Null,
+            ok: false,
+            error_message: "Assignment record has an invalid identifier.".clone(),
+            error_type: "assignment_data".clone(),
+        }
+    }
+    let attachments = match detail.get_view("Attachments") {
+        .Some(value) => value.to_owned(),
+        .None => {
+            return AssignmentFolderView {
+                name: "".clone(),
+                attachments: .Null,
+                ok: false,
+                error_message: "Assignment response has an invalid shape.".clone(),
+                error_type: "assignment_data".clone(),
+            }
+        },
+    }
+    let name = assignment_folder_name(folder.clone(), detail.clone(), true)
+    AssignmentFolderView {
+        name: name,
+        attachments: attachments,
+        ok: true,
+        error_message: "".clone(),
+        error_type: "".clone(),
+    }
+}
+
+priv fn disambiguate_attachment_filename(dir: str, filename: str) -> str needs { std.sys.Fs } {
+    if lstat_opt("${dir}/${filename}") is .None {
+        return filename.clone()
+    }
+    let dot = std.text.rfind(filename.clone(), ".") ?? filename.len()
+    let stem = if dot > 0 && dot < filename.len() {
+        filename[..dot].clone()
+    } else {
+        filename.clone()
+    }
+    let suffix = if dot > 0 && dot < filename.len() {
+        filename[dot..].clone()
+    } else {
+        "".clone()
+    }
+    let counter: u64 = 1
+    while true {
+        let candidate = "${stem}_${counter}${suffix}"
+        if lstat_opt("${dir}/${candidate}") is .None {
+            return candidate
+        }
+        counter += 1
+    }
+    filename.clone()
+}
+
+priv fn download_assignments_for_course(
+    mut api: lh.api.Api,
+    course_id: u64,
+    dest: str,
+    mut manifest: Manifest,
+    mut downloaded: Vec<AssignmentEntryRec>,
+    mut errors: Vec<AssignmentErrRec>,
+) needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let folders_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/"
+    let folders = match lh.api.get_paged(mut api, folders_path, "Objects") {
+        .Ok(value) => value,
+        .Err(msg) => {
+            errors.push(AssignmentErrRec {
+                message: msg.clone(),
+                error_type: "assignment_list".clone(),
+                folder_id: .None,
+                file_id: .None,
+            })
+            return
+        },
+    }
+    let seen = Vec.new<u64>()
+    for folder in folders {
+        if !folder.is_object() {
+            errors.push(AssignmentErrRec {
+                message: "Assignment response has an invalid shape.".clone(),
+                error_type: "assignment_list".clone(),
+                folder_id: .None,
+                file_id: .None,
+            })
+            continue
+        }
+        let folder_id_opt: Option<u64> = if folder.get_view("Id") is .Some(value) {
+            assignment_strict_id(value.clone())
+        } else {
+            .None
+        }
+        let fid = match folder_id_opt {
+            .Some(value) => value,
+            .None => {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment record has an invalid identifier.".clone(),
+                    error_type: "assignment_data".clone(),
+                    folder_id: .None,
+                    file_id: .None,
+                })
+                continue
+            },
+        }
+        if seen.contains(fid) {
+            continue
+        }
+        let view = assignment_folder_view(mut api, course_id, fid, folder.clone())
+        if !view.ok {
+            errors.push(AssignmentErrRec {
+                message: view.error_message.clone(),
+                error_type: view.error_type.clone(),
+                folder_id: .Some(fid),
+                file_id: .None,
+            })
+            continue
+        }
+        if !view.attachments.is_array() {
+            errors.push(AssignmentErrRec {
+                message: "Assignment response has an invalid shape.".clone(),
+                error_type: "assignment_data".clone(),
+                folder_id: .Some(fid),
+                file_id: .None,
+            })
+            continue
+        }
+        seen.push(fid)
+        let safe_folder = lh.display.safe_assignment_folder_name(view.name.clone(), fid, true)
+        let rel_folder = "Assignments/${safe_folder}"
+        let folder_dir = "${dest}/${rel_folder}"
+        let attachments = view.attachments.clone()
+        let ai: u64 = 0
+        while ai < attachments.len() {
+            let att = attachments.at(ai) ?? break
+            ai += 1
+            if !att.is_object() {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment response has an invalid shape.".clone(),
+                    error_type: "assignment_data".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .None,
+                })
+                continue
+            }
+            let att_id_opt: Option<u64> = if att.get_view("Id") is .Some(value) {
+                assignment_strict_id(value.clone())
+            } else {
+                .None
+            }
+            let aid = match att_id_opt {
+                .Some(value) => value,
+                .None => {
+                    errors.push(AssignmentErrRec {
+                        message: "Assignment record has an invalid identifier.".clone(),
+                        error_type: "assignment_data".clone(),
+                        folder_id: .Some(fid),
+                        file_id: .None,
+                    })
+                    continue
+                },
+            }
+            let is_file = true
+            if att.get_view("Type") is .Some(value) {
+                if value.as_str() is .Some(type_text) {
+                    if type_text != "File" {
+                        is_file = false
+                    }
+                } else {
+                    is_file = false
+                }
+            }
+            if !is_file {
+                continue
+            }
+            let course_root = match course_boundary(dest.clone()) {
+                .Ok(value) => value,
+                .Err(msg) => {
+                    errors.push(AssignmentErrRec {
+                        message: msg.clone(),
+                        error_type: "".clone(),
+                        folder_id: .Some(fid),
+                        file_id: .Some(aid),
+                    })
+                    continue
+                },
+            }
+            let assignments_root = "${course_root}/Assignments"
+            if has_symlink_between(assignments_root.clone(), course_root.clone()) {
+                errors.push(AssignmentErrRec {
+                    message: "Assignments directory is a symlink or resolves outside the course root".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            if lstat_opt(assignments_root.clone()) is .Some(st) && !(st.kind is .Dir) {
+                errors.push(AssignmentErrRec {
+                    message: "Assignments path is not a directory".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            let checked_dir = "${course_root}/${rel_folder}"
+            if has_symlink_between(checked_dir.clone(), course_root.clone()) {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment folder is a symlink or escapes the course root".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            if lstat_opt(checked_dir.clone()) is .Some(st) && !(st.kind is .Dir) {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment folder path is not a directory".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            let att_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${fid}/attachments/${aid}"
+            let raw = match lh.api.get_raw(mut api, att_path, raw_size_limit()) {
+                .Ok(value) => value,
+                .Err(msg) => {
+                    errors.push(AssignmentErrRec {
+                        message: msg.clone(),
+                        error_type: "".clone(),
+                        folder_id: .Some(fid),
+                        file_id: .Some(aid),
+                    })
+                    emit_err("  FAILED attachment ${aid}: ${user_error(msg.clone())}")
+                    continue
+                },
+            }
+            let disp = lh.api.header_value(raw.headers.clone(), "Content-Disposition")
+            let raw_name = attachment_disposition_filename(disp, aid)
+            let filename = lh.display.safe_attachment_filename(raw_name.clone(), aid, true)
+            if !make_dir_ok(checked_dir.clone()) {
+                errors.push(AssignmentErrRec {
+                    message: "Command failed.".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            let chosen = disambiguate_attachment_filename(checked_dir.clone(), filename.clone())
+            let full_path = "${checked_dir}/${chosen}"
+            if has_symlink_between(full_path.clone(), course_root.clone()) ||
+               (lstat_opt(full_path.clone()) is .Some(st) && st.kind is .Symlink) {
+                errors.push(AssignmentErrRec {
+                    message: "Assignment attachment path is symlinked or escapes the course root".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            if !atomic_write_file(full_path.clone(), raw.body.clone()) {
+                errors.push(AssignmentErrRec {
+                    message: "Command failed.".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            let rel_path = "${rel_folder}/${chosen}"
+            let key = "assignment_${fid}_${aid}"
+            if !manifest_add_assignment(mut manifest, key.clone(), raw.body.clone(), chosen.clone(), rel_path.clone()) {
+                errors.push(AssignmentErrRec {
+                    message: "Command failed.".clone(),
+                    error_type: "".clone(),
+                    folder_id: .Some(fid),
+                    file_id: .Some(aid),
+                })
+                continue
+            }
+            let kb = std.f64.round_ties_even((raw.body.len().to_f64() / 1024.0) * 10.0) / 10.0
+            downloaded.push(AssignmentEntryRec {
+                file_id: aid,
+                folder_id: fid,
+                filename: chosen.clone(),
+                path: rel_path.clone(),
+                size_kb: kb,
+            })
+        }
+    }
+}
+
+priv fn assignment_entry_values(entries: Vec<AssignmentEntryRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for entry in entries {
+        let o = std.json.object()
+        o.push("file_id", jint(entry.file_id))
+        o.push("folder_id", jint(entry.folder_id))
+        o.push("filename", jstr(entry.filename.clone()))
+        o.push("path", jstr(entry.path.clone()))
+        o.push("size_kb", std.json.Value.from_f64(entry.size_kb))
+        values.push(o.finish())
+    }
+    values
+}
+
+priv fn assignment_error_values(errors: Vec<AssignmentErrRec>) -> Vec<std.json.Value> {
+    let values = Vec.new<std.json.Value>()
+    for err in errors {
+        let o = std.json.object()
+        if err.folder_id is .Some(fid) {
+            o.push("folder_id", jint(fid))
+        }
+        if err.file_id is .Some(fid) {
+            o.push("file_id", jint(fid))
+        }
+        if err.error_type == "assignment_list" || err.error_type == "assignment_data" ||
+           err.error_type == "assignment_not_found" {
+            o.push("type", jstr(err.error_type.clone()))
+        }
+        o.push("error", jstr(user_error(err.message.clone())))
+        values.push(o.finish())
+    }
+    values
 }
 
 priv fn parse_type_selection(types: str) -> TypeSelection {
@@ -2991,7 +3439,17 @@ priv fn download_error(json_output: bool, raw_message: str, course_opt: Option<s
     1
 }
 
-priv fn run_success_json(course_id: u64, course_name: str, dest: str, manifest_path: str, downloaded: Vec<EntryRec>, errors: Vec<ErrRec>) -> str {
+priv fn run_success_json(
+    course_id: u64,
+    course_name: str,
+    dest: str,
+    manifest_path: str,
+    downloaded: Vec<EntryRec>,
+    errors: Vec<ErrRec>,
+    include_assignments: bool,
+    a_downloaded: Vec<AssignmentEntryRec>,
+    a_errors: Vec<AssignmentErrRec>,
+) -> str {
     let data = std.json.object()
     data.push("course_id", jint(course_id))
     data.push("course_name", jstr(course_name))
@@ -3017,6 +3475,10 @@ priv fn run_success_json(course_id: u64, course_name: str, dest: str, manifest_p
         errs.push(o.finish())
     }
     data.push("errors", jlist(errs))
+    if include_assignments {
+        data.push("assignments_downloaded", jlist(assignment_entry_values(a_downloaded)))
+        data.push("assignment_errors", jlist(assignment_error_values(a_errors)))
+    }
     ok_envelope(std.json.encode(data.finish()))
 }
 
@@ -3206,7 +3668,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         return 0
     }
-    if plans.len() == 0 {
+    if plans.len() == 0 && !opts.include_assignments {
         if opts.force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
             let fresh = Manifest { entries: Vec.new<MEntry>() }
             if !save_manifest(fresh, manifest_path.clone()) {
@@ -3216,7 +3678,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         if opts.json_output {
             let empty_dl = Vec.new<EntryRec>()
             let empty_err = Vec.new<ErrRec>()
-            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err)}\n")
+            let empty_a_dl = Vec.new<AssignmentEntryRec>()
+            let empty_a_err = Vec.new<AssignmentErrRec>()
+            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err, false, empty_a_dl, empty_a_err)}\n")
         } else {
             emit_out("No downloadable files found.\n")
         }
@@ -3346,18 +3810,41 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             emit_out("  [${index}/${total}] ${rel_path} (${kb} KB)\n")
         }
     }
-    if downloaded.len() > 0 {
+    let a_downloaded = Vec.new<AssignmentEntryRec>()
+    let a_errors = Vec.new<AssignmentErrRec>()
+    if opts.include_assignments {
+        download_assignments_for_course(
+            mut api,
+            course_id,
+            dest.clone(),
+            mut manifest,
+            mut a_downloaded,
+            mut a_errors,
+        )
+    }
+    if downloaded.len() > 0 || a_downloaded.len() > 0 {
         if !save_manifest(manifest.clone(), manifest_path.clone()) {
             return run_error(opts.json_output, "Command failed.")
         }
     }
-    let failed = errors.len() > 0
+    let failed = errors.len() > 0 || a_errors.len() > 0
     let copied_errors = errors.clone()
     if opts.json_output {
-        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors)}\n")
+        emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors, opts.include_assignments, a_downloaded, a_errors)}\n")
     } else {
+        if opts.include_assignments && a_downloaded.len() > 0 {
+            emit_out("\nAssignments: ${a_downloaded.len()} attachment(s) downloaded\n")
+        }
+        if opts.include_assignments {
+            for aerr in a_errors.clone() {
+                emit_err("  FAILED assignment: ${user_error(aerr.message.clone())}")
+            }
+        }
         let success = downloaded.len()
         emit_out("\nDone: ${success}/${total} files downloaded to ${dest}\n")
+        if opts.include_assignments && a_errors.len() > 0 {
+            emit_out("  ${a_errors.len()} assignment error(s)\n")
+        }
     }
     if failed { 1 } else { 0 }
 }
