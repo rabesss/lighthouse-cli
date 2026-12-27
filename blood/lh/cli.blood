@@ -2898,7 +2898,7 @@ priv fn quiz_human(value: std.json.Value, quiz_id: u64) -> u8 needs { std.sys.St
 
 priv fn role_group_help(group: str) -> str {
     if group == "instructor" {
-        return "Usage: lh instructor [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Create assignments, list submissions.\n  quiz        Create quizzes, list quiz questions and attempts.\n"
+        return "Usage: lh instructor [OPTIONS] COMMAND [ARGS]...\n\n  Instructor assessment workflows and submission records.\n\n  Choosing this group does not grant an instructor role or impersonate\n  another user; Lighthouse enforces your role in each course.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Create assignments, list submissions.\n  quiz        Create quizzes, list quiz questions and attempts.\n"
     }
     if group == "student" {
         return "Usage: lh student [OPTIONS] COMMAND [ARGS]...\n\n  Student assessment workflows and submission records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  assignment  Show your assignment submission history.\n"

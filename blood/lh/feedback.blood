@@ -97,11 +97,11 @@ priv enum ConfirmFeedback {
 }
 
 pub fn draft_help() -> str {
-    "Usage: lh instructor assignment feedback draft COURSE FOLDER USER [OPTIONS]\n\n  Save a draft comment on one learner's assignment submission.\n\n  The feedback stays a draft: it is not published, the learner cannot see\n  it and no score is set. It refuses published, scored, rubric or attached\n  feedback, and group assignments. The comment text is read from --file and\n  never printed. --dry-run checks the target without saving.\n\nOptions:\n  --file PATH      UTF-8 text file holding the comment (required).\n  --replace-draft  Replace an existing text-only draft comment.\n  --yes            Skip the interactive confirmation prompt.\n  --dry-run        Check the target without saving.\n  --json           Output this command's JSON result.\n  --help           Show this message and exit.\n"
+    "Usage: lh instructor assignment feedback draft COURSE FOLDER USER [OPTIONS]\n\n  REMOTE WRITE: save a draft comment on one learner's assignment submission.\n\n  The feedback stays a draft: it is not published, the learner cannot see\n  it and no score is set. It is limited to one learner in an individual\n  assignment folder and refuses published, scored, rubric or attached\n  feedback, and group assignments. The comment text is read from --file and\n  never printed. A real save asks for interactive confirmation, or requires\n  --yes when non-interactive, and is never retried automatically. --dry-run\n  checks the target without saving.\n\nOptions:\n  --file PATH      UTF-8 text file holding the comment (required; at most 65536 characters).\n  --replace-draft  Replace an existing text-only draft comment.\n  --yes            Skip the interactive confirmation prompt.\n  --dry-run        Check the target without saving.\n  --json           Output this command's JSON result.\n  --help           Show this message and exit.\n"
 }
 
 pub fn feedback_help() -> str {
-    "Usage: lh instructor assignment feedback [OPTIONS] COMMAND [ARGS]...\n\n  Draft assignment feedback; never publishes or scores.\n\nCommands:\n  draft  Save a draft comment on one learner's submission.\n"
+    "Usage: lh instructor assignment feedback [OPTIONS] COMMAND [ARGS]...\n\n  Draft-only feedback for one learner in an individual assignment folder;\n  never publishes, grades or scores.\n\nCommands:\n  draft  Save a draft comment on one learner's submission.\n"
 }
 
 priv fn obj() -> std.json.ObjectBuilder {

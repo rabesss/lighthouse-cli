@@ -6742,3 +6742,603 @@ def fb_05_assignment_feedback_save_readback(tc: Any) -> dict[str, Any]:
     if failures:
         raise AssertionError("FB-05 failed: " + " | ".join(failures))
     return {"scenarios": counter}
+
+
+# ---------------------------------------------------------------------------
+# FB-06 — assignment feedback help and new-interface safety contract
+# ---------------------------------------------------------------------------
+
+FB06_COURSE = 12
+FB06_FOLDER = 34
+FB06_USER = 56
+FB06_COMMENT = "Synthetic FB06_COMMENT_CANARY note: a&b < c.\nSecond line."
+FB06_VISIBILITY = "draft: not published, not visible to the learner, no score"
+FB06_ROOT = "/d2l/api/le/1.93"
+FB06_FOLDER_PATH = f"{FB06_ROOT}/{FB06_COURSE}/dropbox/folders/{FB06_FOLDER}"
+FB06_SUBMISSIONS_PATH = f"{FB06_FOLDER_PATH}/submissions/user/{FB06_USER}"
+FB06_FEEDBACK_PATH = f"{FB06_FOLDER_PATH}/feedback/user/{FB06_USER}"
+FB06_HIDDEN = "FB06_HIDDEN_RESPONSE_NEVER_PRINT"
+FB06_CANCEL = "Feedback cancelled. Use --yes for non-interactive saving."
+FB06_GROUP_FOLDER = "This is a group assignment; group feedback is not supported. Nothing was sent."
+FB06_WRITE_UNKNOWN = "Write outcome unknown. Inspect the assessment before retrying."
+FB06_SESSION = "Session expired. Run: lh auth login"
+FB06_OPTION_CANARY = "FB06_OPTION_VALUE_NEVER_PRINT"
+FB06_FORBIDDEN = ("--publish", "--score", "--grade", "--save-published", "--allow-real")
+
+
+@case(
+    "FB-06-assignment-feedback-safety-help-contract",
+    "draft-only feedback help, role and state isolation, forbidden publish/grade flags, guarded write and refusal/unknown JSON documents",
+    "FB-06",
+)
+def fb_06_assignment_feedback_safety_help_contract(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    config_before = tree_state(tc.config)
+    failures: list[str] = []
+    counter = 0
+    files = tc.root / "fb06-files"
+    files.mkdir(mode=0o700, exist_ok=True)
+    files.chmod(0o700)
+    comment = files / "comment.txt"
+    comment.write_bytes(FB06_COMMENT.encode("utf-8"))
+    comment.chmod(0o600)
+
+    def _base() -> list[str]:
+        if tc.is_native:
+            return ["instructor", "assignment", "feedback", "draft"]
+        return ["instructor", "assignment-feedback"]
+
+    def _argv(
+        *,
+        file_path: str | None = None,
+        replace_draft: bool = False,
+        yes: bool = False,
+        dry_run: bool = False,
+        json_mode: bool = True,
+        extra: tuple[str, ...] = (),
+    ) -> list[str]:
+        argv = [*_base(), str(FB06_COURSE), str(FB06_FOLDER), str(FB06_USER)]
+        if file_path is not None:
+            argv.extend(["--file", file_path])
+        if replace_draft:
+            argv.append("--replace-draft")
+        if yes:
+            argv.append("--yes")
+        if dry_run:
+            argv.append("--dry-run")
+        if json_mode:
+            argv.append("--json")
+        argv.extend(extra)
+        return argv
+
+    def _run(
+        tag: str,
+        argv: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> Any:
+        before = tree_state(tc.config)
+        result = tc.run(argv, extra_env=extra_env)
+        if tree_state(tc.config) != before:
+            raise AssertionError(f"{tag}: config tree changed")
+        return result
+
+    def _no_leak(result: Any, label: str) -> None:
+        assert_no_secrets_in_result(result, secrets, label)
+        output = result.stdout + result.stderr
+        for marker in (
+            "FB06_COMMENT_CANARY",
+            FB06_COMMENT,
+            "fb06-files",
+            str(comment),
+            FB06_HIDDEN,
+            CSRF_TOKEN,
+            "FB06_OLD_",
+            "FB06_FOREIGN_",
+        ):
+            if marker in output:
+                raise AssertionError(
+                    f"{label}: output leaked {marker!r}: {output[:400]!r}"
+                )
+
+    def _assert_help(
+        label: str,
+        argv: list[str],
+        *,
+        required: tuple[str, ...],
+        forbidden: tuple[str, ...] = FB06_FORBIDDEN,
+    ) -> Any:
+        result = _run(label, argv)
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:300]!r}"
+            )
+        if not result.stdout.startswith("Usage:"):
+            raise AssertionError(
+                f"{label}: help is not human-readable usage text: {result.stdout[:200]!r}"
+            )
+        for token in required:
+            if token not in result.stdout:
+                raise AssertionError(f"{label}: help lacks {token!r}")
+        for token in forbidden:
+            if token in result.stdout:
+                raise AssertionError(f"{label}: help unexpectedly lists {token!r}")
+        if result.requests:
+            raise AssertionError(
+                f"{label}: help contacted fixture: {len(result.requests)}"
+            )
+        _no_leak(result, label)
+        return result
+
+    def _assert_usage(
+        result: Any,
+        label: str,
+        *,
+        json_mode: bool,
+        forbidden: tuple[str, ...] = (),
+    ) -> None:
+        expect_exit(result, 1 if json_mode else 2, label)
+        if "Usage:" not in result.stderr or USAGE_MESSAGE not in result.stderr:
+            raise AssertionError(
+                f"{label}: missing sanitized usage diagnostics: {result.stderr[:400]!r}"
+            )
+        if json_mode:
+            doc = parse_json_document(result.stdout)
+            expected = (
+                {"ok": False, "error": {"code": "usage", "message": USAGE_MESSAGE}}
+                if tc.is_native
+                else {"error": USAGE_MESSAGE}
+            )
+            if doc != expected:
+                raise AssertionError(
+                    f"{label}: usage document mismatch: {doc!r} != {expected!r}"
+                )
+        elif result.stdout != "":
+            raise AssertionError(
+                f"{label}: expected empty human stdout, got {result.stdout[:300]!r}"
+            )
+        for marker in forbidden:
+            if marker in result.stdout or marker in result.stderr:
+                raise AssertionError(f"{label}: rejected value leaked: {marker!r}")
+        if result.requests:
+            raise AssertionError(
+                f"{label}: usage error contacted fixture: {len(result.requests)}"
+            )
+        _no_leak(result, label)
+
+    def _assert_paths(
+        result: Any,
+        label: str,
+        expected: list[tuple[str, str]],
+        *,
+        with_cookies: bool = False,
+    ) -> None:
+        if with_cookies:
+            assert_requests(result, expected, label, cookies=cookies)
+            return
+        seen = [(request.method, request.path) for request in result.requests]
+        if seen != expected:
+            raise AssertionError(
+                f"{label}: unexpected fixture requests: {seen!r} != {expected!r}"
+            )
+
+    def _folder(group: Any = None) -> dict[str, Any]:
+        return {"Id": FB06_FOLDER, "Name": "Synthetic assignment", "GroupTypeId": group}
+
+    def _entity() -> dict[str, Any]:
+        return {
+            "Entity": {
+                "EntityId": FB06_USER,
+                "EntityType": "User",
+                "DisplayName": "Synthetic Learner",
+            },
+            "Status": 1,
+            "Feedback": None,
+            "Submissions": [
+                {
+                    "Id": 901,
+                    "SubmittedBy": {"Id": str(FB06_USER), "DisplayName": "Synthetic Learner"},
+                    "Files": [],
+                }
+            ],
+        }
+
+    def _details() -> dict[str, Any]:
+        return {
+            "course_id": FB06_COURSE,
+            "folder_id": FB06_FOLDER,
+            "user_id": FB06_USER,
+            "data": None,
+        }
+
+    def _help_instructor_role() -> None:
+        label = "help-instructor-role"
+        result = _assert_help(
+            label,
+            ["instructor", "--help"],
+            required=(
+                "Instructor assessment workflows and submission records.",
+                "instructor",
+                "assignment",
+            ),
+        )
+        if tc.is_native:
+            normalized = " ".join(result.stdout.split())
+            role_sentence = (
+                "Choosing this group does not grant an instructor role or impersonate another "
+                "user; Lighthouse enforces your role in each course."
+            )
+            if role_sentence not in normalized:
+                raise AssertionError(f"{label}: native instructor help lacks role boundary")
+            assignment = _assert_help(
+                "help-assignment-group",
+                ["instructor", "assignment", "--help"],
+                required=(
+                    "Usage: lh instructor assignment",
+                    "create",
+                    "feedback",
+                    "submissions",
+                ),
+            )
+            if "feedback" not in assignment.stdout:
+                raise AssertionError(f"{label}: assignment help lacks feedback")
+            group = _assert_help(
+                "help-feedback-group",
+                ["instructor", "assignment", "feedback", "--help"],
+                required=(
+                    "Usage: lh instructor assignment feedback",
+                    "Draft-only",
+                    "individual assignment folder",
+                    "never publishes, grades or scores",
+                    "Commands:\n  draft  Save a draft comment on one learner's submission.",
+                ),
+            )
+            if group.stdout.count("Commands:") != 1:
+                raise AssertionError(f"{label}: feedback group help lacks single command list")
+        else:
+            if "assignment-feedback" not in result.stdout:
+                raise AssertionError(
+                    f"{label}: reference instructor help does not expose assignment-feedback"
+                )
+
+    def _help_leaf_draft() -> None:
+        label = "help-leaf-draft"
+        required = (
+            "Usage:",
+            "instructor",
+            "draft",
+            "one learner",
+            "not published",
+            "no score",
+            "group assignments",
+            "65536",
+            "--file",
+            "--replace-draft",
+            "--yes",
+            "--dry-run",
+            "--json",
+            "--help",
+        )
+        result = _assert_help(label, [*_base(), "--help"], required=required)
+        if tc.is_native:
+            normalized = " ".join(result.stdout.split())
+            for phrase in (
+                "Usage: lh instructor assignment feedback draft COURSE FOLDER USER [OPTIONS]",
+                "REMOTE WRITE:",
+                "individual assignment folder",
+                "interactive confirmation",
+                "requires --yes when non-interactive",
+                "never retried automatically",
+            ):
+                if phrase not in normalized:
+                    raise AssertionError(f"{label}: native help lacks {phrase!r}")
+
+    def _help_with_json() -> None:
+        label = "help-human-with-json"
+        for tag, order in (
+            ("json-first", ("--json", "--help")),
+            ("help-first", ("--help", "--json")),
+        ):
+            _assert_help(
+                f"{label}-{tag}",
+                [
+                    *_base(),
+                    str(FB06_COURSE),
+                    str(FB06_FOLDER),
+                    str(FB06_USER),
+                    "--file",
+                    str(comment),
+                    *order,
+                ],
+                required=("Usage:", "draft", "--help"),
+            )
+
+    def _forbidden_flag(option: str, *, json_mode: bool) -> None:
+        label = f"forbidden-flag-{option.strip('-')}-{'json' if json_mode else 'human'}"
+        value = FB06_OPTION_CANARY if option in ("--publish", "--score", "--grade") else None
+        extra: tuple[str, ...] = (option,) if value is None else (option, value)
+        result = _run(
+            label,
+            _argv(
+                file_path=str(comment),
+                yes=True,
+                dry_run=True,
+                json_mode=json_mode,
+                extra=extra,
+            ),
+        )
+        _assert_usage(
+            result,
+            label,
+            json_mode=json_mode,
+            forbidden=(FB06_OPTION_CANARY,) if value is not None else (),
+        )
+
+    def _publish_subcommand() -> None:
+        label = "publish-subcommand-rejected"
+        if tc.is_native:
+            argv = [
+                "instructor",
+                "assignment",
+                "feedback",
+                "publish",
+                str(FB06_COURSE),
+                str(FB06_FOLDER),
+                str(FB06_USER),
+                "--file",
+                str(comment),
+                "--yes",
+                "--dry-run",
+                "--json",
+            ]
+        else:
+            argv = [
+                "instructor",
+                "assignment-feedback",
+                "publish",
+                str(FB06_COURSE),
+                str(FB06_FOLDER),
+                str(FB06_USER),
+                "--file",
+                str(comment),
+                "--yes",
+                "--dry-run",
+                "--json",
+            ]
+        result = _run(label, argv)
+        _assert_usage(result, label, json_mode=True)
+
+    def _dry_run_result() -> None:
+        label = "dry-run-json-result"
+        install_routes(
+            tc,
+            {
+                ("GET", FB06_FOLDER_PATH): lambda _request: json_reply(_folder()),
+                ("GET", FB06_SUBMISSIONS_PATH): lambda _request: json_reply([_entity()]),
+            },
+        )
+        result = _run(
+            label,
+            _argv(file_path=str(comment), dry_run=True, json_mode=True),
+        )
+        expect_exit(result, 0, label)
+        if result.stderr != "":
+            raise AssertionError(
+                f"{label}: expected empty stderr, got {result.stderr[:300]!r}"
+            )
+        _assert_paths(
+            result,
+            label,
+            [("GET", FB06_FOLDER_PATH), ("GET", FB06_SUBMISSIONS_PATH)],
+        )
+        data = parse_success(tc, result, label)
+        expected = {
+            "course_id": FB06_COURSE,
+            "folder_id": FB06_FOLDER,
+            "user_id": FB06_USER,
+            "host": "lighthouse.manipal.edu",
+            "dry_run": True,
+            "operation": "save-draft-feedback",
+            "visibility": FB06_VISIBILITY,
+            "replaces_draft": False,
+            "feedback_characters": len(FB06_COMMENT),
+        }
+        if data != expected:
+            raise AssertionError(
+                f"{label}: dry-run document mismatch: {data!r} != {expected!r}"
+            )
+        _no_leak(result, label)
+
+    def _cancel_non_tty() -> None:
+        label = "non-tty-cancel-json"
+        result = _run(
+            label,
+            _argv(file_path=str(comment), json_mode=True),
+        )
+        if result.requests:
+            raise AssertionError(
+                f"{label}: cancellation contacted fixture: {len(result.requests)}"
+            )
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB06_CANCEL,
+            native_code="cancelled",
+            native_details={"cancelled": True},
+            reference_doc={"cancelled": True},
+        )
+        _no_leak(result, label)
+
+    def _refusal_group_json() -> None:
+        label = "refusal-group-json"
+        install_routes(
+            tc,
+            {
+                ("GET", FB06_FOLDER_PATH): lambda _request: json_reply(_folder(group=77)),
+                ("GET", FB06_SUBMISSIONS_PATH): lambda _request: json_reply([_entity()]),
+            },
+        )
+        result = _run(
+            label,
+            _argv(file_path=str(comment), dry_run=True, json_mode=True),
+        )
+        _assert_paths(result, label, [("GET", FB06_FOLDER_PATH)])
+        details = _details()
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB06_GROUP_FOLDER,
+            native_code="refused",
+            native_details=details,
+            reference_doc={**details, "error": FB06_GROUP_FOLDER},
+        )
+        _no_leak(result, label)
+
+    def _unknown_post_json() -> None:
+        label = "unknown-post-json"
+        install_routes(
+            tc,
+            {
+                ("GET", CSRF_HOME): lambda _request: _csrf_homepage(),
+                ("GET", FB06_FOLDER_PATH): lambda _request: json_reply(_folder()),
+                ("GET", FB06_SUBMISSIONS_PATH): lambda _request: json_reply([_entity()]),
+                ("POST", FB06_FEEDBACK_PATH): lambda _request: json_reply(
+                    {"Message": FB06_HIDDEN}, status=500
+                ),
+                ("GET", FB06_FEEDBACK_PATH): lambda _request: json_reply({}),
+            },
+        )
+        result = _run(
+            label,
+            _argv(file_path=str(comment), yes=True, json_mode=True),
+        )
+        _assert_paths(
+            result,
+            label,
+            [
+                ("GET", CSRF_HOME),
+                ("GET", FB06_FOLDER_PATH),
+                ("GET", FB06_SUBMISSIONS_PATH),
+                ("POST", FB06_FEEDBACK_PATH),
+            ],
+            with_cookies=True,
+        )
+        details = _details()
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB06_WRITE_UNKNOWN,
+            native_code="unknown_outcome",
+            native_details={**details, "outcome": "unknown"},
+            reference_doc={**details, "error": FB06_WRITE_UNKNOWN, "outcome": "unknown"},
+        )
+        if result.stdout.startswith(" "):
+            raise AssertionError(f"{label}: --yes output unexpectedly started with a prompt space")
+        if "Save DRAFT feedback" in result.stderr:
+            raise AssertionError(f"{label}: --yes unexpectedly prompted")
+        _no_leak(result, label)
+
+    def _state_isolation() -> None:
+        label = "state-isolation"
+        config_parent = tc.home / ".config"
+        config_parent.mkdir(parents=True, exist_ok=True)
+        config_parent.chmod(0o700)
+
+        def _seed_state_dir(path: Any, tag: str) -> None:
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o700)
+            attempts = path / "attempts"
+            previews = path / "previews"
+            for sub in (attempts, previews):
+                sub.mkdir(mode=0o700, exist_ok=True)
+                sub.chmod(0o700)
+            contents = {
+                path / "cookies.json": f'{{"stored":"{tag}_COOKIE_NEVER_PRINT"}}',
+                path / "session.json": f'{{"stored":"{tag}_SESSION_NEVER_PRINT"}}',
+                path / "credentials.json": f'{{"secret":"{tag}_CREDENTIAL_NEVER_PRINT"}}',
+                path / "authenticator.json": f'{{"secret":"{tag}_AUTH_NEVER_PRINT"}}',
+                path / "course-config.json": '{"tracked_courses":{"9101":{"name":"Old"}}}',
+                attempts / "state.json": f'{{"cursor":"{tag}_ATTEMPT_NEVER_PRINT"}}',
+                previews / "state.json": f'{{"cursor":"{tag}_PREVIEW_NEVER_PRINT"}}',
+            }
+            for file_path, text in contents.items():
+                file_path.write_text(text, encoding="utf-8")
+                file_path.chmod(0o600)
+
+        old_python = tc.home / ".config/lighthouse-cli"
+        new_blood = tc.home / ".config/lh"
+        foreign_dir = tc.root / "fb06-foreign-config"
+        own_dir = tc.root / "fb06-own-config"
+        _seed_state_dir(old_python, "FB06_OLD")
+        _seed_state_dir(new_blood, "FB06_OLD")
+        _seed_state_dir(foreign_dir, "FB06_FOREIGN")
+        own_dir.mkdir(mode=0o700, exist_ok=True)
+        own_dir.chmod(0o700)
+        home_before = tree_state(tc.home)
+        foreign_before = tree_state(foreign_dir)
+        own_before = tree_state(own_dir)
+        own_key = "LH_CONFIG_DIR" if tc.is_native else "LIGHTHOUSE_CONFIG_DIR"
+        foreign_key = "LIGHTHOUSE_CONFIG_DIR" if tc.is_native else "LH_CONFIG_DIR"
+        result = _run(
+            label,
+            _argv(file_path=str(comment), dry_run=True, json_mode=True),
+            extra_env={own_key: str(own_dir), foreign_key: str(foreign_dir)},
+        )
+        if result.requests:
+            raise AssertionError(
+                f"{label}: empty own state unexpectedly made network requests: "
+                f"{[(r.method, r.path) for r in result.requests]!r}"
+            )
+        details = _details()
+        _assert_plain_failure(
+            tc,
+            result,
+            label,
+            FB06_SESSION,
+            native_code="session_expired",
+            native_details=details,
+            reference_doc={**details, "error": FB06_SESSION},
+        )
+        if tree_state(tc.home) != home_before:
+            raise AssertionError(f"{label}: default/old state tree changed")
+        if tree_state(foreign_dir) != foreign_before:
+            raise AssertionError(f"{label}: foreign-env state tree changed")
+        if tree_state(own_dir) != own_before:
+            raise AssertionError(f"{label}: empty own state tree changed")
+        _no_leak(result, label)
+
+    def _check(label: str, fn: Any) -> None:
+        nonlocal counter
+        counter += 1
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+
+    _check("help-instructor-role", _help_instructor_role)
+    _check("help-leaf-draft", _help_leaf_draft)
+    _check("help-human-with-json", _help_with_json)
+    _check("flag-publish-json", lambda: _forbidden_flag("--publish", json_mode=True))
+    _check("flag-score-json", lambda: _forbidden_flag("--score", json_mode=True))
+    _check("flag-grade-human", lambda: _forbidden_flag("--grade", json_mode=False))
+    _check(
+        "flag-save-published-json",
+        lambda: _forbidden_flag("--save-published", json_mode=True),
+    )
+    _check("publish-subcommand-rejected", _publish_subcommand)
+    _check("dry-run-json-result", _dry_run_result)
+    _check("non-tty-cancel-json", _cancel_non_tty)
+    _check("refusal-group-json", _refusal_group_json)
+    _check("unknown-post-json", _unknown_post_json)
+    _check("state-isolation", _state_isolation)
+
+    assert_no_secrets_in_config(tc, secrets)
+    if tree_state(tc.config) != config_before:
+        failures.append("final: config tree changed")
+    if failures:
+        raise AssertionError("FB-06 failed: " + " | ".join(failures))
+    return {"scenarios": counter}
