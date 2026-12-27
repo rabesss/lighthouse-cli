@@ -2061,16 +2061,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let folder_name = "${course_name}-${course_id}"
     let dest = std.path.normalize("${root}/${folder_name}")
     let manifest_path = "${dest}/.lh-manifest.json"
-    if plans.len() == 0 {
-        if opts.json_output {
-            let empty_dl = Vec.new<EntryRec>()
-            let empty_err = Vec.new<ErrRec>()
-            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err)}\n")
-        } else {
-            emit_out("No downloadable files found.\n")
-        }
-        return 0
-    }
     if validate_course_destination(root.clone(), dest.clone()) is .Some(msg) {
         if opts.dry_run {
             let err_msg = user_error(msg.clone())
@@ -2127,9 +2117,29 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         return 0
     }
-    let manifest = match load_manifest(manifest_path.clone()) {
-        .Ok(v) => v,
-        .Corrupt => return run_error(opts.json_output, "Command failed."),
+    if plans.len() == 0 {
+        if opts.force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
+            let fresh = Manifest { entries: Vec.new<MEntry>() }
+            if !save_manifest(fresh, manifest_path.clone()) {
+                return run_error(opts.json_output, "Command failed.")
+            }
+        }
+        if opts.json_output {
+            let empty_dl = Vec.new<EntryRec>()
+            let empty_err = Vec.new<ErrRec>()
+            emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), empty_dl, empty_err)}\n")
+        } else {
+            emit_out("No downloadable files found.\n")
+        }
+        return 0
+    }
+    let manifest = if opts.force {
+        Manifest { entries: Vec.new<MEntry>() }
+    } else {
+        match load_manifest(manifest_path.clone()) {
+            .Ok(v) => v,
+            .Corrupt => return run_error(opts.json_output, "Command failed."),
+        }
     }
     let downloaded = Vec.new<EntryRec>()
     let errors = Vec.new<ErrRec>()
@@ -2258,7 +2268,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         emit_out("${run_success_json(course_id, course_name.clone(), dest.clone(), manifest_path.clone(), downloaded, copied_errors)}\n")
     } else {
         let success = downloaded.len()
-        emit_out("Done: ${success}/${total} files downloaded to ${dest}\n")
+        emit_out("\nDone: ${success}/${total} files downloaded to ${dest}\n")
     }
     if failed { 1 } else { 0 }
 }

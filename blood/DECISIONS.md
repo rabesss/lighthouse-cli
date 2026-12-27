@@ -551,3 +551,14 @@ the command-shaped object with empty `planned` and a projected error (exit 1)
 and human output prints the diagnostic to stderr with exit 1. DL-01..DL-03 pass
 the differential on fixture sha256
 `57a34d43d5faf539a08434467295dc90aeff7affc669c1d8935a13a666bef379`.
+
+## DL-04 force rebuild and dry-run ordering
+
+`--force` loads a fresh manifest and overwrites matching local files, dropping
+previous manifest entries and leaving unrelated files untouched. Force with an
+empty type selection rewrites an existing manifest to `{}` without deleting
+files, while a missing destination creates no directory or manifest. Dry-run
+output precedes empty-selection handling; download human output includes the
+blank line before the final `Done:` line. DL-01..DL-04 pass the differential on
+fixture sha256
+`e6f920f41befa6ad741c451fb37b7eff06c080099962f81bb27a9222d1ed998b`.
