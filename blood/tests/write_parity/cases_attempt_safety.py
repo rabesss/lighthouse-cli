@@ -14,6 +14,7 @@ from typing import Any
 from read_parity.support import ORIGIN, expect_exit
 from write_parity.cases_attempt import (
     ASSERT_PARITY,
+    ASSERT_PARITY_MESSAGE_MAPPING,
     OTHER_UNSETTLED_MESSAGE,
     POST_SUMMARY,
     QUIZ_DETAIL_PATH,
@@ -126,6 +127,7 @@ def _install_flow(
     resume: bool = False,
     process_tab_id: str | None = TAB_ID,
     on_frame: Any = None,
+    overrides: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     query = f"ou=10&qi=20&isprv=&fromQB=0&inProgress={1 if resume else 0}"
     outer = f"/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l?{query}"
@@ -135,21 +137,32 @@ def _install_flow(
     timer = _timer_route(attempt_id)
     learner_page = _page_route(page, attempt_id)
     routes = _start_routes(summary)
+    override = overrides or {}
     routes[("POST", SUMMARY_ROUTE)] = (
         post if post is not None else Reply(status=302, headers={"Location": outer})
     )
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = text_reply(
-        f'<iframe src="{escape(inner, quote=True)}"></iframe>',
-        content_type="text/html; charset=utf-8",
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_frame_auto.d2l")] = override.get(
+        "outer",
+        text_reply(
+            f'<iframe src="{escape(inner, quote=True)}"></iframe>',
+            content_type="text/html; charset=utf-8",
+        ),
     )
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l")] = text_reply(
-        f'<iframe name="hiddenFrame" src="{escape(process, quote=True)}"></iframe>',
-        content_type="text/html; charset=utf-8",
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_iframe_2_auto.d2l")] = override.get(
+        "inner",
+        text_reply(
+            f'<iframe name="hiddenFrame" src="{escape(process, quote=True)}"></iframe>',
+            content_type="text/html; charset=utf-8",
+        ),
     )
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l")] = text_reply(
-        _process_page(attempt_id=attempt_id, page=page, tab_id=process_tab_id).decode(),
-        content_type="text/html; charset=utf-8",
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l")] = override.get(
+        "process",
+        text_reply(
+            _process_page(attempt_id=attempt_id, page=page, tab_id=process_tab_id).decode(),
+            content_type="text/html; charset=utf-8",
+        ),
     )
+
     def _frame_route(_request: Any) -> Reply:
         if on_frame is not None:
             on_frame(_request)
@@ -159,18 +172,26 @@ def _install_flow(
             content_type="text/html; charset=utf-8",
         )
 
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = _frame_route
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = text_reply(
-        _timer_header(attempt_id=attempt_id).decode(), content_type="text/html; charset=utf-8"
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l")] = override.get(
+        "frame", _frame_route
     )
-    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l")] = text_reply(
-        _learner_page(
-            page=page,
-            attempt_id=attempt_id,
-            question_id=101 if page == 1 else 101 + page,
-            ordinal=page,
-        ).decode(),
-        content_type="text/html; charset=utf-8",
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_top_auto.d2l")] = override.get(
+        "timer",
+        text_reply(
+            _timer_header(attempt_id=attempt_id).decode(), content_type="text/html; charset=utf-8"
+        ),
+    )
+    routes[("GET", "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l")] = override.get(
+        "learner_page",
+        text_reply(
+            _learner_page(
+                page=page,
+                attempt_id=attempt_id,
+                question_id=101 if page == 1 else 101 + page,
+                ordinal=page,
+            ).decode(),
+            content_type="text/html; charset=utf-8",
+        ),
     )
     install_routes(tc, routes)
     return {
@@ -754,6 +775,82 @@ def att_02_attempt_start_recovery_continue_no_id(tc: Any) -> dict[str, Any]:
         "lock_at_post": observed_post["lock"],
         "lock_at_frame": observed_frame["lock"],
         "lock_after": lock_after,
+    }
+
+
+@case(
+    "ATT-02-attempt-start-session-expired-after-identity",
+    "session expiry after the attempt identity is sealed leaves the uncertain identity cursor and does not replay the POST",
+    "ATT-02",
+)
+def att_02_attempt_start_session_expired_after_identity(tc: Any) -> dict[str, Any]:
+    cookies, secrets = seed_cookies(tc)
+    observed_frame: dict[str, Any] = {}
+
+    def _frame(_request: Any) -> Reply:
+        _observe_at_post(tc, observed_frame)
+        return Reply(
+            status=401,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            body=b"<html><body>sign in</body></html>",
+        )
+
+    paths = _install_flow(tc, _summary_page(), overrides={"frame": _frame})
+    result = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
+    tagged = _assertion_label(
+        tc, "session-expired-after-identity", ASSERT_PARITY_MESSAGE_MAPPING
+    )
+    _assert_start_error(
+        tc,
+        result,
+        "session-expired-after-identity",
+        classification=ASSERT_PARITY_MESSAGE_MAPPING,
+        native_code="session_expired",
+        native_message="Session expired. Run: lh auth login",
+        reference_message="Session expired. Run: lighthouse auth login",
+    )
+    assert_requests(
+        result,
+        [
+            ("GET", WHOAMI_PATH),
+            ("GET", QUIZ_DETAIL_PATH),
+            ("GET", SUMMARY_PATH),
+            ("POST", paths["post"]),
+            ("GET", paths["outer"]),
+            ("GET", paths["inner"]),
+            ("GET", paths["process"]),
+            ("GET", paths["frame"]),
+        ],
+        tagged,
+        cookies=cookies,
+    )
+    if sum(1 for request in result.requests if request.method == "POST") != 1:
+        raise AssertionError(f"{tagged}: start POST was replayed after session expiry")
+    if "inProgress=false" not in paths["post"]:
+        raise AssertionError(f"{tagged}: unexpected start POST target {paths['post']!r}")
+    _assert_cursor_sealed(
+        observed_frame.get("cursor", {}),
+        IDENTITY_SEALED_NO_VIEW,
+        cookies,
+        f"{tagged}-frame",
+    )
+    _assert_lock_busy(observed_frame.get("lock", {}), f"{tagged}-frame")
+    after = _assert_cursor_file(tc, cookies, IDENTITY_SEALED_NO_VIEW, f"{tagged}-after")
+    if after["raw"] != observed_frame["cursor"]["raw"]:
+        raise AssertionError(f"{tagged}: identity cursor bytes changed after session expiry")
+    lock_after = _assert_lock_free(tc, tagged)
+    assert_no_secrets_in_result(result, secrets, tagged)
+    return {
+        "requests": [
+            f"{request.method} {request.path}"
+            + (f"?{request.query}" if request.query else "")
+            for request in result.requests
+        ],
+        "intent": observed_frame["cursor"]["state"],
+        "cursor_bytes_unchanged": True,
+        "lock_at_frame": observed_frame["lock"],
+        "lock_after": lock_after,
+        "exit": result.exit_code,
     }
 
 
