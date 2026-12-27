@@ -9,6 +9,12 @@ const SETTINGS_MESSAGE: str = "The quiz settings could not be read, so nothing w
 const TIMER_MESSAGE: str = "The attempt is open, but its time limit could not be read. Run attempt start to continue it and read the limit again."
 const TIME_UP_MESSAGE: str = "Time is up for this attempt, and the CLI sends nothing more to it: Brightspace submits it by itself. Run attempt verify to check the submission."
 const NOT_CURRENT_MESSAGE: str = "Brightspace did not return a supported current page of this attempt. If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
+const NOT_OPEN_MESSAGE: str = "No attempt of this quiz is open in the CLI. Run attempt start."
+const REOPEN_MESSAGE: str = "The last change could not be verified. Run attempt start to reopen the attempt where Brightspace has it."
+const SUBMITTED_MESSAGE: str = "This attempt has been submitted. Run attempt start for a new attempt."
+const SUBMIT_UNVERIFIED_MESSAGE: str = "The last submission could not be verified. Run attempt verify to check it, or attempt start to continue the attempt if it is still open."
+const OTHER_ACCOUNT_MESSAGE: str = "The saved attempt belongs to a different signed-in account."
+const ACCOUNT_FORBIDDEN_MESSAGE: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
 const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
 const REFUSE_START_PASSWORD: str = "This quiz needs a password, which the CLI does not support."
 const REFUSE_START_ROLE: str = "Brightspace does not let an impersonated role take a quiz."
@@ -165,7 +171,7 @@ priv enum SummaryFetch {
 }
 
 pub fn attempt_help() -> str {
-    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
+    "Usage: lh student attempt [OPTIONS] COMMAND [ARGS]...\n\n  Take your own graded quiz attempts as a learner. Attempts are graded,\n  unlike previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  start  Continue the attempt in progress, or start a new one, and read its page.\n  page   Read the current page: its questions, options, blanks and saved answers.\n  forget  Drop the local attempt record; Brightspace keeps the attempt.\n  status  Read the local attempt cursor without contacting Brightspace.\n"
 }
 
 pub fn start_help() -> str {
@@ -174,6 +180,10 @@ pub fn start_help() -> str {
 
 pub fn status_help() -> str {
     "Usage: lh student attempt status COURSE_ID QUIZ_ID [OPTIONS]\n\n  Read the local attempt cursor without contacting Brightspace.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
+}
+
+pub fn page_help() -> str {
+    "Usage: lh student attempt page COURSE_ID QUIZ_ID [OPTIONS]\n\n  Read the current page: its questions, options, blanks and saved answers.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"
 }
 
 pub fn emit_out(text: str) needs { std.sys.Stdio } {
@@ -4003,6 +4013,14 @@ priv fn cursor_active(
     doc.finish()
 }
 
+priv struct CursorPageState {
+    page: u64
+    scopes: str
+    page_id: u64
+    from_page: u64
+    from_change: Option<str>
+}
+
 priv struct LearnerCursor {
     actor_id: u64
     status: str
@@ -4015,8 +4033,91 @@ priv struct LearnerCursor {
     tab_id: str
     frame_page: u64
     show_incorrect_only: str
+    page_state: Option<CursorPageState>
     timer: Option<LearnerTimer>
     timer_unknown: bool
+}
+
+priv fn valid_scopes_text(text: str) -> bool {
+    if text.is_empty() || text.len() > 4096 {
+        return false
+    }
+    let wrapped = "[${text},[]]"
+    match scopes_from_state(wrapped) {
+        .Some(canonical) => canonical == text,
+        .None => false,
+    }
+}
+
+priv fn parse_cursor_page_state(
+    value: std.json.Value,
+    cursor_page: u64,
+    frame_page: u64,
+) -> Option<CursorPageState> {
+    let keys = match value.clone() {
+        .Object { keys, .. } => keys,
+        _ => return .None,
+    }
+    if keys.len() != 5 {
+        return .None
+    }
+    let wanted = Vec.new<str>()
+    wanted.push("page".clone())
+    wanted.push("scopes".clone())
+    wanted.push("page_id".clone())
+    wanted.push("from_page".clone())
+    wanted.push("from_change".clone())
+    for name in wanted {
+        if !json_has_key(value.clone(), name) {
+            return .None
+        }
+    }
+    let page = json_uint_field(value.clone(), "page".clone()) ?? return .None
+    let from_page = json_uint_field(value.clone(), "from_page".clone()) ?? return .None
+    let page_id = json_uint_field(value.clone(), "page_id".clone()) ?? return .None
+    if page == 0 || page >= 1000000000000000000 || from_page == 0 ||
+       from_page >= 1000000000000000000 || page_id >= 1000000000 || page != cursor_page {
+        return .None
+    }
+    let distance = if page > from_page { page - from_page } else { from_page - page }
+    if distance != 1 {
+        return .None
+    }
+    let scopes_value = value.get_view("scopes".clone()) ?? return .None
+    if !scopes_value.is_str() {
+        return .None
+    }
+    let scopes = scopes_value.as_str() ?? return .None
+    if !valid_scopes_text(scopes) {
+        return .None
+    }
+    let change_value = value.get_view("from_change".clone()) ?? return .None
+    let from_change: Option<str> = if change_value.is_null() {
+        .None
+    } else if change_value.is_str() {
+        let text = change_value.as_str() ?? return .None
+        if text != "0" && text != "1" {
+            return .None
+        }
+        .Some(text.clone())
+    } else {
+        return .None
+    }
+    match from_change.clone() {
+        .None => {
+            if from_page != frame_page {
+                return .None
+            }
+        },
+        .Some(_) => (),
+    }
+    .Some(CursorPageState {
+        page: page,
+        scopes: scopes.clone(),
+        page_id: page_id,
+        from_page: from_page,
+        from_change: from_change,
+    })
 }
 
 priv enum CursorLoad {
@@ -4321,6 +4422,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     let tab_id = ""
     let frame_page: u64 = 0
     let shown = ""
+    let page_state: Option<CursorPageState> = .None
     if view_kind != 0 {
         if !has_attempt {
             return .Malformed
@@ -4354,11 +4456,17 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
             }
             shown = show_text.clone()
             let state_value = doc.get_view("page_state") ?? return .Malformed
-            if !state_value.is_null() {
-                return .Malformed
-            }
-            if !has_page || page != frame_page {
-                return .Malformed
+            if state_value.is_null() {
+                if !has_page || page != frame_page {
+                    return .Malformed
+                }
+            } else {
+                match parse_cursor_page_state(state_value.clone(), page, frame_page) {
+                    .Some(parsed) => {
+                        page_state = .Some(parsed)
+                    },
+                    .None => return .Malformed,
+                }
             }
         }
     }
@@ -4374,6 +4482,7 @@ priv fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
         tab_id: tab_id,
         frame_page: frame_page,
         show_incorrect_only: shown,
+        page_state: page_state,
         timer: timer,
         timer_unknown: timer_unknown,
     })
@@ -4422,6 +4531,109 @@ priv fn timer_route(course_id: u64, quiz_id: u64, attempt_id: u64) -> str {
 
 priv fn attempt_frame_route(course_id: u64, quiz_id: u64, attempt_id: u64, page: u64) -> str {
     "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?qi=${quiz_id}&ai=${attempt_id}&isprv=&dnb=0&drc=&pg=${page}&cfql=0&rldbsv=1&fromQB=0&cft=&d2l_body_type=1&ou=${course_id}"
+}
+
+priv fn encode_scope_query(scopes: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    while i < scopes.len() {
+        let c = scopes.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == ',' {
+            match std.text.Char.check(c.to_u32()) {
+                .Some(ch) => std.text.push_char(mut out, ch),
+                .None => return .None,
+            }
+        } else if c == '{' {
+            out.push("%7B")
+        } else if c == '}' {
+            out.push("%7D")
+        } else if c == '"' {
+            out.push("%22")
+        } else if c == ':' {
+            out.push("%3A")
+        } else if c == '[' {
+            out.push("%5B")
+        } else if c == ']' {
+            out.push("%5D")
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn page_change_from(from_change: Option<str>) -> str {
+    match from_change {
+        .Some(value) => {
+            if value == "0" {
+                "1".clone()
+            } else {
+                "0".clone()
+            }
+        },
+        .None => "0".clone(),
+    }
+}
+
+priv fn page_goself_route(
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+    page: u64,
+    show: str,
+    state: CursorPageState,
+    change: str,
+) -> Option<str> {
+    let encoded = encode_scope_query(state.scopes.clone()) ?? return .None
+    .Some("/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou=${course_id}&isprv=&impcf=&pg=${page}&qi=${quiz_id}&ai=${attempt_id}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=${show}&cft=&d2l_body_type=3&d2l_stateScopes=${encoded}&d2l_stateGroups=&d2l_statePageId=${state.page_id}&d2l_change=${change}")
+}
+
+priv fn cursor_page_request_paths(
+    course_id: u64,
+    quiz_id: u64,
+    cursor: LearnerCursor,
+) -> Option<(str, str)> {
+    if cursor.view_kind == 2 {
+        match cursor.page_state.clone() {
+            .Some(state) => {
+                let path = page_goself_route(
+                    course_id,
+                    quiz_id,
+                    cursor.attempt_id,
+                    state.page,
+                    cursor.show_incorrect_only.clone(),
+                    state.clone(),
+                    page_change_from(state.from_change.clone()),
+                ) ?? return .None
+                let referer = match state.from_change.clone() {
+                    .Some(change) => page_goself_route(
+                        course_id,
+                        quiz_id,
+                        cursor.attempt_id,
+                        state.from_page,
+                        cursor.show_incorrect_only.clone(),
+                        state.clone(),
+                        change,
+                    ) ?? return .None,
+                    .None => learner_page_route(course_id, quiz_id, cursor.attempt_id, state.from_page),
+                }
+                .Some((path, referer))
+            },
+            .None => {
+                .Some((
+                    learner_page_route(course_id, quiz_id, cursor.attempt_id, cursor.frame_page),
+                    attempt_frame_route(course_id, quiz_id, cursor.attempt_id, cursor.frame_page),
+                ))
+            },
+        }
+    } else {
+        .Some((
+            learner_page_route(course_id, quiz_id, cursor.attempt_id, cursor.page),
+            attempt_frame_route(course_id, quiz_id, cursor.attempt_id, cursor.page),
+        ))
+    }
 }
 
 priv fn timer_value_for_line(line: str, name: str, kind: u64) -> Option<str> {
@@ -4949,6 +5161,294 @@ priv fn attempt_error_code(message: str) -> str {
     "validation"
 }
 
+priv fn page_success_data(
+    page_value: std.json.Value,
+    timer: Option<LearnerTimer>,
+) -> Option<std.json.Value> needs { std.sys.Clock } {
+    let keys = match page_value.clone() {
+        .Object { keys, .. } => keys,
+        _ => return .None,
+    }
+    let values = match page_value {
+        .Object { values, .. } => values,
+        _ => return .None,
+    }
+    let out = obj()
+    let i: u64 = 0
+    while i < keys.len() {
+        out.push(keys[i].clone(), values[i].clone())
+        i += 1
+    }
+    out.push("timer", timer_output_value(timer))
+    .Some(out.finish())
+}
+
+priv enum CursorSettle {
+    Ok
+    Failed
+}
+
+priv fn settle_uncertain_answer_cursor(course_id: u64, quiz_id: u64) -> CursorSettle needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let name = learner_cursor_name(course_id, quiz_id)
+    let outcome = lh.store.read_blob(
+        name,
+        "learner_attempt".clone(),
+        lh.transport.lighthouse_origin(),
+        SUMMARY_MAX_BYTES,
+    )
+    let text = match outcome {
+        .Ok(value) => value,
+        _ => return .Failed,
+    }
+    let doc = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Failed,
+    }
+    let keys = match doc.clone() {
+        .Object { keys, .. } => keys,
+        _ => return .Failed,
+    }
+    let values = match doc {
+        .Object { values, .. } => values,
+        _ => return .Failed,
+    }
+    let out = obj()
+    let found_status = false
+    let found_operation = false
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if key == "status" {
+            out.push("status", strv("active"))
+            found_status = true
+        } else if key == "operation" {
+            out.push("operation", .Null)
+            found_operation = true
+        } else {
+            out.push(key, values[i].clone())
+        }
+        i += 1
+    }
+    if !found_status || !found_operation {
+        return .Failed
+    }
+    match save_learner_cursor(course_id, quiz_id, out.finish()) {
+        .Ok => .Ok,
+        _ => .Failed,
+    }
+}
+
+priv fn page_login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+        (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l")
+}
+
+priv enum PageWhoResult {
+    Ok(u64)
+    Failure(str, str)
+}
+
+priv fn open_readonly_api(cfg: lh.transport.Config) -> lh.api.OpenResult needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    match lh.store.read_session(origin) {
+        .Ok(secret) => .Ok(lh.api.Api {
+            cfg: lh.transport.clone_config(cfg),
+            cookies: secret.cookies,
+        }),
+        _ => .Err(SESSION_EXPIRED_MESSAGE.clone()),
+    }
+}
+
+priv fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult needs {
+    lh.native.Native,
+} {
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let response = lh.transport.http_get(
+        lh.transport.clone_config(cfg),
+        lh.transport.lighthouse_origin(),
+        WHOAMI_PATH.clone(),
+        cookie,
+        30000,
+        4194304,
+    )
+    match response {
+        .Err(err) => .Failure("network".clone(), lh.transport.failure_message(err)),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 200 || (status >= 200 && status < 300) {
+                let text = std.text.from_utf8_slice(resp.body) ?? return .Failure(
+                    "validation".clone(),
+                    "The signed-in account could not be verified.".clone(),
+                )
+                let parsed = try {
+                    std.json.Value.parse(text)?
+                } catch {
+                    std.json.Bad { .. } => return .Failure(
+                        "validation".clone(),
+                        "The signed-in account could not be verified.".clone(),
+                    ),
+                }
+                if !parsed.is_object() {
+                    return .Failure(
+                        "validation".clone(),
+                        "The signed-in account could not be verified.".clone(),
+                    )
+                }
+                let identifier = parsed.get_view("Identifier") ?? return .Failure(
+                    "validation".clone(),
+                    "The signed-in account could not be verified.".clone(),
+                )
+                let actor = lh.api.positive_id_value(identifier) ?? return .Failure(
+                    "validation".clone(),
+                    "The signed-in account could not be verified.".clone(),
+                )
+                return .Ok(actor)
+            }
+            if status == 401 {
+                return .Failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone())
+            }
+            if status == 403 {
+                return .Failure("permission".clone(), ACCOUNT_FORBIDDEN_MESSAGE.clone())
+            }
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                let location = lh.api.header_value(resp.headers, "location".clone())
+                if page_login_redirect(location) {
+                    return .Failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone())
+                }
+                return .Failure(
+                    "network".clone(),
+                    "The server returned an unexpected redirect.".clone(),
+                )
+            }
+            if status == 429 {
+                return .Failure("network".clone(), "Rate limited (HTTP 429).".clone())
+            }
+            if status >= 500 {
+                return .Failure("network".clone(), "Remote server error (HTTP ${status}).".clone())
+            }
+            if status == 404 {
+                return .Failure("not_found".clone(), "Not found (HTTP 404).".clone())
+            }
+            .Failure("network".clone(), "HTTP error (HTTP ${status}).".clone())
+        },
+    }
+}
+
+priv enum PageDetailFetch {
+    Ok(Vec<u8>)
+    Expired
+    Failure(str, str)
+}
+
+priv fn fetch_page_detail(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    path: str,
+    headers: str,
+) -> PageDetailFetch needs { lh.native.Native } {
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let empty = Vec.new<u8>()
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "GET",
+        lh.transport.lighthouse_origin(),
+        path,
+        cookie,
+        headers,
+        empty,
+        PAGE_TIMEOUT_MS,
+        SUMMARY_MAX_BYTES,
+    )
+    match response {
+        .Err(.BodyTooLarge) => .Failure(
+            "network".clone(),
+            "Binary download exceeds the configured size limit.".clone(),
+        ),
+        .Err(err) => .Failure("network".clone(), lh.transport.failure_message(err)),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 200 {
+                return .Ok(resp.body)
+            }
+            if status == 401 {
+                return .Expired
+            }
+            if status == 403 {
+                return .Failure("permission".clone(), "Permission denied (HTTP 403).".clone())
+            }
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                let location = lh.api.header_value(resp.headers, "location".clone())
+                if page_login_redirect(location) {
+                    return .Expired
+                }
+                return .Failure(
+                    "network".clone(),
+                    "The server returned an unexpected redirect.".clone(),
+                )
+            }
+            if status == 429 {
+                return .Failure("network".clone(), "Rate limited (HTTP 429).".clone())
+            }
+            if status >= 500 {
+                return .Failure("network".clone(), "Remote server error (HTTP ${status}).".clone())
+            }
+            if status == 404 {
+                return .Failure("not_found".clone(), "Not found (HTTP 404).".clone())
+            }
+            if status == 400 {
+                return .Failure("network".clone(), "Bad Request (HTTP 400).".clone())
+            }
+            if status == 409 {
+                return .Failure("network".clone(), "Conflict (HTTP 409).".clone())
+            }
+            if status == 410 {
+                return .Failure("network".clone(), "Gone (HTTP 410).".clone())
+            }
+            if status == 422 {
+                return .Failure("network".clone(), "Unprocessable Entity (HTTP 422).".clone())
+            }
+            .Failure("network".clone(), "HTTP error (HTTP ${status}).".clone())
+        },
+    }
+}
+
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
@@ -4964,6 +5464,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if args.len() >= 3 && args[2] == "start" {
         return run_start(args, cfg)
+    }
+    if args.len() >= 3 && args[2] == "page" {
+        return run_page(args, cfg)
     }
     if args.len() >= 3 && args[2] == "forget" {
         return lh.attempt_forget.run_forget(args)
@@ -5110,6 +5613,218 @@ priv fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         emit_out("${ok_envelope(value)}\n")
     } else {
         emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
+}
+
+priv fn run_page(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let parsed = match parse_status_args(args.clone()) {
+        .Help => {
+            emit_out(page_help())
+            return 0
+        },
+        .Usage => return usage_failure(
+            args,
+            3,
+            "lh student attempt page COURSE_ID QUIZ_ID [OPTIONS]",
+            "lh student attempt page",
+        ),
+        .Ok(value) => value,
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return attempt_failure(
+            "refused",
+            BUSY_LOCK_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer release_attempt_lock(lock_fd)
+    let cursor = match load_learner_cursor(parsed.course_id, parsed.quiz_id) {
+        .Absent => return attempt_failure(
+            "refused",
+            NOT_OPEN_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Unreadable => return attempt_failure(
+            "storage",
+            CHECKPOINT_UNREADABLE_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Malformed => return attempt_failure(
+            "validation",
+            CHECKPOINT_INVALID_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Unsafe => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Ok(value) => value,
+    }
+    if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
+        return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
+    }
+    let api = match open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+        .Ok(value) => value,
+        .Err(message) => return attempt_failure(
+            attempt_error_code(message.clone()),
+            message,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+        .Ok(value) => value,
+        .Failure(code, message) => return attempt_failure(code, message, parsed.json_output, .None),
+    }
+    if actor != cursor.actor_id {
+        return attempt_failure(
+            "refused",
+            OTHER_ACCOUNT_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.status == "submitted" {
+        return attempt_failure(
+            "refused",
+            SUBMITTED_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let settle_after = false
+    if cursor.status == "uncertain" {
+        if cursor.operation == "submit" {
+            return attempt_failure(
+                "refused",
+                SUBMIT_UNVERIFIED_MESSAGE,
+                parsed.json_output,
+                .None,
+            )
+        }
+        if cursor.operation != "answer" {
+            return attempt_failure(
+                "refused",
+                REOPEN_MESSAGE,
+                parsed.json_output,
+                .None,
+            )
+        }
+        settle_after = true
+    }
+    let paths = match cursor_page_request_paths(parsed.course_id, parsed.quiz_id, cursor.clone()) {
+        .Some(value) => value,
+        .None => return attempt_failure(
+            "validation",
+            CHECKPOINT_INVALID_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let page_path = paths.0
+    let referer_path = paths.1
+    let headers = document_headers(referer_path, true)
+    let body = match fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api,
+        page_path,
+        headers,
+    ) {
+        .Ok(value) => value,
+        .Expired => return attempt_failure(
+            "session_expired",
+            SESSION_EXPIRED_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+        .Failure(code, message) => return attempt_failure(code, message, parsed.json_output, .None),
+    }
+    let page_value = match lh.attempt_page.parse_learner_page_body(
+        body,
+        parsed.course_id,
+        parsed.quiz_id,
+        cursor.attempt_id,
+        cursor.page,
+    ) {
+        .Ok(value) => value,
+        .Invalid => return attempt_failure(
+            "validation",
+            NOT_CURRENT_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if settle_after {
+        match settle_uncertain_answer_cursor(parsed.course_id, parsed.quiz_id) {
+            .Ok => (),
+            .Failed => return attempt_failure(
+                "storage",
+                STORE_ERROR_MESSAGE,
+                parsed.json_output,
+                .None,
+            ),
+        }
+    }
+    let data = match page_success_data(page_value, cursor.timer.clone()) {
+        .Some(value) => value,
+        .None => return attempt_failure(
+            "storage",
+            STORE_ERROR_MESSAGE,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if parsed.json_output {
+        emit_out("${ok_envelope(data)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(data)}\n")
     }
     0
 }
@@ -5807,7 +6522,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         ),
         .Failure(_) => return start_unknown_result(parsed.json_output),
     }
-    let page_value = match parse_learner_page_body(
+    let page_value = match lh.attempt_page.parse_learner_page_body(
         page_body,
         parsed.course_id,
         parsed.quiz_id,
