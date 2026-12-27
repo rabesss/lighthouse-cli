@@ -733,6 +733,135 @@ def att_08_attempt_verify_in_progress_untimed(tc: Any) -> dict[str, Any]:
 
 
 @case(
+    "ATT-08-attempt-verify-status-unicode",
+    "verify matches Python listing control whitespace splitting and Unicode casefold while preserving receipt whitespace",
+    "ATT-08",
+)
+def att_08_attempt_verify_status_unicode(tc: Any) -> dict[str, Any]:
+    cursor_path, cookies, secrets = _setup_active(tc)
+    before_raw = cursor_path.read_bytes()
+    checks = 0
+
+    def _restore() -> None:
+        cursor_path.write_bytes(before_raw)
+        cursor_path.chmod(0o600)
+
+    def _run(
+        label: str,
+        listing: str,
+        receipt: str,
+        *,
+        outcome: str,
+    ) -> None:
+        nonlocal checks
+        _restore()
+        _install_verify_routes(
+            tc,
+            listing=_listing_reply(listing),
+            receipt=_receipt_reply(receipt),
+        )
+        result = tc.run(_verify_args())
+        tagged = _assertion_label(tc, label, ASSERT_PARITY)
+        if outcome == "not-submitted":
+            _assert_refusal(tc, result, tagged, NOT_SUBMITTED_MESSAGE)
+            assert_requests(
+                result,
+                [("GET", WHOAMI_PATH), ("GET", LISTING_PATH)],
+                tagged,
+                cookies=cookies,
+            )
+            if cursor_path.read_bytes() != before_raw:
+                raise AssertionError(f"{tagged}: cursor changed")
+        elif outcome == "unknown":
+            _failure(
+                tc,
+                result,
+                tagged,
+                native_code="unknown_outcome",
+                message=UNKNOWN_MESSAGE,
+            )
+            assert_requests(
+                result,
+                [("GET", WHOAMI_PATH), ("GET", LISTING_PATH), ("GET", RECEIPT_PATH)],
+                tagged,
+                cookies=cookies,
+            )
+            if cursor_path.read_bytes() != before_raw:
+                raise AssertionError(f"{tagged}: cursor changed")
+        else:
+            data = parse_success(tc, result, tagged)
+            _assert_submitted_data(
+                data,
+                tagged,
+                number=1,
+                score=None,
+                out_of=None,
+                percent=None,
+            )
+            assert_requests(
+                result,
+                [("GET", WHOAMI_PATH), ("GET", LISTING_PATH), ("GET", RECEIPT_PATH)],
+                tagged,
+                cookies=cookies,
+            )
+        assert_no_secrets_in_result(result, secrets, tagged)
+        checks += 1
+
+    valid_listing = _listing_page()
+    valid_receipt = _receipt_page()
+    for cp in (0x1C, 0x1D, 0x1E, 0x1F):
+        _run(
+            f"listing-separator-{cp:02x}",
+            _listing_page(row_extra=f"<td>In{chr(cp)}Progress</td>"),
+            valid_receipt,
+            outcome="not-submitted",
+        )
+    for label, row_extra in (
+        ("listing-sharp-s", "<td>In Progre\u00df</td>"),
+        ("listing-capital-sharp-s", "<td>IN PROGRE\u1e9e</td>"),
+        ("listing-long-s", "<td>In Progre\u017f\u017f</td>"),
+        ("control-listing-ascii", "<td>In Progress</td>"),
+        ("control-listing-nbsp", "<td>In\u00a0Progress</td>"),
+    ):
+        _run(
+            label,
+            _listing_page(row_extra=row_extra),
+            valid_receipt,
+            outcome="not-submitted",
+        )
+    _run(
+        "control-listing-template",
+        _listing_page(row_extra="<template><td>In Progress</td></template>"),
+        valid_receipt,
+        outcome="submitted",
+    )
+    for label, extra in (
+        ("receipt-sharp-s", "<p>Still In Progre\u00df</p>"),
+        ("receipt-capital-sharp-s", "<p>STILL IN PROGRE\u1e9e</p>"),
+        ("receipt-mixed-nodes", "<p>Still <b>In</b> Progre\u00df</p>"),
+        ("control-receipt-ascii", "<p>Still in progress</p>"),
+    ):
+        _run(
+            label,
+            valid_listing,
+            _receipt_page(extra=extra),
+            outcome="unknown",
+        )
+    for label, extra in (
+        ("control-receipt-x1c-inside", "<p>Still\x1cIn\x1cProgress</p>"),
+        ("control-receipt-nbsp-inside", "<p>Still In\u00a0Progress</p>"),
+    ):
+        _run(
+            label,
+            valid_listing,
+            _receipt_page(extra=extra),
+            outcome="submitted",
+        )
+    _run("control-submitted", valid_listing, valid_receipt, outcome="submitted")
+    return {"checks": checks, "read_only": True}
+
+
+@case(
     "ATT-08-attempt-verify-unknown-and-session",
     "verify refuses malformed or failed listings and receipts as unknown and propagates session expiry",
     "ATT-08",
