@@ -4,6 +4,16 @@ pub const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
 const NEEDS_YES_MESSAGE: str = "Operation cancelled. Use --yes for non-interactive quiz attempt changes."
 const NEEDS_OPT_IN_MESSAGE: str = "Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write."
 const MAX_ID: u64 = 999999999999999999
+const WHOAMI_PATH: str = "/d2l/api/lp/1.47/users/whoami"
+const SETTINGS_MESSAGE: str = "The quiz settings could not be read, so nothing was started."
+const NOT_CURRENT_MESSAGE: str = "Brightspace did not return a supported current page of this attempt. If the attempt changed elsewhere, run attempt start to continue it where Brightspace has it."
+const REFUSE_START_UNAVAILABLE: str = "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
+const REFUSE_START_PASSWORD: str = "This quiz needs a password, which the CLI does not support."
+const REFUSE_START_ROLE: str = "Brightspace does not let an impersonated role take a quiz."
+const REFUSE_START_BROWSER: str = "This quiz needs a browser step (such as LockDown Browser) that the CLI cannot do."
+const REFUSE_START_PROCESSING: str = "Brightspace is still submitting attempt {} after its time ran out, so nothing was started. Run attempt start again in a few minutes, or attempt verify if the CLI was taking that attempt."
+const SUMMARY_MAX_BYTES: u64 = 2097152
+const PAGE_TIMEOUT_MS: u64 = 30000
 
 priv struct StartArgs {
     course_id: u64
@@ -18,6 +28,29 @@ priv enum StartParse {
     Help
     Usage
     Ok(StartArgs)
+}
+
+priv struct SummaryData {
+    can_start: bool
+    can_continue: bool
+    impersonating: bool
+    has_pass: bool
+    has_password_input: bool
+    start_flag: bool
+    continue_flag: bool
+    can_take: bool
+    attempt_processing: Option<u64>
+    button: Option<str>
+}
+
+priv enum SummaryParse {
+    Ok(SummaryData)
+    Invalid
+}
+
+priv enum SummaryFetch {
+    Ok(Vec<u8>)
+    Failure(str)
 }
 
 pub fn attempt_help() -> str {
@@ -225,9 +258,634 @@ priv fn usage_failure(args: Vec<str>, from: u64, usage: str, path: str) -> u8 ne
     }
 }
 
+priv fn find_opt(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() {
+        return .None
+    }
+    try {
+        .Some(std.text.find_from(text, needle, from)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn is_attempt_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 || c == 11
+}
+
+priv fn is_re_ws(c: u8) -> bool {
+    is_attempt_space(c)
+}
+
+priv fn skip_re_ws(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && is_re_ws(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ascii_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn slice_equals(text: str, start: u64, expected: str) -> bool {
+    let width = expected.len()
+    if start > text.len() || text.len() - start < width {
+        return false
+    }
+    let part = text[start..start + width].clone()
+    part == expected
+}
+
+priv fn tag_end(html: str, start: u64) -> Option<u64> {
+    let q: u8 = 0
+    let i = start
+    while i < html.len() {
+        let c = html.byte(i)
+        if q != 0 {
+            if c == q {
+                q = 0
+            }
+        } else if c == '\'' || c == '"' {
+            q = c
+        } else if c == '>' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_open_tag(lower: str, tag: str, from: u64) -> Option<u64> {
+    let needle = "<$tag"
+    let at = from
+    while at < lower.len() {
+        let found = find_opt(lower, needle, at) ?? return .None
+        let after = found + needle.len()
+        if after < lower.len() {
+            let c = lower.byte(after)
+            if c == '>' || c == '/' || is_attempt_space(c) {
+                return .Some(found)
+            }
+        }
+        at = found + 1
+    }
+    .None
+}
+
+priv fn parse_tag_attrs(html: str, start: u64, end: u64) -> Vec<lh.html.Field> {
+    let attrs = Vec.new<lh.html.Field>()
+    let i = start
+    while i < end {
+        while i < end && is_attempt_space(html.byte(i)) {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let c = html.byte(i)
+        if c == '/' || c == '>' {
+            i += 1
+            continue
+        }
+        let name_start = i
+        while i < end {
+            let ch = html.byte(i)
+            if is_attempt_space(ch) || ch == '=' || ch == '/' || ch == '>' {
+                break
+            }
+            i += 1
+        }
+        if name_start == i {
+            i += 1
+            continue
+        }
+        let raw_name = "${html[name_start..i]}"
+        let name = std.text.ascii_lower_str(raw_name).clone()
+        while i < end && is_attempt_space(html.byte(i)) {
+            i += 1
+        }
+        let value = ""
+        if i < end && html.byte(i) == '=' {
+            i += 1
+            while i < end && is_attempt_space(html.byte(i)) {
+                i += 1
+            }
+            if i < end && (html.byte(i) == '\'' || html.byte(i) == '"') {
+                let q = html.byte(i)
+                i += 1
+                let val_start = i
+                while i < end && html.byte(i) != q {
+                    i += 1
+                }
+                value = html[val_start..i].clone()
+                if i < end {
+                    i += 1
+                }
+            } else {
+                let val_start = i
+                while i < end {
+                    let ch = html.byte(i)
+                    if is_attempt_space(ch) || ch == '>' {
+                        break
+                    }
+                    i += 1
+                }
+                value = html[val_start..i].clone()
+            }
+        }
+        attrs.push(lh.html.Field { name: name, value: value })
+    }
+    attrs
+}
+
+priv fn attr_value(attrs: Vec<lh.html.Field>, want: str) -> Option<str> {
+    for field in attrs {
+        if field.name == want {
+            return .Some(field.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn attr_present(attrs: Vec<lh.html.Field>, want: str) -> bool {
+    for field in attrs {
+        if field.name == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn attrs_hidden(attrs: Vec<lh.html.Field>) -> bool {
+    if attr_present(attrs.clone(), "hidden") {
+        return true
+    }
+    let class_value = attr_value(attrs.clone(), "class") ?? ""
+    for token in class_value.split(" ") {
+        if token == "d2l-hidden" {
+            return true
+        }
+    }
+    let style_value = attr_value(attrs, "style") ?? ""
+    let display_none = false
+    let visibility_hidden = false
+    for declaration in style_value.split(";") {
+        let colon = declaration.find(":") ?? continue
+        let prop = std.text.ascii_lower_str(declaration[..colon].trim()).trim()
+        let raw_value = std.text.ascii_lower_str(declaration[colon + 1..].trim())
+        // Strip an !important marker and collapse CSS whitespace.
+        let cut = raw_value.find("!important") ?? raw_value.len()
+        let mut_value = raw_value[..cut].trim()
+        if prop == "display" {
+            if mut_value == "none" {
+                display_none = true
+            }
+        } else if prop == "visibility" {
+            if mut_value == "hidden" || mut_value == "collapse" {
+                visibility_hidden = true
+            } else if mut_value == "visible" || mut_value == "initial" {
+                visibility_hidden = false
+            }
+        }
+    }
+    display_none || visibility_hidden
+}
+
+priv fn button_disabled(attrs: Vec<lh.html.Field>) -> bool {
+    if attr_present(attrs.clone(), "disabled") || attr_present(attrs, "inert") {
+        return true
+    }
+    let aria = attr_value(attrs, "aria-disabled") ?? ""
+    aria == "true"
+}
+
+priv fn mask_tag_block(html: str, tag: str) -> str {
+    let lower = std.text.ascii_lower_str(html)
+    let open_needle = "<$tag"
+    let close_needle = "</$tag"
+    let out = ""
+    let pos: u64 = 0
+    while pos < html.len() {
+        let open = find_opt(lower, open_needle, pos) ?? break
+        let after = open + open_needle.len()
+        if after < lower.len() {
+            let b = lower.byte(after)
+            if !(b == '>' || b == '/' || is_attempt_space(b)) {
+                let next = open + 1
+                out.push(html[pos..next])
+                pos = next
+                continue
+            }
+        }
+        let open_end = tag_end(html, open) ?? break
+        if open > pos {
+            out.push(html[pos..open])
+        }
+        let close = find_opt(lower, close_needle, open_end + 1) ?? return out
+        let close_end = tag_end(html, close) ?? return out
+        pos = close_end + 1
+    }
+    if pos < html.len() {
+        out.push(html[pos..])
+    }
+    out
+}
+
+priv fn strip_tags(html: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < html.len() {
+        let c = html.byte(i)
+        if c == '<' {
+            let gt = tag_end(html, i + 1) ?? html.len()
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            if gt >= html.len() {
+                break
+            }
+            i = gt + 1
+            continue
+        }
+        let next = find_opt(html, "<", i) ?? html.len()
+        out.push(html[i..next])
+        i = next
+    }
+    out
+}
+
+priv fn collapse_text(text: str) -> str {
+    let out = ""
+    let pending = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if !out.is_empty() {
+                pending = true
+            }
+        } else {
+            if pending {
+                out.push(" ")
+                pending = false
+            }
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn summary_text(html: str) -> str {
+    let without_scripts = mask_tag_block(html, "script")
+    let without_styles = mask_tag_block(without_scripts, "style")
+    let without_templates = mask_tag_block(without_styles, "template")
+    let stripped = strip_tags(without_templates)
+    collapse_text(lh.display.html_unescape(stripped))
+}
+
+priv fn script_texts(html: str) -> str {
+    let lower = std.text.ascii_lower_str(html)
+    let out = ""
+    let pos: u64 = 0
+    while pos < html.len() {
+        let open = find_open_tag(lower, "script", pos) ?? break
+        let open_end = tag_end(html, open) ?? break
+        let close = find_opt(lower, "</script", open_end + 1) ?? break
+        out.push(html[open_end + 1..close])
+        out.push("\n")
+        let close_end = tag_end(html, close) ?? html.len()
+        if close_end >= html.len() {
+            break
+        }
+        pos = close_end + 1
+    }
+    out
+}
+
+priv fn flag_bool(scripts: str, name: str) -> Option<bool> {
+    let count: u64 = 0
+    let value = false
+    let at: u64 = 0
+    while at < scripts.len() {
+        let found = find_opt(scripts, "var", at) ?? break
+        at = found + 3
+        if found > 0 && ascii_word_byte(scripts.byte(found - 1)) {
+            continue
+        }
+        if at >= scripts.len() || !is_re_ws(scripts.byte(at)) {
+            continue
+        }
+        let i = skip_re_ws(scripts, at)
+        if !slice_equals(scripts, i, name) {
+            continue
+        }
+        i += name.len()
+        if i < scripts.len() && ascii_word_byte(scripts.byte(i)) {
+            continue
+        }
+        i = skip_re_ws(scripts, i)
+        if i >= scripts.len() || scripts.byte(i) != '=' {
+            continue
+        }
+        i = skip_re_ws(scripts, i + 1)
+        let parsed = false
+        if slice_equals(scripts, i, "true") {
+            parsed = true
+            i += 4
+        } else if slice_equals(scripts, i, "false") {
+            parsed = false
+            i += 5
+        } else {
+            continue
+        }
+        i = skip_re_ws(scripts, i)
+        if i >= scripts.len() || scripts.byte(i) != ';' {
+            continue
+        }
+        count += 1
+        value = parsed
+        at = i + 1
+    }
+    if count != 1 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn collect_markers(text: str, suffix: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let prefix = "(Attempt "
+    let at: u64 = 0
+    while at < text.len() {
+        let found = find_opt(text, prefix, at) ?? break
+        let digits_start = found + prefix.len()
+        let mut_pos = digits_start
+        while mut_pos < text.len() && mut_pos - digits_start < 7 {
+            let c = text.byte(mut_pos)
+            if c < '0' || c > '9' {
+                break
+            }
+            mut_pos += 1
+        }
+        let digit_count = mut_pos - digits_start
+        if digit_count > 0 && digit_count <= 6 &&
+           slice_equals(text, mut_pos, suffix) {
+            let raw = text[digits_start..mut_pos].clone()
+            let number = std.num.parse_u64(raw) ?? 0
+            out.push(number)
+            at = mut_pos + suffix.len()
+            continue
+        }
+        at = found + 1
+    }
+    out
+}
+
+priv fn active_button_labels(html: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(html)
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    while at < html.len() {
+        let open = find_open_tag(lower, "button", at) ?? break
+        let open_end = tag_end(html, open) ?? break
+        at = open_end + 1
+        let attrs = parse_tag_attrs(html, open + 7, open_end)
+        if button_disabled(attrs.clone()) || attrs_hidden(attrs) {
+            continue
+        }
+        let close = find_opt(lower, "</button", open_end + 1) ?? html.len()
+        let inner = if close > open_end + 1 {
+            html[open_end + 1..close].clone()
+        } else {
+            ""
+        }
+        let label = collapse_text(lh.display.html_unescape(strip_tags(inner)))
+        if label == "Start Quiz!" || label == "Continue Quiz..." {
+            out.push(label)
+        }
+        if close >= html.len() {
+            break
+        }
+        let close_end = tag_end(html, close) ?? html.len()
+        at = close_end + 1
+    }
+    out
+}
+
+priv fn summary_has_password_input(html: str) -> bool {
+    let lower = std.text.ascii_lower_str(html)
+    let at: u64 = 0
+    while at < html.len() {
+        let open = find_open_tag(lower, "input", at) ?? break
+        let open_end = tag_end(html, open) ?? break
+        at = open_end + 1
+        let attrs = parse_tag_attrs(html, open + 6, open_end)
+        let input_type = attr_value(attrs.clone(), "type") ?? ""
+        if std.text.eq_ignore_ascii_case(input_type, "password") {
+            return true
+        }
+        let name = attr_value(attrs, "name") ?? ""
+        if name == "password" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_summary(body: Vec<u8>, course_id: u64, quiz_id: u64) -> SummaryParse {
+    if body.len() > SUMMARY_MAX_BYTES {
+        return .Invalid
+    }
+    let html = std.text.from_utf8_lossy(body)
+    let lower = std.text.ascii_lower_str(html)
+    let form_count: u64 = 0
+    let form_at: u64 = 0
+    while form_at < html.len() {
+        let form = find_open_tag(lower, "form", form_at) ?? break
+        form_count += 1
+        form_at = form + 5
+    }
+    if form_count != 1 {
+        return .Invalid
+    }
+    let scripts = script_texts(html)
+    let impersonating = match flag_bool(scripts.clone(), "isImpersonatingRole") {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let can_take = match flag_bool(scripts.clone(), "canTakeQuiz") {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let start_flag = match flag_bool(scripts.clone(), "startQuiz") {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let continue_flag = match flag_bool(scripts.clone(), "continueQuiz") {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let has_pass = match flag_bool(scripts, "hasPass") {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let button_html = mask_tag_block(
+        mask_tag_block(mask_tag_block(html.clone(), "script"), "style"),
+        "template",
+    )
+    let labels = active_button_labels(button_html)
+    if labels.len() > 1 {
+        return .Invalid
+    }
+    let text = summary_text(html.clone())
+    let progress = collect_markers(text.clone(), " in progress)")
+    let processing = collect_markers(text.clone(), " is being processed)")
+    if progress.len() + processing.len() > 1 {
+        return .Invalid
+    }
+    let has_attempt_marker = progress.len() > 0 || processing.len() > 0
+    if has_attempt_marker != continue_flag {
+        return .Invalid
+    }
+    if processing.len() > 0 && (start_flag || labels.len() > 0) {
+        return .Invalid
+    }
+    let takeable = can_take && !impersonating
+    let can_start = takeable && start_flag && !continue_flag
+    let can_continue = takeable && continue_flag && !start_flag && processing.len() == 0
+    let attempt_processing: Option<u64> = if processing.len() > 0 {
+        .Some(processing[0])
+    } else {
+        .None
+    }
+    let button: Option<str> = if labels.len() > 0 {
+        .Some(labels[0].clone())
+    } else {
+        .None
+    }
+    .Ok(SummaryData {
+        can_start: can_start,
+        can_continue: can_continue,
+        impersonating: impersonating,
+        has_pass: has_pass,
+        has_password_input: summary_has_password_input(html.clone()),
+        start_flag: start_flag,
+        continue_flag: continue_flag,
+        can_take: can_take,
+        attempt_processing: attempt_processing,
+        button: button,
+    })
+}
+
+priv fn valid_quiz_settings(quiz: std.json.Value) -> bool {
+    if !quiz.is_object() {
+        return false
+    }
+    let time_limit = quiz.get_view("SubmissionTimeLimit") ?? return false
+    if !time_limit.is_object() {
+        return false
+    }
+    let enforced_value = time_limit.get_view("IsEnforced") ?? return false
+    let enforced = enforced_value.as_bool() ?? return false
+    let backwards_value = quiz.get_view("PreventMovingBackwards") ?? return false
+    let _backwards = backwards_value.as_bool() ?? return false
+    if enforced {
+        let minutes_value = time_limit.get_view("TimeLimitValue") ?? return false
+        let minutes = minutes_value.as_u64() ?? return false
+        if minutes < 1 {
+            return false
+        }
+    }
+    let attempts = quiz.get_view("AttemptsAllowed") ?? return false
+    if !attempts.is_object() {
+        return false
+    }
+    let unlimited_value = attempts.get_view("IsUnlimited") ?? return false
+    let unlimited = unlimited_value.as_bool() ?? return false
+    if !unlimited {
+        let allowed_value = attempts.get_view("NumberOfAttemptsAllowed") ?? return false
+        let allowed = allowed_value.as_u64() ?? return false
+        if allowed < 1 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fetch_summary(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+) -> SummaryFetch needs { lh.native.Native } {
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let path = "/d2l/lms/quizzing/user/quiz_summary.d2l?qi=${quiz_id}&ou=${course_id}"
+    let headers = "Upgrade-Insecure-Requests: 1\r\nCache-Control: max-age=0\r\n"
+    let empty = Vec.new<u8>()
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "GET",
+        lh.transport.lighthouse_origin(),
+        path,
+        cookie,
+        headers,
+        empty,
+        PAGE_TIMEOUT_MS,
+        SUMMARY_MAX_BYTES,
+    )
+    match response {
+        .Err(.BodyTooLarge) => .Failure("Binary download exceeds the configured size limit."),
+        .Err(err) => .Failure(lh.transport.failure_message(err)),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 200 {
+                return .Ok(resp.body)
+            }
+            if status == 401 || status == 403 {
+                return .Failure("Session expired. Run: lh auth login")
+            }
+            if status == 404 {
+                return .Failure("Not found (HTTP 404).")
+            }
+            if status == 429 {
+                return .Failure("Rate limited (HTTP 429).")
+            }
+            if status >= 500 {
+                return .Failure("Remote server error (HTTP ${status}).")
+            }
+            return .Failure("HTTP error (HTTP ${status}).")
+        },
+    }
+}
+
+priv fn attempt_error_code(message: str) -> str {
+    let lowered = std.text.lower(message.clone())
+    if lowered.starts_with("session expired.") || lowered.starts_with("no cookies found.") {
+        return "session_expired"
+    }
+    if lowered.starts_with("permission denied (http 403)") {
+        return "permission"
+    }
+    if lowered.starts_with("remote server error") || lowered.starts_with("rate limited (http") ||
+       lowered.starts_with("network error.") || lowered.starts_with("the server returned an unexpected redirect.") {
+        return "network"
+    }
+    if lowered.starts_with("not found (http") {
+        return "not_found"
+    }
+    if lowered == "command failed." {
+        return "storage"
+    }
+    "validation"
+}
+
 pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
 } {
     if args.len() == 2 || (args.len() >= 3 && args[2] == "--help") {
         emit_out(attempt_help())
@@ -247,6 +905,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
 priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
 } {
     let parsed = match parse_start_args(args.clone()) {
         .Help => {
@@ -289,9 +950,150 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if !parsed.allow_real {
         return attempt_failure("refused", NEEDS_OPT_IN_MESSAGE, parsed.json_output, .None)
     }
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(value) => value,
+        .Err(message) => {
+            return attempt_failure(
+                attempt_error_code(message.clone()),
+                message,
+                parsed.json_output,
+                .None,
+            )
+        },
+    }
+    let who = match lh.api.get_value(mut api, WHOAMI_PATH) {
+        .Ok(value) => value,
+        .Err(message) => {
+            return attempt_failure(
+                attempt_error_code(message.clone()),
+                message,
+                parsed.json_output,
+                .None,
+            )
+        },
+    }
+    if !who.is_object() {
+        return attempt_failure(
+            "validation",
+            "The signed-in account could not be verified.",
+            parsed.json_output,
+            .None,
+        )
+    }
+    let identifier = who.get_view("Identifier") ?? return attempt_failure(
+        "validation",
+        "The signed-in account could not be verified.",
+        parsed.json_output,
+        .None,
+    )
+    let actor = identifier.as_u64() ?? return attempt_failure(
+        "validation",
+        "The signed-in account could not be verified.",
+        parsed.json_output,
+        .None,
+    )
+    if actor == 0 || actor >= 1000000000000000000 {
+        return attempt_failure(
+            "validation",
+            "The signed-in account could not be verified.",
+            parsed.json_output,
+            .None,
+        )
+    }
+    let quiz_path = "/d2l/api/le/1.93/${parsed.course_id}/quizzes/${parsed.quiz_id}"
+    let quiz = match lh.api.get_value(mut api, quiz_path) {
+        .Ok(value) => value,
+        .Err(message) => {
+            return attempt_failure(
+                attempt_error_code(message.clone()),
+                message,
+                parsed.json_output,
+                .None,
+            )
+        },
+    }
+    if !valid_quiz_settings(quiz) {
+        return attempt_failure("validation", SETTINGS_MESSAGE, parsed.json_output, .None)
+    }
+    let body = match fetch_summary(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        parsed.course_id,
+        parsed.quiz_id,
+    ) {
+        .Ok(value) => value,
+        .Failure(message) => {
+            return attempt_failure(
+                attempt_error_code(message.clone()),
+                message,
+                parsed.json_output,
+                .None,
+            )
+        },
+    }
+    let summary = match parse_summary(body, parsed.course_id, parsed.quiz_id) {
+        .Ok(value) => value,
+        .Invalid => {
+            return attempt_failure(
+                "validation",
+                NOT_CURRENT_MESSAGE,
+                parsed.json_output,
+                .None,
+            )
+        },
+    }
+    if summary.attempt_processing is .Some(number) {
+        let message = std.text.replace(
+            REFUSE_START_PROCESSING,
+            "{}",
+            "${number}",
+        )
+        return attempt_failure("refused", message, parsed.json_output, .None)
+    }
+    if summary.impersonating {
+        return attempt_failure(
+            "refused",
+            REFUSE_START_ROLE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if summary.has_pass || summary.has_password_input {
+        return attempt_failure(
+            "refused",
+            REFUSE_START_PASSWORD,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if !(summary.can_start || summary.can_continue) {
+        return attempt_failure(
+            "refused",
+            REFUSE_START_UNAVAILABLE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    let expected_button = if summary.can_continue {
+        "Continue Quiz..."
+    } else {
+        "Start Quiz!"
+    }
+    let button_ok = match summary.button {
+        .Some(label) => label == expected_button,
+        .None => false,
+    }
+    if !button_ok {
+        return attempt_failure(
+            "refused",
+            REFUSE_START_UNAVAILABLE,
+            parsed.json_output,
+            .None,
+        )
+    }
     return attempt_failure(
         "validation",
-        "The quiz settings could not be read, so nothing was started.",
+        "Attempt start is not implemented yet.",
         parsed.json_output,
         .None,
     )

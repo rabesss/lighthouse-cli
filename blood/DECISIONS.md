@@ -783,3 +783,37 @@ fixture sha256
 `/tmp/lh-fb-06-native-stdout-clean.json`. No auth, CLI/shared edge tests or
 non-feedback prompt paths changed; coverage remains 100 done / 59 not started /
 159.
+
+## Learner attempt start limit-reached slice checkpoint
+
+Integrated the incremental guard3 patches from
+`rewrite/att-01-start-limit.zip` on top of the recovered dry-run slice, limited
+to `blood/lh/attempt.blood` (sha256
+`92ae5780b8b7e83a80af587d14d2a2b0f7f857e3375bddbcf441dc7d65692df0`) and
+`blood/tests/write_parity/cases_attempt.py` (sha256
+`edfd01e5846ffafb27230b15af316812bfe73e89c41e684f643ba3d81140e107`). Native
+`student attempt start --yes --allow-real-graded-attempt --json` now opens the
+stored session, GETs `whoami` and the LE 1.93 quiz settings, validates strict
+settings booleans and positive limits, GETs the summary page with reload
+headers, and parses the five summary flags, enabled button labels, progress
+and processing markers, and password inputs. Refusals follow the reference
+order (processing, impersonated role, password flag or input, out-of-attempts
+`REFUSE_START_UNAVAILABLE`, then button mismatch) and use the `refused`
+failure envelope with raw message on stderr. The slice only performs GETs: no
+POST, no `learner-10-20.json` cursor, and no config change beyond ignored lock
+files. Integrated fixture sha256
+`b470e64dcd4be4fac0b9bad6c244bff8eae680135fe0c3fa8b54c981877f5119` passed
+`--filter ATT-01` two-sided: 2 reference / 2 native cases, covering the new
+`ATT-01-attempt-start-limit-reached` exact `GET whoami`, `GET quiz detail`,
+`GET summary`, refusal message, zero writes and prior dry-run scenario; JSON
+`/tmp/lh-att-01-slice2-integrated.json` (sha256
+`b1621faa343c26534c4728910d4ae525f75b1306f8fa44e25993ce59f47314c7`).
+Positive Start/Continue form POST, protection bootstrap, `opens_at` details
+and cursor writes remain intentionally unimplemented; a valid startable
+summary still stops at the internal validation guard. `ATT-01` remains not
+started in coverage (100 done / 59 not started / 159); this is partial
+evidence only and no other ATT rows, auth tests or shared CLI edge tests were
+opened. Source archive `rewrite/att-01-start-limit.zip`; guard3 evidence
+`rewrite/att-01-evidence/write-parity-limit.json` and
+`rewrite/att-01-evidence/write-parity-slice2-recheck.json`; integrated
+evidence `rewrite/att-01-evidence/write-parity-slice2-integrated.json`.
