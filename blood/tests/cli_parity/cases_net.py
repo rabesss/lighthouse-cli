@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from auth_parity.harness import Reply
@@ -236,6 +239,231 @@ def net_05_config_concurrent_failure(tc: TargetCase) -> dict[str, Any]:
 
     _raise_collected("NET-05 config concurrency/failure failed", failures)
     return {"concurrent_writers": 2, "failures": 2}
+
+
+_RACE_NATIVE_PAIRS = 600
+_RACE_REFERENCE_PAIRS = 40
+
+
+def _race_reset_env(tc: TargetCase, home: os.PathLike[str], cfg: os.PathLike[str]) -> dict[str, str]:
+    env = tc.build_env()
+    env["HOME"] = str(home)
+    env["LH_CONFIG_DIR"] = str(cfg)
+    env["LIGHTHOUSE_CONFIG_DIR"] = str(cfg)
+    return env
+
+
+def _assert_race_result(tc: TargetCase, result: Result, label: str) -> None:
+    if result.exit_code != 0:
+        raise AssertionError(
+            f"{label}: exit={result.exit_code} stdout={result.stdout[:200]!r} "
+            f"stderr={result.stderr[:200]!r}"
+        )
+    if result.stderr.strip():
+        raise AssertionError(f"{label}: stderr={result.stderr[:200]!r}")
+    assert_one_strict_json(tc, result, label)
+    if parse_success(tc, result, label) != []:
+        raise AssertionError(f"{label}: payload mismatch")
+    if result.requests:
+        raise AssertionError(f"{label}: contacted fixture")
+
+
+def _assert_fresh_config(cfg: os.PathLike[str], label: str) -> None:
+    root = Path(cfg)
+    if not root.is_dir() or root.is_symlink():
+        raise AssertionError(f"{label}: config dir missing or not a real directory")
+    assert_modes(root, 0o700)
+    config_file = root / "course-config.json"
+    if not config_file.is_file() or config_file.is_symlink():
+        raise AssertionError(f"{label}: course-config.json missing or not a regular file")
+    assert_modes(config_file, 0o600)
+    if json.loads(config_file.read_text(encoding="utf-8")) != {"tracked_courses": {}}:
+        raise AssertionError(f"{label}: course-config.json content mismatch")
+    assert_no_tmp_files(root)
+
+
+def _race_concurrent_pairs(
+    tc: TargetCase,
+    *,
+    missing_pairs: int,
+    existing_pairs: int,
+) -> dict[str, int]:
+    args = _own_reset_args(tc)
+    argv = tc.command(args)
+    failures: list[str] = []
+    base_env = tc.build_env()
+    for preexisting, count in ((False, missing_pairs), (True, existing_pairs)):
+        mode = "existing" if preexisting else "missing"
+        for index in range(count):
+            label = f"NET-05 race {mode} {index}"
+            home = tempfile.mkdtemp(prefix="lh-net05-race-", dir=str(tc.root))
+            try:
+                os.chmod(home, 0o700)
+                cfg = os.path.join(home, "cfg")
+                if preexisting:
+                    os.mkdir(cfg, 0o700)
+                env = dict(base_env)
+                env["HOME"] = home
+                env["LH_CONFIG_DIR"] = cfg
+                env["LIGHTHOUSE_CONFIG_DIR"] = cfg
+                mark = tc.fixture.state.snapshot()
+                procs = [
+                    subprocess.Popen(
+                        argv,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        cwd=home,
+                        env=env,
+                    )
+                    for _ in range(2)
+                ]
+                outputs = [proc.communicate(timeout=30) for proc in procs]
+                requests = tc.fixture.state.since(mark)
+                results = [
+                    Result(
+                        target=tc.kind,
+                        exit_code=proc.returncode,
+                        stdout=stdout.decode("utf-8", errors="replace"),
+                        stderr=stderr.decode("utf-8", errors="replace"),
+                        duration=0.0,
+                        requests=requests if proc_index == 0 else [],
+                        argv=args,
+                    )
+                    for proc_index, (proc, (stdout, stderr)) in enumerate(
+                        zip(procs, outputs, strict=True)
+                    )
+                ]
+                for proc_index, result in enumerate(results):
+                    _assert_race_result(tc, result, f"{label} process {proc_index}")
+                if os.path.islink(cfg) or not os.path.isdir(cfg):
+                    raise AssertionError(f"{label}: config dir is not a real directory")
+                _assert_fresh_config(cfg, label)
+            except AssertionError as exc:
+                failures.append(str(exc))
+            finally:
+                shutil.rmtree(home, ignore_errors=True)
+    _raise_collected("NET-05 fresh-home concurrent reset failed", failures)
+    return {"missing_pairs": missing_pairs, "existing_pairs": existing_pairs}
+
+
+@case(
+    "NET-05-config-concurrent-fresh-homes",
+    "repeated concurrent config resets in fresh homes never fail mkdir races; symlink/file/mode controls hold",
+    "NET-05",
+)
+def net_05_config_concurrent_fresh_homes(tc: TargetCase) -> dict[str, Any]:
+    pairs = _RACE_NATIVE_PAIRS if tc.is_native else _RACE_REFERENCE_PAIRS
+    observations = _race_concurrent_pairs(
+        tc,
+        missing_pairs=pairs,
+        existing_pairs=pairs,
+    )
+
+    # Symlinked config directory is rejected without touching the outside target.
+    home = tempfile.mkdtemp(prefix="lh-net05-control-", dir=str(tc.root))
+    try:
+        os.chmod(home, 0o700)
+        outside = os.path.join(home, "outside")
+        os.mkdir(outside, 0o700)
+        marker = os.path.join(outside, "marker.txt")
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("OUTSIDE_MARKER")
+        os.chmod(marker, 0o600)
+        link = os.path.join(home, "cfg-link")
+        os.symlink(outside, link)
+        _run_fresh_reset_failure(tc, home, link, "NET-05 symlink dir")
+        if not os.path.islink(link) or os.readlink(link) != outside:
+            raise AssertionError("NET-05 symlink dir: symlink changed")
+        if Path(marker).read_text(encoding="utf-8") != "OUTSIDE_MARKER":
+            raise AssertionError("NET-05 symlink dir: outside marker changed")
+        if os.path.exists(os.path.join(outside, "course-config.json")):
+            raise AssertionError("NET-05 symlink dir: wrote through symlink")
+
+        file_dir = os.path.join(home, "file-cfg")
+        blocker = os.path.join(home, "blocker")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("BLOCKER_MARKER")
+        os.chmod(blocker, 0o600)
+        _run_fresh_reset_failure(tc, home, os.path.join(blocker, "cfg"), "NET-05 file parent")
+        if Path(blocker).read_text(encoding="utf-8") != "BLOCKER_MARKER":
+            raise AssertionError("NET-05 file parent: blocker changed")
+
+        os.mkdir(file_dir, 0o700)
+        outside_file = os.path.join(home, "outside-config.json")
+        with open(outside_file, "w", encoding="utf-8") as handle:
+            handle.write("OUTSIDE_CONFIG_MARKER")
+        file_link = os.path.join(file_dir, "course-config.json")
+        os.symlink(outside_file, file_link)
+        _run_fresh_reset_failure(tc, home, file_dir, "NET-05 symlink config file")
+        if not os.path.islink(file_link) or os.readlink(file_link) != outside_file:
+            raise AssertionError("NET-05 symlink config file: symlink changed")
+        if Path(outside_file).read_text(encoding="utf-8") != "OUTSIDE_CONFIG_MARKER":
+            raise AssertionError("NET-05 symlink config file: outside file changed")
+
+        umask_home = os.path.join(home, "umask")
+        os.mkdir(umask_home, 0o700)
+        umask_cfg = os.path.join(umask_home, "cfg")
+        umask_result = run_with_umask(
+            tc,
+            _own_reset_args(tc),
+            0o200,
+            extra_env={
+                "HOME": umask_home,
+                "LH_CONFIG_DIR": umask_cfg,
+                "LIGHTHOUSE_CONFIG_DIR": umask_cfg,
+            },
+        )
+        _assert_race_result(tc, umask_result, "NET-05 fresh umask")
+        if not os.path.isdir(umask_cfg) or os.path.islink(umask_cfg):
+            raise AssertionError("NET-05 fresh umask: config dir missing")
+        assert_modes(Path(umask_cfg), 0o700)
+        umask_file = Path(umask_cfg) / "course-config.json"
+        assert_modes(umask_file, 0o600 & ~0o200)
+        assert_no_tmp_files(Path(umask_cfg))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    observations["controls"] = 4
+    return observations
+
+
+def _run_fresh_reset_failure(
+    tc: TargetCase,
+    home: os.PathLike[str],
+    cfg: os.PathLike[str],
+    label: str,
+) -> Result:
+    args = _own_reset_args(tc)
+    argv = tc.command(args)
+    env = _race_reset_env(tc, home, cfg)
+    mark = tc.fixture.state.snapshot()
+    started = time.monotonic()
+    completed = subprocess.run(
+        argv,
+        input=b"",
+        capture_output=True,
+        cwd=str(home),
+        env=env,
+        timeout=30.0,
+    )
+    result = Result(
+        target=tc.kind,
+        exit_code=completed.returncode,
+        stdout=completed.stdout.decode("utf-8", errors="replace"),
+        stderr=completed.stderr.decode("utf-8", errors="replace"),
+        duration=time.monotonic() - started,
+        requests=tc.fixture.state.since(mark),
+        argv=args,
+    )
+    _json_failure(
+        tc,
+        result,
+        label,
+        expected_message="Command failed.",
+        expected_payload={"courses": []},
+        stderr_line="Error: Command failed.",
+    )
+    return result
 
 
 @case(

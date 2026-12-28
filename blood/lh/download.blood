@@ -1248,7 +1248,11 @@ priv fn make_dir_ok(path: str) -> bool needs { std.sys.Fs } {
                 std.sys.IoError { .. } => false,
             }
             if !made {
-                return false
+                // Another process may have created it first; accept only a real directory.
+                let raced = lstat_opt(prefix.clone()) ?? return false
+                if raced.kind is .Symlink || !(raced.kind is .Dir) {
+                    return false
+                }
             }
         }
     }
