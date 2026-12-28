@@ -1485,7 +1485,7 @@ def read_failed_renewal_skips_browser(tc: TargetCase) -> dict[str, Any]:
     old_step = auth_step(tc)
     flow_new = make_flow(
         "S24G",
-        post_password="error",
+        post_password="error",  # pragma: allowlist secret
         error_code=50126,
         error_text="upstream rejected SYNTHSHARED-241",
     )

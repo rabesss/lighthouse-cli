@@ -175,7 +175,7 @@ def cfg_06_setup_hardening(tc: TargetCase) -> dict[str, Any]:
     ]
     routes = {("GET", ENROLLMENTS_PATH): json_reply(enrollment_page(items))}
     install_routes(tc, routes)
-    stored_secret = "password=STORED_SECRET"
+    stored_secret = "password=STORED_SECRET"  # pragma: allowlist secret
     stored_control = "Sem IV\x1b[31m"
     write_course_config(
         tc,
@@ -228,7 +228,7 @@ def cfg_06_setup_hardening(tc: TargetCase) -> dict[str, Any]:
     write_course_config(tc, {"1001": {"name": stored_secret, "semester": stored_control}})
     before = config_path(tc).read_bytes()
     install_routes(tc, routes)
-    input_secret = "password=SELECT_INPUT_SECRET"
+    input_secret = "password=SELECT_INPUT_SECRET"  # pragma: allowlist secret
     unmatched = run_config(tc, "setup", stdin=f"{input_secret}\n")
     expect_exit(unmatched, 1, "CFG-06 unmatched")
     expect_no_stderr(unmatched, "CFG-06 unmatched")
@@ -252,7 +252,7 @@ def cfg_06_setup_hardening(tc: TargetCase) -> dict[str, Any]:
 @case("CFG-02", "config course list JSON/human, sanitization, malformed siblings and no mutation", "CFG-02")
 def cfg_02_list(tc: TargetCase) -> dict[str, Any]:
     oversized_id = "9" * 5000
-    local_secret = "password=LOCAL_SECRET"
+    local_secret = "password=LOCAL_SECRET"  # pragma: allowlist secret
     unsafe_semester = "Sem V\x1b[31m"
     write_course_config(
         tc,
@@ -476,7 +476,7 @@ def cfg_03_add(tc: TargetCase) -> dict[str, Any]:
     if config_path(tc).read_bytes() != before:
         raise AssertionError("CFG-03 failed add modified config")
 
-    selector_secret = "password=ADD_SELECTOR_SECRET"
+    selector_secret = "password=ADD_SELECTOR_SECRET"  # pragma: allowlist secret
     install_routes(tc, routes)
     missing_json = run_config(tc, "add", course=selector_secret, json_output=True)
     raw_doc, message = parse_failure(tc, missing_json, "CFG-03 not found json")
@@ -1568,7 +1568,7 @@ def cfg_13_selectors(tc: TargetCase) -> dict[str, Any]:
     assert_requests(ambiguous, [("GET", ENROLLMENTS_PATH)], "CFG-13 ambiguous", cookies=cookies)
 
     # Not-found selector secret is never echoed (JSON and human).
-    selector_secret = "password=SELECTOR_SECRET"
+    selector_secret = "password=SELECTOR_SECRET"  # pragma: allowlist secret
     install_routes(tc, routes)
     not_found = run_grade_list(tc, selector_secret, json_output=True)
     raw_doc, message = parse_failure(tc, not_found, "CFG-13 not found json")

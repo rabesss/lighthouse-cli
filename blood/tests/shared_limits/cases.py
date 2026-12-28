@@ -65,7 +65,7 @@ CASES, case = case_registry()
 API_LE_PATH = "/d2l/api/le/1.93"
 NETWORK_ERROR = "Network error. Check your connection and try again."
 TIMEOUT_MESSAGE = "2FA verification timed out waiting for approval."
-EMPTY_PASSWORD_NATIVE = "Password cannot be empty."
+EMPTY_PASSWORD_NATIVE = "Password cannot be empty."  # pragma: allowlist secret
 EMPTY_PASSWORD_REFERENCE = (
     "Authentication failed. Check your credentials and try again."
 )
@@ -473,7 +473,7 @@ def grades_429_retry_after_capped_60_seconds(tc: TargetCase) -> dict[str, Any]:
     cookies, cookie_secrets = seed_cookies(tc, synthetic_cookies("L02R"))
     secrets = {
         **cookie_secrets,
-        "body_secret": "RATE_LIMIT_3600_BODY_SECRET",
+        "body_secret": "RATE_LIMIT_3600_BODY_SECRET",  # pragma: allowlist secret
         "passphrase": DEFAULT_PASSPHRASE,
     }
     course = 2204

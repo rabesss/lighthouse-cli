@@ -526,7 +526,7 @@ def att_10_images_url_rules(tc: Any) -> dict[str, Any]:
     prompt_parts = [
         '<img src="https://cdn.example/tri.png" alt="ext">',
         '<img src="http://lighthouse.manipal.edu/content/http.png" alt="http">',
-        '<img src="https://user:pass@lighthouse.manipal.edu/content/cred.png" alt="cred">',
+        '<img src="https://user:pass@lighthouse.manipal.edu/content/cred.png" alt="cred">',  # pragma: allowlist secret
         '<img src="https://lighthouse.manipal.edu:8443/content/port.png" alt="port">',
         '<img src="/d2l/lms/quizzing/user/attempt/x.png" alt="action">',
         '<img src="/D2L/LMS/Quizzing/user/x.png" alt="case-action">',

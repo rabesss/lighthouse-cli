@@ -705,7 +705,7 @@ def grades_non_finite_bounded_projection(tc: TargetCase) -> dict[str, Any]:
         ' {"Id": 42, "Name": "Bad\\u0007Name", "Weight": "10%",'
         ' "GradeType": "Letter", "MaxPoints": 10,'
         ' "Nested": {"token": "GRADE_NESTED_SECRET",'
-        ' "deep": [[[[{"secret": "GRADE_DEEP_SECRET"}]]]]}}]'
+        ' "deep": [[[[{"secret": "GRADE_DEEP_SECRET"}]]]]}}]'  # pragma: allowlist secret
     )
     values_body = (
         '{"Objects": ['

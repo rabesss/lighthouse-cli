@@ -48,7 +48,7 @@ REFUSE_START_PROCESSING = (
     "Brightspace is still submitting attempt {} after its time ran out, so nothing was started. "
     "Run attempt start again in a few minutes, or attempt verify if the CLI was taking that attempt."
 )
-REFUSE_START_PASSWORD = "This quiz needs a password, which the CLI does not support."
+REFUSE_START_PASSWORD = "This quiz needs a password, which the CLI does not support."  # pragma: allowlist secret
 REFUSE_START_ROLE = "Brightspace does not let an impersonated role take a quiz."
 REFUSE_START_UNAVAILABLE = (
     "This quiz cannot be started or continued now (closed, not yet open or out of attempts)."
@@ -192,7 +192,7 @@ def att_01_attempt_start_refuses_processing(tc: Any) -> dict[str, Any]:
         can_take="true",
         start="false",
         resume="true",
-        password="false",
+        password="false",  # pragma: allowlist secret
         button=None,
         processing="(Attempt 777 is being processed)",
     )
@@ -516,7 +516,7 @@ def att_01_attempt_start_password_and_role(tc: Any) -> dict[str, Any]:
             _summary_page(
                 start="true",
                 resume="false",
-                password="true",
+                password="true",  # pragma: allowlist secret
                 button="Start Quiz!",
             ),
             REFUSE_START_PASSWORD,

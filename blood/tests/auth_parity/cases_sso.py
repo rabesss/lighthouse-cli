@@ -68,9 +68,9 @@ from .store_helpers import (
 
 ORIGIN = D2L
 SYNTH_OTP = "482913"
-SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"  # pragma: allowlist secret
 USER = "student@manipal.edu"
-PASSWORD = "SYNTHPW-SHARED-90!x"
+PASSWORD = "SYNTHPW-SHARED-90!x"  # pragma: allowlist secret
 
 JSON_USAGE_ERROR = "Invalid command arguments. See --help."
 SAFE_CREDENTIALS_ERROR = (
@@ -682,7 +682,7 @@ def login_noninteractive_missing_credentials(tc: TargetCase) -> dict[str, Any]:
 
 @case("AUTH04-login-password-flag-json", "JSON rejects removed --password flag without echo", "AUTH-04", "AUTH-11")
 def login_password_flag_json(tc: TargetCase) -> dict[str, Any]:
-    secret = "SYNTH-PASSWORD-FLAG-LEAK-9931"
+    secret = "SYNTH-PASSWORD-FLAG-LEAK-9931"  # pragma: allowlist secret
     flow = make_flow("C4B")
     tc.fixture.reset(build_sso_scenario(flow))
     result = tc.run(
@@ -697,7 +697,7 @@ def login_password_flag_json(tc: TargetCase) -> dict[str, Any]:
 
 @case("AUTH04-login-password-flag-human", "human rejects removed --password flag with exit 2", "AUTH-04", "AUTH-11")
 def login_password_flag_human(tc: TargetCase) -> dict[str, Any]:
-    secret = "SYNTH-PASSWORD-FLAG-HUMAN-8832"
+    secret = "SYNTH-PASSWORD-FLAG-HUMAN-8832"  # pragma: allowlist secret
     flow = make_flow("C4C")
     tc.fixture.reset(build_sso_scenario(flow))
     result = tc.run(
@@ -820,7 +820,7 @@ def login_inline_app_success(tc: TargetCase) -> dict[str, Any]:
 def login_bad_password_sanitized(tc: TargetCase) -> dict[str, Any]:
     flow = make_flow(
         "C5B",
-        post_password="error",
+        post_password="error",  # pragma: allowlist secret
         error_code=50126,
         error_text="upstream-private-text-STUDENT@EXAMPLE.INVALID",
     )
@@ -2157,7 +2157,7 @@ def totp_setup_rejects_invalid_secrets(tc: TargetCase) -> dict[str, Any]:
 
 @case("AUTH14-totp-setup-rejects-cli-secret", "totp-setup never accepts the secret as a CLI argument", "AUTH-14", "AUTH-27")
 def totp_setup_rejects_cli_secret(tc: TargetCase) -> dict[str, Any]:
-    argument_secret = "SYNTH-CLI-SECRET-ASSIGNMENT-554"
+    argument_secret = "SYNTH-CLI-SECRET-ASSIGNMENT-554"  # pragma: allowlist secret
     _setup_saved_credentials(tc, tag="C14D")
     credentials_before = (tc.config / "credentials.json").read_bytes()
     result = tc.run([*totp_args(tc, "setup"), argument_secret])

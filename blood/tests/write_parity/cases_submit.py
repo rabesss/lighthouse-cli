@@ -1874,7 +1874,7 @@ def sub_05_post_statuses(tc: Any) -> dict[str, Any]:
     cookies, secrets = seed_cookies(tc)
     body = b"POST_STATUS_BODY_SECRET"
     answer = make_file(tc, "answer.txt", body)
-    post_secret = "POST_ERROR_BODY_SECRET"
+    post_secret = "POST_ERROR_BODY_SECRET"  # pragma: allowlist secret
     failures: list[str] = []
 
     def _post_case(label: str, reply: Any, message: str, code: str) -> None:

@@ -58,7 +58,7 @@ REFUSE_START_TIMED = (
     "No attempt was started or resumed."
 )
 LEGACY_TIMER_GUARD_FIXTURE_SHA256 = (
-    "67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd"
+    "67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd"  # pragma: allowlist secret
 )
 SETTINGS_MESSAGE = "The quiz settings could not be read, so nothing was started."
 NOT_CONTINUABLE_MESSAGE = (

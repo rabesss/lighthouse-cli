@@ -683,7 +683,7 @@ def _check_json_failure(
 def cli_03_json_failure(tc: TargetCase) -> dict[str, Any]:
     failures: list[str] = []
     cookies, secrets = seed_cookies(tc)
-    secret_body = "password=FA778SECRET token=FA778TOKEN https://lighthouse.manipal.edu/d2l/home?token=FA778URL"
+    secret_body = "password=FA778SECRET token=FA778TOKEN https://lighthouse.manipal.edu/d2l/home?token=FA778URL"  # pragma: allowlist secret
 
     # Semester list 503: one JSON failure document with semesters payload.
     install_routes(
@@ -762,7 +762,7 @@ def cli_05_sanitization(tc: TargetCase) -> dict[str, Any]:
         {"OrgUnitId": 58272, "Name": "Signals & Systems", "Code": "Session 1"},
         {"OrgUnitId": 58273, "Name": "Token Ring Networks", "Code": "Password Security"},
         {"OrgUnitId": 58274, "Name": "password=SUPERSECRET\x1b[31m", "Code": "token=CODESECRET\nline"},
-        {"OrgUnitId": 58275, "Name": '"password": "hunter2"', "Code": "password hunter2"},
+        {"OrgUnitId": 58275, "Name": '"password": "hunter2"', "Code": "password hunter2"},  # pragma: allowlist secret
         {"OrgUnitId": 58276, "Name": "Bearer abc123XYZ", "Code": "--password hunter2"},
         {"OrgUnitId": 58277, "Name": '{"nested":"SECRET"}', "Code": "https://x.test/?access_token=SECRET"},
         {"OrgUnitId": 58278, "Name": "A" * 600, "Code": 12345},
@@ -809,7 +809,7 @@ def cli_05_sanitization(tc: TargetCase) -> dict[str, Any]:
     # message and never reach stdout, stderr, or the JSON document.
     news = _api_path(8301, "news/")
     transport_body = (
-        'password=TRANSPORT_SECRET "password":"QUOTEDSECRET" '
+        'password=TRANSPORT_SECRET "password":"QUOTEDSECRET" '  # pragma: allowlist secret
         "Authorization: Bearer BEARERTOKEN "
         "https://lighthouse.manipal.edu/d2l/home?token=URLSECRET"
     )
@@ -1547,7 +1547,7 @@ def cli_09_safety_env_prefix(tc: TargetCase) -> dict[str, Any]:
             "LH_USERNAME": None,
             "LH_PASSWORD": None,
             "LIGHTHOUSE_USERNAME": "legacy-user@example.test",
-            "LIGHTHOUSE_PASSWORD": "LEGACY_SECRET_XYZ",
+            "LIGHTHOUSE_PASSWORD": "LEGACY_SECRET_XYZ",  # pragma: allowlist secret
         }
         expected_payload: dict[str, Any] = {}
     else:
@@ -1555,7 +1555,7 @@ def cli_09_safety_env_prefix(tc: TargetCase) -> dict[str, Any]:
             "LIGHTHOUSE_USERNAME": None,
             "LIGHTHOUSE_PASSWORD": None,
             "LH_USERNAME": "new-user@example.test",
-            "LH_PASSWORD": "NEW_SECRET_XYZ",
+            "LH_PASSWORD": "NEW_SECRET_XYZ",  # pragma: allowlist secret
         }
         expected_payload = {"success": False}
     result = run_raw(tc, ["auth", "login", "--json"], ["auth", "login", "--json"], extra_env=extra)

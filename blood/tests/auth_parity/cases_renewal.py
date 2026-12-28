@@ -260,7 +260,7 @@ def status_credentials_rejected_blocks(tc: TargetCase) -> dict[str, Any]:
     old_step = _rewind(tc)
     flow = make_flow(
         "N2B",
-        post_password="error",
+        post_password="error",  # pragma: allowlist secret
         error_code=50126,
         error_text="upstream rejected SYNTHREJECT-221",
     )

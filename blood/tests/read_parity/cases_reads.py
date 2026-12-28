@@ -658,7 +658,7 @@ def rd_03_announcements(tc: TargetCase) -> dict[str, Any]:
                     "not-an-attachment",
                     None,
                 ],
-                "Secret": "ANN_SECRET_FIELD",
+                "Secret": "ANN_SECRET_FIELD",  # pragma: allowlist secret
             },
             {
                 "Id": "101",
@@ -897,8 +897,8 @@ def rd_04_calendar(tc: TargetCase) -> dict[str, Any]:
                 "OrgUnitName": "Course One",
                 "StartDateTime": "2025-03-04T05:06:07Z",
                 "EndDateTime": "2025-03-04T06:00:00+00:00",
-                "Nested": {"Secret": "NESTED_CAL_SECRET"},
-                "Secret": "CAL_SECRET",
+                "Nested": {"Secret": "NESTED_CAL_SECRET"},  # pragma: allowlist secret
+                "Secret": "CAL_SECRET",  # pragma: allowlist secret
             },
             {
                 "CalendarEventId": "501",
@@ -1311,7 +1311,7 @@ def rd_06_quiz_show(tc: TargetCase) -> dict[str, Any]:
         "Description": {"Html": "<p>Read <b>carefully</b></p>", "Text": "fallback"},
         "Instructions": {"Html": {"nested": "ignored"}, "Text": "Use <i>pencil</i>"},
         "PagingTypeId": 4,
-        "Secret": "QUIZ_SHOW_SECRET",
+        "Secret": "QUIZ_SHOW_SECRET",  # pragma: allowlist secret
     }
     routes = {("GET", quiz_path): json_reply(quiz)}
     install_routes(tc, routes)
@@ -1610,7 +1610,7 @@ def rd_07_assignments_single(tc: TargetCase) -> dict[str, Any]:
                     "EndDate": "2025-06-01T00:00:00Z",
                     "Secret": "x",
                 },
-                "Secret": "FOLDER_SECRET",
+                "Secret": "FOLDER_SECRET",  # pragma: allowlist secret
             },
             {
                 "Id": "302",

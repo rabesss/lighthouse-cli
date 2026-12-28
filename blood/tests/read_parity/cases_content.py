@@ -289,7 +289,7 @@ def content_01_main(tc: TargetCase) -> dict[str, Any]:
     )
 
     # Failed name selector is never echoed and does not hit the TOC endpoint.
-    selector_secret = "password=CONTENT_SELECTOR_SECRET"
+    selector_secret = "password=CONTENT_SELECTOR_SECRET"  # pragma: allowlist secret
     install_routes(tc, routes)
     not_found = run_content(tc, selector_secret, json_output=True)
     raw_doc, message = parse_failure(tc, not_found, "CONTENT-01 not found json")
@@ -336,7 +336,7 @@ def content_02_bounds(tc: TargetCase) -> dict[str, Any]:
         "FRAG_SECRET",
         "URL_OBJECT_SECRET",
         "TITLE_SECRET",
-        "https://user:pass@example.com",
+        "https://user:pass@example.com",  # pragma: allowlist secret
     ]
     topics = [
         {"TopicId": 1, "Title": "Visible", "TypeIdentifier": "File", "Url": "/d2l/ok?x=1"},

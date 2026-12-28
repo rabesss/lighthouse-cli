@@ -130,9 +130,9 @@ from read_parity.support import (  # noqa: E402
 
 SYNTH_OTP = "482913"
 # 20 decoded bytes of synthetic base32 material; valid per the TOTP bounds.
-TEST_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+TEST_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"  # pragma: allowlist secret
 USER = "student@manipal.edu"
-PASSWORD = "SYNTHPW-SHARED-90!x"
+PASSWORD = "SYNTHPW-SHARED-90!x"  # pragma: allowlist secret
 OTHER_USER = "other@manipal.edu"
 
 RENEWAL_NOTICE = (

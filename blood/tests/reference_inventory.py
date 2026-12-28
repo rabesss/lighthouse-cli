@@ -64,7 +64,7 @@ def collect() -> dict[str, Any]:
 
     walk(cli, [])
     return {
-        "reference_commit": "b0eccdf2ea84061781d15314956d44770803164d",
+        "reference_commit": "b0eccdf2ea84061781d15314956d44770803164d",  # pragma: allowlist secret
         "reference_package_version": __version__,
         "click_version": click.__version__,
         "leaf_count": len(leaves),

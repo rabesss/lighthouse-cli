@@ -45,8 +45,8 @@ API_LE_PATH = "/d2l/api/le/1.93"
 API_LP_PATH = "/d2l/api/lp/1.47"
 
 RAW_SECRET_FIELDS = {
-    "Password": "RAW_PASSWORD_SENTINEL",
-    "Secret": "RAW_SECRET_SENTINEL",
+    "Password": "RAW_PASSWORD_SENTINEL",  # pragma: allowlist secret
+    "Secret": "RAW_SECRET_SENTINEL",  # pragma: allowlist secret
     "Token": "RAW_TOKEN_SENTINEL",
     "Email": "RAW_EMAIL_SENTINEL",
     "Login": "RAW_LOGIN_SENTINEL",
@@ -320,14 +320,14 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
             "Name": "  Midterm   Quiz  ",
             "Description": {
                 "Text": "  Read   carefully  ",
-                "Password": "NESTED_PASSWORD_SENTINEL",
+                "Password": "NESTED_PASSWORD_SENTINEL",  # pragma: allowlist secret
                 "Unknown": "NESTED_UNKNOWN_SENTINEL",
             },
             "Instructions": {"Content": "password=NESTED_CONTENT_SENTINEL", "Type": "Text"},
             "AttemptsAllowed": {
                 "IsUnlimited": False,
                 "NumberOfAttemptsAllowed": 2,
-                "Secret": "NESTED_SECRET_SENTINEL",
+                "Secret": "NESTED_SECRET_SENTINEL",  # pragma: allowlist secret
             },
             "SubmissionTimeLimit": {
                 "IsEnforced": True,
@@ -418,7 +418,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="QUIZ_403_SECRET",
+        body_secret="QUIZ_403_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -431,7 +431,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="QUIZ_403_HUMAN_SECRET",
+        body_secret="QUIZ_403_HUMAN_SECRET",  # pragma: allowlist secret
         human=True,
     )
     _assert_http_failure(
@@ -444,7 +444,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         label="RD-11 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUIZ_404_SECRET",
+        body_secret="QUIZ_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -456,7 +456,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         label="RD-11 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUIZ_500_SECRET",
+        body_secret="QUIZ_500_SECRET",  # pragma: allowlist secret
     )
 
     # Projection depth limit (>16) maps to the fixed command failure.
@@ -722,7 +722,7 @@ def rd_13_role_assignment_detail(tc: TargetCase) -> dict[str, Any]:
             "CustomInstructions": {
                 "Text": "  Submit   PDF  ",
                 "Html": "<p>Do it</p>",
-                "Password": "NESTED_INSTR_PASSWORD",
+                "Password": "NESTED_INSTR_PASSWORD",  # pragma: allowlist secret
                 "Unknown": "NESTED_INSTR_UNKNOWN",
             },
             "Availability": {
@@ -822,7 +822,7 @@ def rd_13_role_assignment_detail(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="ASSIGN_403_SECRET",
+        body_secret="ASSIGN_403_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -837,7 +837,7 @@ def rd_13_role_assignment_detail(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="ASSIGN_403_HUMAN_SECRET",
+        body_secret="ASSIGN_403_HUMAN_SECRET",  # pragma: allowlist secret
         human=True,
     )
     _assert_http_failure(
@@ -852,7 +852,7 @@ def rd_13_role_assignment_detail(tc: TargetCase) -> dict[str, Any]:
         label="RD-13 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="ASSIGN_404_SECRET",
+        body_secret="ASSIGN_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -866,7 +866,7 @@ def rd_13_role_assignment_detail(tc: TargetCase) -> dict[str, Any]:
         label="RD-13 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="ASSIGN_500_SECRET",
+        body_secret="ASSIGN_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_id = "bad-FOLDER_ID_SENTINEL"
@@ -916,7 +916,7 @@ def rd_14_role_assignment_list(tc: TargetCase) -> dict[str, Any]:
             "Availability": {
                 "EndDate": None,
                 "EndDateAvailabilityType": 0,
-                "Password": "NESTED_AVAIL_SECRET",
+                "Password": "NESTED_AVAIL_SECRET",  # pragma: allowlist secret
             },
         }
     )
@@ -1043,7 +1043,7 @@ def rd_14_role_assignment_list(tc: TargetCase) -> dict[str, Any]:
         label="RD-14 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="ASSIGN_LIST_500_SECRET",
+        body_secret="ASSIGN_LIST_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_course = "bad-ASSIGN_COURSE_SENTINEL"
@@ -1170,7 +1170,7 @@ def rd_15_my_sections(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="SECTIONS_403_SECRET",
+        body_secret="SECTIONS_403_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -1182,7 +1182,7 @@ def rd_15_my_sections(tc: TargetCase) -> dict[str, Any]:
         label="RD-15 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SECTIONS_404_SECRET",
+        body_secret="SECTIONS_404_SECRET",  # pragma: allowlist secret
     )
 
     bad_course = "bad-SECTIONS_COURSE_SENTINEL"
@@ -1230,7 +1230,7 @@ def rd_16_groups(tc: TargetCase) -> dict[str, Any]:
                 {
                     "GroupId": 5,
                     "Name": "Nested   Group",
-                    "Password": "NESTED_GROUP_PASSWORD",
+                    "Password": "NESTED_GROUP_PASSWORD",  # pragma: allowlist secret
                     "Unknown": "NESTED_GROUP_UNKNOWN",
                 }
             ],
@@ -1294,7 +1294,7 @@ def rd_16_groups(tc: TargetCase) -> dict[str, Any]:
                     "Email": "ENROLL_EMAIL_SENTINEL",
                     "Login": "ENROLL_LOGIN_SENTINEL",
                     "UserName": "ENROLL_USERNAME_SENTINEL",
-                    "Password": "ENROLL_PASSWORD_SENTINEL",
+                    "Password": "ENROLL_PASSWORD_SENTINEL",  # pragma: allowlist secret
                     "UnknownField": "ENROLL_UNKNOWN_SENTINEL",
                 }
             ],
@@ -1426,7 +1426,7 @@ def rd_16_groups(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="CATEGORIES_403_SECRET",
+        body_secret="CATEGORIES_403_SECRET",  # pragma: allowlist secret
     )
     install_routes(
         tc,
@@ -1560,7 +1560,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
                 "StartDate": "2026-01-01T00:00:00Z",
                 "EndDate": "2026-02-01T00:00:00Z",
                 "EndDateAvailabilityType": 0,
-                "Secret": "DETAIL_AVAIL_SECRET",
+                "Secret": "DETAIL_AVAIL_SECRET",  # pragma: allowlist secret
             },
             "Next": "https://evil.invalid/survey-next",
         }
@@ -1674,7 +1674,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="SURVEY_DETAIL_403_SECRET",
+        body_secret="SURVEY_DETAIL_403_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -1686,7 +1686,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
         label="RD-17 detail 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SURVEY_DETAIL_404_SECRET",
+        body_secret="SURVEY_DETAIL_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -1698,7 +1698,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
         label="RD-17 detail 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SURVEY_DETAIL_500_SECRET",
+        body_secret="SURVEY_DETAIL_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_survey = "bad-SURVEY_ID_SENTINEL"
@@ -1747,7 +1747,7 @@ def rd_18_checklists(tc: TargetCase) -> dict[str, Any]:
                 "StartDate": "2026-01-01T00:00:00Z",
                 "EndDate": None,
                 "EndDateAvailabilityType": 0,
-                "Secret": "CL_AVAIL_SECRET",
+                "Secret": "CL_AVAIL_SECRET",  # pragma: allowlist secret
             },
         }
     )
@@ -2004,7 +2004,7 @@ def rd_18_checklists(tc: TargetCase) -> dict[str, Any]:
         label="RD-18 show 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="CHECKLIST_404_SECRET",
+        body_secret="CHECKLIST_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -2016,7 +2016,7 @@ def rd_18_checklists(tc: TargetCase) -> dict[str, Any]:
         label="RD-18 list 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="CHECKLIST_500_SECRET",
+        body_secret="CHECKLIST_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_checklist = "bad-CHECKLIST_ID_SENTINEL"
@@ -2118,7 +2118,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
             "Message": {
                 "Text": "  Hello   topic ",
                 "Html": "<p>Hello</p>",
-                "Password": "TOPIC_MSG_PASSWORD",
+                "Password": "TOPIC_MSG_PASSWORD",  # pragma: allowlist secret
             },
             "PostingUserDisplayName": "  Grace   Hopper ",
             "PostingUserId": 9001,
@@ -2133,7 +2133,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
             "ForumId": forum_id,
             "TopicId": 32,
             "Name": "password=TOPIC_NAME_SENTINEL",
-            "Message": {"Text": "\x1b[31m", "Password": "TOPIC_MSG_SECRET"},
+            "Message": {"Text": "\x1b[31m", "Password": "TOPIC_MSG_SECRET"},  # pragma: allowlist secret
             "IsLocked": True,
         }
     )
@@ -2196,7 +2196,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
                     "FileId": 8,
                     "FileName": "  answer   file.txt ",
                     "Size": 12,
-                    "Secret": "FILE_SECRET_SENTINEL",
+                    "Secret": "FILE_SECRET_SENTINEL",  # pragma: allowlist secret
                 }
             ],
             "IsRead": True,
@@ -2210,7 +2210,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
             "PostId": 42,
             "ParentPostId": post_id,
             "Subject": "password=POST_SUBJECT_SENTINEL",
-            "Message": {"Text": "\x1b[32m", "Secret": "POST_MSG_SECRET"},
+            "Message": {"Text": "\x1b[32m", "Secret": "POST_MSG_SECRET"},  # pragma: allowlist secret
             "PostingUserDisplayName": "  Reply   Author ",
             "IsPinned": False,
         }
@@ -2366,7 +2366,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
         label="RD-19 post 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="POST_404_SECRET",
+        body_secret="POST_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -2380,7 +2380,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
         label="RD-19 post 404 human",
         cookies=cookies,
         secrets=secrets,
-        body_secret="POST_404_HUMAN_SECRET",
+        body_secret="POST_404_HUMAN_SECRET",  # pragma: allowlist secret
         human=True,
     )
     _assert_http_failure(
@@ -2395,7 +2395,7 @@ def rd_19_discussions(tc: TargetCase) -> dict[str, Any]:
         label="RD-19 forums 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="FORUMS_500_SECRET",
+        body_secret="FORUMS_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_id = "bad-DISCUSSION_ID_SENTINEL"
@@ -2568,7 +2568,7 @@ def rd_20_classlist(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="CLASSLIST_403_SECRET",
+        body_secret="CLASSLIST_403_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -2580,7 +2580,7 @@ def rd_20_classlist(tc: TargetCase) -> dict[str, Any]:
         label="RD-20 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="CLASSLIST_404_SECRET",
+        body_secret="CLASSLIST_404_SECRET",  # pragma: allowlist secret
     )
     bad_course = "bad-CLASSLIST_COURSE_SENTINEL"
     for role in ("instructor", "student"):
@@ -2626,7 +2626,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
             "QuestionText": {
                 "Text": "  Pick   one ",
                 "Html": "<p>Pick one</p>",
-                "Password": "NESTED_QT_PASSWORD",
+                "Password": "NESTED_QT_PASSWORD",  # pragma: allowlist secret
             },
             "QuestionInfo": {
                 "QuestionTypeId": 3,
@@ -2643,7 +2643,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
                         "IsCorrect": False,
                     },
                 ],
-                "Secret": "NESTED_QI_SECRET",
+                "Secret": "NESTED_QI_SECRET",  # pragma: allowlist secret
                 "Unknown": "NESTED_QI_UNKNOWN",
             },
             "Score": 10**30,
@@ -2772,7 +2772,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="QUESTIONS_403_SECRET",
+        body_secret="QUESTIONS_403_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -2791,7 +2791,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
         label="RD-21 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUESTIONS_404_SECRET",
+        body_secret="QUESTIONS_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -2810,7 +2810,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
         label="RD-21 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUESTIONS_500_SECRET",
+        body_secret="QUESTIONS_500_SECRET",  # pragma: allowlist secret
     )
 
     deep: Any = "leaf"
@@ -2937,7 +2937,7 @@ def rd_22_instructor_quiz_attempts(tc: TargetCase) -> dict[str, Any]:
             "AttemptFeedback": {
                 "Text": "  Good   job ",
                 "Html": "<p>Good job</p>",
-                "Password": "NESTED_AF_PASSWORD",
+                "Password": "NESTED_AF_PASSWORD",  # pragma: allowlist secret
             },
             "IsPublished": True,
             "FeedbackLastModified": "2026-02-02T00:00:00Z",
@@ -3080,7 +3080,7 @@ def rd_22_instructor_quiz_attempts(tc: TargetCase) -> dict[str, Any]:
         label="RD-22 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="ATTEMPTS_404_SECRET",
+        body_secret="ATTEMPTS_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -3099,7 +3099,7 @@ def rd_22_instructor_quiz_attempts(tc: TargetCase) -> dict[str, Any]:
         label="RD-22 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="ATTEMPTS_500_SECRET",
+        body_secret="ATTEMPTS_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_quiz = "bad-QUIZ_ATTEMPT_SENTINEL"
@@ -3189,7 +3189,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
                 "Entity": {
                     "EntityId": 7,
                     "EntityType": "User",
-                    "Password": "NESTED_ENTITY_PASSWORD",
+                    "Password": "NESTED_ENTITY_PASSWORD",  # pragma: allowlist secret
                 },
                 "Status": 3,
                 "Feedback": {
@@ -3209,7 +3209,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
                                 "Email": "NESTED_FILE_EMAIL",
                             }
                         ],
-                        "Password": "NESTED_SUBMISSION_PASSWORD",
+                        "Password": "NESTED_SUBMISSION_PASSWORD",  # pragma: allowlist secret
                     }
                 ],
                 "SubmittedBy": {
@@ -3405,7 +3405,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
         label="RD-23 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SUBMISSIONS_404_SECRET",
+        body_secret="SUBMISSIONS_404_SECRET",  # pragma: allowlist secret
     )
     _assert_http_failure(
         tc,
@@ -3424,7 +3424,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
         label="RD-23 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SUBMISSIONS_500_SECRET",
+        body_secret="SUBMISSIONS_500_SECRET",  # pragma: allowlist secret
     )
 
     bad_folder = "bad-SUBMISSIONS_FOLDER_SENTINEL"
@@ -3543,7 +3543,7 @@ def rd_24_student_assignment_history(tc: TargetCase) -> dict[str, Any]:
                     "Score": 4,
                     "IsGraded": True,
                     "Feedback": "  Nice   work ",
-                    "Password": "NESTED_FEEDBACK_PASSWORD",
+                    "Password": "NESTED_FEEDBACK_PASSWORD",  # pragma: allowlist secret
                     "Token": "NESTED_FEEDBACK_TOKEN",
                 },
                 "Submissions": [
