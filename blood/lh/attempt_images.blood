@@ -1,0 +1,911 @@
+namespace lh.attempt_images
+
+const MAX_IMAGE_BYTES: u64 = 5242880
+const IMAGE_TIMEOUT_MS: u64 = 30000
+const REFUSE_IMAGE_SOURCE: str = "This image is not stored on Brightspace, so the CLI does not download it."
+const REFUSE_IMAGE_ROUTE: str = "This image address is a Brightspace page, not a file, so the CLI does not request it."
+const IMAGE_FAILED: str = "The image could not be downloaded."
+const IMAGE_NOT_SAVED: str = "The image could not be saved."
+const NOT_ON_PAGE_MESSAGE: str = "That question is not on the current page."
+const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+
+pub fn images_help() -> str {
+    "Usage: lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]\n\n  Download the current page's question images to files an agent can view.\n\nOptions:\n  --question INTEGER RANGE  Only this question's images.\n  --dir DIRECTORY           Save into this directory instead of a new temporary one.\n  --json                    Output this command's JSON result.\n  --help                    Show this message and exit.\n"
+}
+
+priv struct ImagesArgs {
+    course_id: u64
+    quiz_id: u64
+    question_id: Option<u64>
+    directory: Option<str>
+    json_output: bool
+}
+
+priv enum ImagesParse {
+    Help
+    Usage
+    Ok(ImagesArgs)
+}
+
+priv enum DirOutcome {
+    Ok(str)
+    Failed(str)
+}
+
+priv enum MkdirOutcome {
+    Ok
+    Exists
+    Denied
+    Other
+}
+
+priv struct ImageBytes {
+    body: Vec<u8>
+    media_type: str
+}
+
+priv enum ImageTarget {
+    Ok(str)
+    RefusedSource
+    RefusedRoute
+    Failed
+}
+
+priv enum ImageLoad {
+    Ok(ImageBytes)
+    RefusedSource
+    RefusedRoute
+    Failed
+    SessionExpired
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn normalize_path(raw: str) -> str {
+    if raw.is_empty() {
+        return ".".clone()
+    }
+    let absolute = raw.byte(0) == '/'
+    let parts = Vec.new<str>()
+    for segment in raw.split("/") {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        parts.push(segment.clone())
+    }
+    if parts.len() == 0 {
+        if absolute {
+            return "/".clone()
+        }
+        return ".".clone()
+    }
+    let out = if absolute { "/".clone() } else { "".clone() }
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn parent_dir(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return "/".clone()
+            }
+            return path[..i].clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn join_dir(dir: str, name: str) -> str {
+    if dir == "." {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        return "$dir$name"
+    }
+    "$dir/$name"
+}
+
+priv fn try_mkdir(path: str, mode: u32) -> MkdirOutcome needs { std.sys.Fs } {
+    let outcome = try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        .Ok
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .Exists => .Exists,
+                .Denied => .Denied,
+                _ => .Other,
+            }
+        },
+    }
+    outcome
+}
+
+priv fn ensure_dir_tree(path: str, final_mode: u32) -> DirOutcome needs { std.sys.Fs } {
+    match stat_opt(path.clone()) {
+        .Some(st) => {
+            if st.kind is .Dir {
+                return .Ok(path.clone())
+            }
+            return .Failed("Command failed.".clone())
+        },
+        .None => (),
+    }
+    let parent = parent_dir(path.clone())
+    if !parent.is_empty() && parent != path {
+        match ensure_dir_tree(parent.clone(), 511) {
+            .Ok(_) => (),
+            .Failed(msg) => return .Failed(msg),
+        }
+    }
+    match try_mkdir(path.clone(), final_mode) {
+        .Ok => .Ok(path.clone()),
+        .Exists => {
+            match stat_opt(path.clone()) {
+                .Some(st) => {
+                    if st.kind is .Dir {
+                        .Ok(path.clone())
+                    } else {
+                        .Failed("Command failed.".clone())
+                    }
+                },
+                .None => .Failed("Command failed.".clone()),
+            }
+        },
+        .Denied => .Failed("Permission denied.".clone()),
+        .Other => .Failed("Command failed.".clone()),
+    }
+}
+
+priv fn temp_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let candidates = Vec.new<str>()
+    match std.sys.Env.var_non_empty("TMPDIR") {
+        .Some(value) => candidates.push(value),
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("TEMP") {
+        .Some(value) => candidates.push(value),
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("TMP") {
+        .Some(value) => candidates.push(value),
+        .None => (),
+    }
+    candidates.push("/tmp".clone())
+    candidates.push("/var/tmp".clone())
+    candidates.push("/usr/tmp".clone())
+    let i: u64 = 0
+    while i < candidates.len() {
+        let candidate = candidates[i].clone()
+        i += 1
+        match stat_opt(candidate.clone()) {
+            .Some(st) => {
+                if st.kind is .Dir {
+                    return candidate
+                }
+            },
+            .None => (),
+        }
+    }
+    "/tmp".clone()
+}
+
+priv fn make_temp_dir() -> DirOutcome needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let root = temp_root()
+    let attempts: u64 = 0
+    while attempts < 100 {
+        attempts += 1
+        let seed = Vec.filled<u8>(4, 0)
+        if lh.native.Native.random(mut seed) != 1 {
+            return .Failed("Command failed.".clone())
+        }
+        let suffix = std.enc.hex_str(seed)
+        let candidate = join_dir(root.clone(), "lighthouse-quiz-images-${suffix}")
+        match try_mkdir(candidate.clone(), 448) {
+            .Ok => return .Ok(candidate),
+            .Exists => continue,
+            .Denied => return .Failed("Permission denied.".clone()),
+            .Other => return .Failed("Command failed.".clone()),
+        }
+    }
+    .Failed("Command failed.".clone())
+}
+
+priv fn parse_images_args(args: Vec<str>) -> ImagesParse needs { std.sys.Fs } {
+    let positionals = Vec.new<str>()
+    let json_output = false
+    let question_id: Option<u64> = .None
+    let directory: Option<str> = .None
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i].clone()
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && (arg == "--question" || arg.starts_with("--question=")) {
+            let raw = if arg == "--question" {
+                if i + 1 >= args.len() {
+                    return .Usage
+                }
+                i += 1
+                args[i].clone()
+            } else {
+                arg[11..].clone()
+            }
+            let value = lh.attempt.parse_positive_id(raw) ?? return .Usage
+            question_id = .Some(value)
+            i += 1
+            continue
+        }
+        if options && (arg == "--dir" || arg.starts_with("--dir=")) {
+            let raw = if arg == "--dir" {
+                if i + 1 >= args.len() {
+                    return .Usage
+                }
+                i += 1
+                args[i].clone()
+            } else {
+                arg[6..].clone()
+            }
+            directory = .Some(normalize_path(raw))
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg)
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = lh.attempt.parse_positive_id(positionals[0].clone()) ?? return .Usage
+    let quiz_id = lh.attempt.parse_positive_id(positionals[1].clone()) ?? return .Usage
+    match directory.clone() {
+        .Some(path) => {
+            match stat_opt(path.clone()) {
+                .Some(st) => {
+                    if !(st.kind is .Dir) {
+                        return .Usage
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .Ok(ImagesArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        question_id: question_id,
+        directory: directory,
+        json_output: json_output,
+    })
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+priv fn percent_decode_bytes(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < text.len() {
+            let hi = hex_digit(text.byte(i + 1))
+            let lo = hex_digit(text.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push((h << 4) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+priv fn percent_decode_str(text: str) -> str {
+    std.text.from_utf8_lossy(percent_decode_bytes(text))
+}
+
+priv fn posix_normpath(path: str) -> str {
+    if path.is_empty() {
+        return ".".clone()
+    }
+    let absolute = path.byte(0) == '/'
+    let comps = Vec.new<str>()
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            if comps.len() > 0 && comps[comps.len() - 1] != ".." {
+                let new_len = comps.len() - 1
+                comps.truncate(new_len)
+            } else if !absolute {
+                comps.push("..".clone())
+            }
+        } else {
+            comps.push(segment.clone())
+        }
+    }
+    if comps.len() == 0 {
+        if absolute {
+            return "/".clone()
+        }
+        return ".".clone()
+    }
+    let out = if absolute { "/".clone() } else { "".clone() }
+    let i: u64 = 0
+    while i < comps.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(comps[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn ltrim_slashes(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == '/' {
+        i += 1
+    }
+    text[i..].clone()
+}
+
+priv fn valid_image_src(src: str) -> bool {
+    if src.is_empty() || src.len() > 2048 || src.contains("\\") {
+        return false
+    }
+    for c in src.chars() {
+        let cp: u32 = c
+        if cp < 0x21 || cp > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+priv fn image_target(src: Option<str>) -> ImageTarget {
+    let source = match src {
+        .Some(value) => value,
+        .None => return .RefusedSource,
+    }
+    if !valid_image_src(source.clone()) {
+        return .RefusedSource
+    }
+    let hash_at = std.text.find(source.clone(), "#") ?? source.len()
+    let raw = "${source[..hash_at]}"
+    if raw.is_empty() {
+        return .RefusedSource
+    }
+    let path = ""
+    let query = ""
+    if raw.byte(0) == '/' {
+        if raw.starts_with("//") {
+            return .RefusedSource
+        }
+        let q_at = std.text.find(raw.clone(), "?") ?? raw.len()
+        path = raw[..q_at].clone()
+        if q_at < raw.len() {
+            query = raw[q_at + 1..].clone()
+        }
+    } else {
+        let lower_raw = std.text.ascii_lower_str(raw.clone())
+        if !lower_raw.starts_with("https://") {
+            return .RefusedSource
+        }
+        let rest = "${raw[8..]}"
+        let slash = std.text.find(rest.clone(), "/") ?? rest.len()
+        let qmark = std.text.find(rest.clone(), "?") ?? rest.len()
+        let auth_end = if slash < qmark { slash } else { qmark }
+        let authority = "${rest[..auth_end]}"
+        let remainder = "${rest[auth_end..]}"
+        if authority.is_empty() || authority.contains("@") {
+            return .RefusedSource
+        }
+        let host = ""
+        let port_text = ""
+        let has_port = false
+        if authority.contains(":") {
+            let colon = std.text.find(authority.clone(), ":") ?? authority.len()
+            host = "${authority[..colon]}"
+            port_text = "${authority[colon + 1..]}"
+            has_port = true
+        } else {
+            host = authority.clone()
+        }
+        if std.text.ascii_lower_str(host.clone()) != "lighthouse.manipal.edu" {
+            return .RefusedSource
+        }
+        if has_port && !port_text.is_empty() {
+            let i: u64 = 0
+            let digits_ok = true
+            while i < port_text.len() {
+                let c = port_text.byte(i)
+                if c < '0' || c > '9' {
+                    digits_ok = false
+                    break
+                }
+                i += 1
+            }
+            if !digits_ok {
+                return .RefusedSource
+            }
+            let port = std.num.parse_u64(port_text.clone()) ?? return .RefusedSource
+            if port != 443 {
+                return .RefusedSource
+            }
+        }
+        if remainder.is_empty() {
+            ()
+        } else if remainder.byte(0) == '?' {
+            query = remainder[1..].clone()
+        } else {
+            let q_at = std.text.find(remainder.clone(), "?") ?? remainder.len()
+            path = remainder[..q_at].clone()
+            if q_at < remainder.len() {
+                query = remainder[q_at + 1..].clone()
+            }
+        }
+    }
+    let decoded_path = percent_decode_str(path.clone())
+    let norm = posix_normpath(decoded_path.clone())
+    let route = "/${ltrim_slashes(norm.clone())}/"
+    let lower_route = std.text.ascii_lower_str(route)
+    if lower_route.starts_with("/d2l/lms/quizzing/") || lower_route.starts_with("/d2l/logout") {
+        return .RefusedRoute
+    }
+    for segment in lower_route.split("/") {
+        if segment.ends_with(".d2l") {
+            return .RefusedRoute
+        }
+    }
+    if path.contains(";") {
+        return .Failed
+    }
+    let decoded_bytes = percent_decode_bytes(path.clone())
+    let i: u64 = 0
+    while i < decoded_bytes.len() {
+        let b = decoded_bytes[i]
+        if b < 32 || b == '\\' {
+            return .Failed
+        }
+        i += 1
+    }
+    let decoded_text = std.text.from_utf8_lossy(decoded_bytes)
+    for segment in decoded_text.split("/") {
+        if segment == ".." {
+            return .Failed
+        }
+    }
+    let request_path = if path.is_empty() { "/".clone() } else { path.clone() }
+    if !query.is_empty() {
+        request_path.push("?")
+        request_path.push(query.clone())
+    }
+    .Ok(request_path)
+}
+
+priv fn header_lookup(headers: str, wanted: str) -> str {
+    for raw_line in headers.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[..colon].trim())
+        if name == wanted {
+            return line[colon + 1..].trim().clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+        (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l")
+}
+
+priv fn image_sniff(body: Vec<u8>, content_type: str) -> Option<str> {
+    let semi = std.text.find(content_type.clone(), ";") ?? content_type.len()
+    let media_header = std.text.ascii_lower_str("${content_type[..semi]}".trim())
+    if !(media_header.starts_with("image/") || media_header == "application/octet-stream") {
+        return .None
+    }
+    if body.len() >= 12 &&
+       body[0] == 'R' && body[1] == 'I' && body[2] == 'F' && body[3] == 'F' &&
+       body[8] == 'W' && body[9] == 'E' && body[10] == 'B' && body[11] == 'P' {
+        return .Some("image/webp".clone())
+    }
+    if body.len() >= 8 && body[0] == 137 && body[1] == 80 && body[2] == 78 && body[3] == 71 &&
+       body[4] == 13 && body[5] == 10 && body[6] == 26 && body[7] == 10 {
+        return .Some("image/png".clone())
+    }
+    if body.len() >= 3 && body[0] == 255 && body[1] == 216 && body[2] == 255 {
+        return .Some("image/jpeg".clone())
+    }
+    if body.len() >= 6 && body[0] == 'G' && body[1] == 'I' && body[2] == 'F' &&
+       body[3] == '8' && (body[4] == '7' || body[4] == '9') && body[5] == 'a' {
+        return .Some("image/gif".clone())
+    }
+    .None
+}
+
+priv fn load_image(
+    cfg: lh.transport.Config,
+    cookie: str,
+    src: Option<str>,
+) -> ImageLoad needs { lh.native.Native } {
+    let request_path = match image_target(src) {
+        .Ok(value) => value,
+        .RefusedSource => return .RefusedSource,
+        .RefusedRoute => return .RefusedRoute,
+        .Failed => return .Failed,
+    }
+    let response = lh.transport.http_get_binary(
+        lh.transport.clone_config(cfg),
+        lh.transport.lighthouse_origin(),
+        request_path,
+        cookie,
+        IMAGE_TIMEOUT_MS,
+        MAX_IMAGE_BYTES,
+    )
+    match response {
+        .Err(_) => .Failed,
+        .Ok(resp) => {
+            let status = resp.status
+            if status >= 200 && status < 300 {
+                let content_type = header_lookup(resp.headers.clone(), "content-type".clone())
+                match image_sniff(resp.body.clone(), content_type) {
+                    .Some(media_type) => .Ok(ImageBytes {
+                        body: resp.body,
+                        media_type: media_type,
+                    }),
+                    .None => .Failed,
+                }
+            } else if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                let location = header_lookup(resp.headers, "location".clone())
+                if login_redirect(location) {
+                    .SessionExpired
+                } else {
+                    .Failed
+                }
+            } else if status == 401 {
+                .SessionExpired
+            } else {
+                .Failed
+            }
+        },
+    }
+}
+
+priv fn image_suffix(media_type: str) -> str {
+    if media_type == "image/png" {
+        return ".png".clone()
+    }
+    if media_type == "image/jpeg" {
+        return ".jpg".clone()
+    }
+    if media_type == "image/gif" {
+        return ".gif".clone()
+    }
+    ".webp".clone()
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+} {
+    let parsed = match parse_images_args(args.clone()) {
+        .Help => {
+            lh.attempt.emit_out(images_help())
+            return 0
+        },
+        .Usage => return lh.attempt.usage_failure(
+            args,
+            3,
+            "lh student attempt images COURSE_ID QUIZ_ID [OPTIONS]",
+            "lh student attempt images",
+        ),
+        .Ok(value) => value,
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return lh.attempt.attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.BUSY_LOCK_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer lh.attempt.release_attempt_lock(lock_fd)
+    let context = match lh.attempt.read_images_context(
+        lh.transport.clone_config(cfg.clone()),
+        parsed.course_id,
+        parsed.quiz_id,
+    ) {
+        .Ok(value) => value,
+        .Failure(code, message) => return lh.attempt.attempt_failure(
+            code,
+            message,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let page = context.page_value.clone()
+    let questions = match page.get_view("questions") {
+        .Some(value) => value,
+        .None => return lh.attempt.attempt_failure(
+            "storage",
+            "Command failed.".clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let selected = Vec.new<std.json.Value>()
+    if questions.is_array() {
+        let i: u64 = 0
+        while i < questions.len() {
+            let item = questions.at(i) ?? break
+            i += 1
+            if !item.is_object() {
+                continue
+            }
+            let qid = match item.get_view("question_id") {
+                .Some(value) => value.as_u64() ?? 0,
+                .None => 0,
+            }
+            let keep = match parsed.question_id.clone() {
+                .None => true,
+                .Some(wanted) => qid == wanted,
+            }
+            if keep {
+                selected.push(item.clone())
+            }
+        }
+    }
+    if selected.len() == 0 {
+        return lh.attempt.attempt_failure(
+            "validation",
+            NOT_ON_PAGE_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let directory = ""
+    match parsed.directory.clone() {
+        .Some(path) => {
+            match ensure_dir_tree(path.clone(), 448) {
+                .Ok(actual) => directory = actual,
+                .Failed(message) => return lh.attempt.attempt_failure(
+                    "storage",
+                    message,
+                    parsed.json_output,
+                    .None,
+                ),
+            }
+        },
+        .None => {
+            match make_temp_dir() {
+                .Ok(path) => directory = path,
+                .Failed(message) => return lh.attempt.attempt_failure(
+                    "storage",
+                    message,
+                    parsed.json_output,
+                    .None,
+                ),
+            }
+        },
+    }
+    let entries: buf<std.json.Value> = std.buf.new()
+    let q_index: u64 = 0
+    while q_index < selected.len() {
+        let question = selected[q_index].clone()
+        q_index += 1
+        let q_number = match question.get_view("number") {
+            .Some(value) => value.as_u64() ?? 0,
+            .None => 0,
+        }
+        let q_id = match question.get_view("question_id") {
+            .Some(value) => value.as_u64() ?? 0,
+            .None => 0,
+        }
+        let images_value = match question.get_view("images") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if !images_value.is_array() {
+            continue
+        }
+        let image_index: u64 = 0
+        while image_index < images_value.len() {
+            let image = images_value.at(image_index) ?? break
+            image_index += 1
+            if !image.is_object() {
+                continue
+            }
+            let image_number = match image.get_view("number") {
+                .Some(value) => value.as_u64() ?? 0,
+                .None => 0,
+            }
+            let alt = match image.get_view("alt") {
+                .Some(value) => (value.as_str() ?? "").clone(),
+                .None => "".clone(),
+            }
+            let src: Option<str> = match image.get_view("src") {
+                .Some(value) => match value.as_str() {
+                    .Some(text) => .Some(text.clone()),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let entry = lh.attempt.obj()
+            entry.push("question_id", lh.attempt.uintv(q_id))
+            entry.push("image", lh.attempt.uintv(image_number))
+            entry.push("alt", lh.attempt.strv(alt.clone()))
+            match load_image(
+                lh.transport.clone_config(cfg.clone()),
+                context.cookie_header.clone(),
+                src,
+            ) {
+                .RefusedSource => {
+                    entry.push("error", lh.attempt.strv(REFUSE_IMAGE_SOURCE.clone()))
+                },
+                .RefusedRoute => {
+                    entry.push("error", lh.attempt.strv(REFUSE_IMAGE_ROUTE.clone()))
+                },
+                .Failed => {
+                    entry.push("error", lh.attempt.strv(IMAGE_FAILED.clone()))
+                },
+                .SessionExpired => {
+                    return lh.attempt.attempt_failure(
+                        "session_expired",
+                        SESSION_EXPIRED_MESSAGE.clone(),
+                        parsed.json_output,
+                        .None,
+                    )
+                },
+                .Ok(image_data) => {
+                    let suffix = image_suffix(image_data.media_type.clone())
+                    let file_name = "question-${q_number}-image-${image_number}${suffix}"
+                    let file_path = join_dir(directory.clone(), file_name)
+                    let path_bytes = std.bytes.of_str(file_path.clone())
+                    if lh.native.Native.write_image_file(path_bytes, image_data.body.clone()) == 1 {
+                        entry.push("path", lh.attempt.strv(file_path))
+                        entry.push("media_type", lh.attempt.strv(image_data.media_type))
+                    } else {
+                        entry.push("error", lh.attempt.strv(IMAGE_NOT_SAVED.clone()))
+                    }
+                },
+            }
+            entries.push(entry.finish())
+        }
+    }
+    let data = lh.attempt.obj()
+    data.push("mode", lh.attempt.strv("learner".clone()))
+    data.push("course_id", lh.attempt.uintv(parsed.course_id))
+    data.push("quiz_id", lh.attempt.uintv(parsed.quiz_id))
+    data.push("attempt_id", lh.attempt.uintv(context.attempt_id))
+    data.push("page", lh.attempt.uintv(context.page))
+    data.push("directory", lh.attempt.strv(directory))
+    data.push("images", .List { items: entries })
+    data.push("timer", context.timer_value)
+    let value = data.finish()
+    if parsed.json_output {
+        lh.attempt.emit_out("${lh.attempt.ok_envelope(value)}\n")
+    } else {
+        lh.attempt.emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
+}

@@ -1,0 +1,447 @@
+namespace lh.courseconf
+
+@derive(std.Json)
+pub struct Entry {
+    pub id: str
+    pub name: str
+    pub semester: str
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    lh.store.config_path("course-config.json")
+}
+
+priv fn normalize_id(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let first: u64 = 0
+    while first + 1 < trimmed.len() && trimmed.byte(first) == '0' {
+        first += 1
+    }
+    let digits = "${trimmed[first..]}"
+    if digits == "0" {
+        return .None
+    }
+    let max = "9223372036854775807"
+    if digits.len() > max.len() || (digits.len() == max.len() && digits > max) {
+        return .None
+    }
+    .Some(digits)
+}
+
+priv fn is_label_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11
+}
+
+priv fn skip_label_ws(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_label_space_byte(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn label_value_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+        (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+priv fn bare_keyword_end(lower: str, pos: u64) -> Option<u64> {
+    for word in [
+        "password".clone(), "passphrase".clone(), "passwd".clone(), "secret".clone(),
+        "token".clone(), "cookies".clone(), "cookievalue".clone(), "cookie".clone(),
+        "otp".clone(), "totp".clone(), "canary".clone(),
+    ] {
+        if ascii_token_at(lower.clone(), pos, word) {
+            let end = pos + word.len()
+            if end >= lower.len() || !(std.text.is_ascii_alnum(lower.byte(end)) || lower.byte(end) == '_') {
+                return .Some(end)
+            }
+        }
+    }
+    .None
+}
+
+priv fn title_case_value_ok(candidate: str, from: u64, to: u64) -> bool {
+    let first = candidate.byte(from)
+    if first < 'A' || first > 'Z' {
+        return false
+    }
+    let has_lower = false
+    let i = from
+    while i < to {
+        let b = candidate.byte(i)
+        if b >= '0' && b <= '9' {
+            return false
+        }
+        if b >= 'a' && b <= 'z' {
+            has_lower = true
+        }
+        i += 1
+    }
+    has_lower
+}
+
+priv fn collapse_label_whitespace(text: str, max_len: u64) -> str {
+    let out = ""
+    let pending = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if !out.is_empty() {
+                pending = true
+            }
+        } else {
+            if pending {
+                out.push(" ")
+                pending = false
+            }
+            std.text.push_char(mut out, c)
+        }
+    }
+    if out.is_empty() || std.text.char_count(out.clone()) > max_len {
+        return "".clone()
+    }
+    out
+}
+
+// lh.display lowercases candidates before its bare-secret check, so title-case
+// prose such as "Password Security" is rejected even though the reference
+// regexes preserve it. Neutralize only values that are benign to those regexes
+// and accept the original label only if the remaining sanitizer checks pass.
+priv fn recover_title_case_keyword_label(candidate: str, max_len: u64) -> str {
+    let lower = std.text.ascii_lower_str(candidate.clone())
+    let neutralized = ""
+    let last: u64 = 0
+    let changed = false
+    let i: u64 = 0
+    while i < candidate.len() {
+        let boundary_ok = i == 0 || !std.text.is_ascii_alnum(candidate.byte(i - 1))
+        if boundary_ok {
+            if bare_keyword_end(lower.clone(), i) is .Some(key_end) {
+                if key_end < candidate.len() && is_label_space_byte(candidate.byte(key_end)) {
+                    let value_at = skip_label_ws(candidate.clone(), key_end)
+                    if value_at < candidate.len() {
+                        let value_end = value_at
+                        while value_end < candidate.len() &&
+                               label_value_byte(candidate.byte(value_end)) {
+                            value_end += 1
+                        }
+                        let count = value_end - value_at
+                        if count >= 8 && title_case_value_ok(candidate.clone(), value_at, value_end) {
+                            neutralized.push("${candidate[last..value_at]}")
+                            neutralized.push("x")
+                            last = value_end
+                            changed = true
+                            i = value_end
+                            continue
+                        }
+                        i = value_end
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !changed {
+        return "".clone()
+    }
+    if last < candidate.len() {
+        neutralized.push("${candidate[last..]}")
+    }
+    if lh.display.safe_display_text_str(neutralized, "", max_len).is_empty() {
+        return "".clone()
+    }
+    collapse_label_whitespace(candidate.clone(), max_len)
+}
+
+pub fn safe_label(text: str, max_len: u64) -> str {
+    let direct = lh.display.safe_display_text_str(text.clone(), "", max_len)
+    if !direct.is_empty() {
+        return direct
+    }
+    let candidate = text.trim()
+    if candidate.is_empty() || max_len == 0 || std.text.char_count(candidate.clone()) > max_len {
+        return "".clone()
+    }
+    recover_title_case_keyword_label(candidate.clone(), max_len)
+}
+
+pub fn safe_display_value(value: std.json.Value, max_len: u64) -> str {
+    let text = value.as_str() ?? return "".clone()
+    safe_label(text.clone(), max_len)
+}
+
+pub fn config_path_unsafe() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    lh.store.has_symlink_component(dir) || lh.store.has_symlink_component(config_path())
+}
+
+priv fn id_less(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    a < b
+}
+
+priv fn ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+        (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ascii_token_at(text: str, at: u64, token: str) -> bool {
+    if at + token.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        if text.byte(at + i) != token.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn blank_nonfinite_tokens(text: str) -> str {
+    let out = ""
+    let chunk_start: u64 = 0
+    let i: u64 = 0
+    let in_string = false
+    let escaped = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+                i += 1
+                continue
+            }
+            if b == '\\' {
+                escaped = true
+                i += 1
+                continue
+            }
+            if b == '"' {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_string = true
+            i += 1
+            continue
+        }
+        let boundary_ok = i == 0 || !ascii_word_byte(text.byte(i - 1))
+        if boundary_ok {
+            let token_len: u64 = 0
+            if ascii_token_at(text.clone(), i, "-Infinity") {
+                token_len = 9
+            } else if ascii_token_at(text.clone(), i, "Infinity") {
+                token_len = 8
+            } else if ascii_token_at(text.clone(), i, "NaN") {
+                token_len = 3
+            }
+            if token_len > 0 {
+                let end = i + token_len
+                let next_ok = end >= text.len() || !ascii_word_byte(text.byte(end))
+                if next_ok {
+                    if chunk_start < i {
+                        out.push("${text[chunk_start..i]}")
+                    }
+                    out.push("null")
+                    i = end
+                    chunk_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if chunk_start < text.len() {
+        out.push("${text[chunk_start..]}")
+    }
+    out
+}
+
+pub fn load_entries() -> Vec<Entry> needs { std.sys.Env, std.sys.Fs } {
+    let entries = Vec.new<Entry>()
+    let path = config_path()
+    if lh.store.has_symlink_component(path) {
+        return entries
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 262144)?
+    } catch {
+        std.sys.IoError { .. } => return entries,
+    }
+    let original = raw.to_str() ?? return entries
+    let text = blank_nonfinite_tokens(original)
+    let root = try {
+        std.json.Value.parse(text.clone())?
+    } catch {
+        std.json.Bad { .. } => return entries,
+    }
+    if !root.is_object() {
+        return entries
+    }
+    let tracked = root.get_view("tracked_courses") ?? return entries
+    if !tracked.is_object() {
+        return entries
+    }
+    // Walk the tracked-courses object via a strict cursor over the sanitized text.
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    {
+        let tracked_opt = cursor.get_field("tracked_courses") ?? return entries
+        let tc = tracked_opt ?? return entries
+        loop {
+            let field_opt = tc.next_field() ?? return entries
+            if field_opt is .Some(field) {
+                let raw_key = field.key_str() ?? continue
+                let id_opt = normalize_id(raw_key)
+                if id_opt is .None {
+                    continue
+                }
+                let id = id_opt ?? continue
+                let value_kind = field.value.kind() ?? continue
+                if !(value_kind is .Object) {
+                    continue
+                }
+                let name_opt = field.value.get_field("name") ?? .None
+                let sem_opt = field.value.get_field("semester") ?? .None
+                let name_raw = ""
+                let sem_raw = ""
+                if name_opt is .Some(nc) {
+                    let nk = nc.kind() ?? .Null
+                    if nk is .Str {
+                        name_raw = nc.as_str() ?? ""
+                    }
+                }
+                if sem_opt is .Some(sc) {
+                    let sk = sc.kind() ?? .Null
+                    if sk is .Str {
+                        sem_raw = sc.as_str() ?? ""
+                    }
+                }
+                let duplicate = false
+                for existing in entries {
+                    if existing.id == id {
+                        duplicate = true
+                        break
+                    }
+                }
+                if duplicate {
+                    continue
+                }
+                entries.push(Entry {
+                    id: id,
+                    name: safe_label(name_raw, 120),
+                    semester: safe_label(sem_raw, 120),
+                })
+            } else {
+                break
+            }
+        }
+    }
+    let sorted = Vec.new<Entry>()
+    let remaining = entries
+    while remaining.len() > 0 {
+        let best = 0
+        let j: u64 = 1
+        while j < remaining.len() {
+            if id_less(remaining[j].id.clone(), remaining[best].id.clone()) {
+                best = j
+            }
+            j += 1
+        }
+        sorted.push(remaining[best].clone())
+        let next = Vec.new<Entry>()
+        let k: u64 = 0
+        while k < remaining.len() {
+            if k != best {
+                next.push(remaining[k].clone())
+            }
+            k += 1
+        }
+        remaining = next
+    }
+    sorted
+}
+
+pub fn is_tracked(entries: Vec<Entry>, id: u64) -> bool {
+    let wanted = "$id"
+    for e in entries {
+        if e.id == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn semester_for(entries: Vec<Entry>, id: u64) -> str {
+    let wanted = "$id"
+    for e in entries {
+        if e.id == wanted {
+            return e.semester.clone()
+        }
+    }
+    "".clone()
+}
+
+pub fn save_entries(entries: Vec<Entry>) -> bool needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    if !lh.store.ensure_dir_ready() {
+        return false
+    }
+    let path = config_path()
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) || lh.store.has_symlink_component(path) {
+        return false
+    }
+    let tracked = std.json.object()
+    for e in entries {
+        let item = std.json.object()
+        item.push("name", .Str { value: e.name.clone() })
+        item.push("semester", .Str { value: e.semester.clone() })
+        tracked.push(e.id.clone(), item.finish())
+    }
+    let root = std.json.object()
+    root.push("tracked_courses", tracked.finish())
+    let encoded = std.json.encode(root.finish())
+    let bytes = std.bytes.of_str(encoded)
+    let file = try {
+        std.sys.AtomicFile.create(path.clone(), 384)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote = try {
+        file.write_all(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        file.abort()
+        return false
+    }
+    try {
+        file.commit_durable(.Stable)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}

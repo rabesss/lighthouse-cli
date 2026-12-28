@@ -1,0 +1,1532 @@
+namespace lh.assess
+
+pub const INVALID_SETTINGS_MESSAGE: str = "Invalid assessment settings. Check the name, layout and input lengths."
+
+const CREATE_QUIZ_OPERATION: str = "create-quiz"
+const CREATE_ASSIGNMENT_OPERATION: str = "create-assignment"
+const USAGE_MESSAGE: str = "Invalid command arguments. See --help."
+const NEEDS_YES_MESSAGE: str = "Creation cancelled. Use --yes for non-interactive creation."
+const NEEDS_OPT_IN_MESSAGE: str = "Refusing to create a quiz without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write."
+const NEEDS_ASSIGNMENT_OPT_IN_MESSAGE: str = "Refusing to create an assignment without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write."
+const WRITE_UNKNOWN_MESSAGE: str = "Write outcome unknown. Inspect the assessment before retrying."
+const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
+const NETWORK_ERROR_MESSAGE: str = "Network error. Check your connection and try again."
+const UNEXPECTED_REDIRECT_MESSAGE: str = "The server returned an unexpected redirect."
+const CSRF_HOME_PATH: str = "/d2l/home"
+const CSRF_MAX_BYTES: u64 = 2097152
+const WRITE_MAX_RESPONSE_BYTES: u64 = 16777216
+const WRITE_TIMEOUT_MS: u64 = 30000
+
+priv struct WriteFailure {
+    code: str
+    message: str
+}
+
+priv enum CsrfOutcome {
+    Ok(str)
+    Err(WriteFailure)
+}
+
+priv enum PostOutcome {
+    Ok(std.json.Value)
+    Err(WriteFailure)
+}
+
+priv enum SessionLoad {
+    Ok(lh.store.CookieSet)
+    Failed
+}
+
+priv enum ConfirmOutcome {
+    Confirmed
+    Declined
+    Aborted
+}
+
+priv struct CsrfMatch {
+    token: str
+    end: u64
+}
+
+pub enum QuizPayload {
+    Ok(std.json.Value)
+    InvalidSettings
+}
+
+pub enum AssignmentPayload {
+    Ok(std.json.Value)
+    InvalidSettings
+}
+
+priv struct Args {
+    course_id: u64
+    name: str
+    layout: str
+    attempts: u64
+    json_output: bool
+    dry_run: bool
+    yes: bool
+    allow_real: bool
+}
+
+priv enum ParseOutcome {
+    Help
+    Usage
+    Ok(Args)
+}
+
+priv struct AssignmentArgs {
+    course_id: u64
+    name: str
+    instructions: str
+    submission_type: str
+    json_output: bool
+    dry_run: bool
+    yes: bool
+    allow_real: bool
+}
+
+priv enum AssignmentParseOutcome {
+    Help
+    Usage
+    Ok(AssignmentArgs)
+}
+
+pub fn quiz_create_help() -> str {
+    "Usage: lh instructor quiz create COURSE [OPTIONS]\n\n  Create a hidden quiz shell, with no questions or gradebook link.\n\n  Add questions through Brightspace; the public quiz API supports reading\n  question definitions but not creating them. one-way means one question per\n  page and no backward navigation. all means all questions together.\n\n  This remote write requires --allow-real-assessment-create. --dry-run\n  validates the settings and prints the payload without credentials or\n  network requests.\n\nOptions:\n  --name NAME                     Quiz name (required).\n  --layout [all|one-way]          Question layout (default: all).\n  --attempts INTEGER RANGE        Allowed attempts (default: 1; 1<=x<=10).\n  --yes                           Skip the interactive confirmation prompt.\n  --dry-run                       Validate and print the payload without writing.\n  --allow-real-assessment-create  Required opt-in for a real remote creation.\n  --json                          Output this command's JSON result.\n  --help                          Show this message and exit.\n"
+}
+
+priv fn emit_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn strv(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn boolv(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn uintv(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn rich_text_value() -> std.json.Value {
+    let inner = obj()
+    inner.push("Content", strv(""))
+    inner.push("Type", strv("Text"))
+    let wrapper = obj()
+    wrapper.push("Text", inner.finish())
+    wrapper.push("IsDisplayed", boolv(false))
+    wrapper.finish()
+}
+
+priv fn late_submission_value() -> std.json.Value {
+    let value = obj()
+    value.push("LateSubmissionOption", uintv(0))
+    value.push("LateLimitMinutes", .Null)
+    value.finish()
+}
+
+priv fn time_limit_value() -> std.json.Value {
+    let value = obj()
+    value.push("IsEnforced", boolv(false))
+    value.push("ShowClock", boolv(false))
+    value.push("TimeLimitValue", uintv(120))
+    value.finish()
+}
+
+pub fn quiz_payload(name: str, layout: str, attempts: u64) -> QuizPayload {
+    if name.trim().is_empty() || std.text.char_count(name.clone()) > 256 {
+        return .InvalidSettings
+    }
+    if layout != "all" && layout != "one-way" {
+        return .InvalidSettings
+    }
+    if attempts < 1 || attempts > 10 {
+        return .InvalidSettings
+    }
+    let one_way = layout == "one-way"
+    let paging: u64 = if one_way { 1 } else { 0 }
+    let payload = obj()
+    payload.push("Name", strv(name))
+    payload.push("IsActive", boolv(false))
+    payload.push("SortOrder", uintv(0))
+    payload.push("AutoExportToGrades", boolv(false))
+    payload.push("GradeItemId", .Null)
+    payload.push("IsAutoSetGraded", boolv(false))
+    payload.push("Instructions", rich_text_value())
+    payload.push("Description", rich_text_value())
+    payload.push("StartDate", .Null)
+    payload.push("EndDate", .Null)
+    payload.push("DueDate", .Null)
+    payload.push("DisplayInCalendar", boolv(false))
+    payload.push("NumberOfAttemptsAllowed", uintv(attempts))
+    payload.push("LateSubmissionInfo", late_submission_value())
+    payload.push("SubmissionTimeLimit", time_limit_value())
+    payload.push("SubmissionGracePeriod", uintv(0))
+    payload.push("Password", .Null)
+    payload.push("Header", rich_text_value())
+    payload.push("Footer", rich_text_value())
+    payload.push("AllowHints", boolv(false))
+    payload.push("DisableRightClick", boolv(false))
+    payload.push("DisablePagerAndAlerts", boolv(false))
+    payload.push("NotificationEmail", .Null)
+    payload.push("CalcTypeId", uintv(1))
+    payload.push("RestrictIPAddressRange", .Null)
+    payload.push("CategoryId", .Null)
+    payload.push("PreventMovingBackwards", boolv(one_way))
+    payload.push("Shuffle", boolv(false))
+    payload.push("AllowOnlyUsersWithSpecialAccess", boolv(false))
+    payload.push("IsRetakeIncorrectOnly", boolv(false))
+    payload.push("PagingTypeId", uintv(paging))
+    payload.push("IsSynchronous", boolv(false))
+    payload.push("DeductionPercentage", .Null)
+    payload.push("HideQuestionPoints", boolv(false))
+    payload.push("IsSingleSession", boolv(false))
+    .Ok(payload.finish())
+}
+
+pub fn assignment_payload(name: str, instructions: str, submission_type: str) -> AssignmentPayload {
+    if name.trim().is_empty() || std.text.char_count(name.clone()) > 256 ||
+       std.text.char_count(instructions.clone()) > 65536 {
+        return .InvalidSettings
+    }
+    if submission_type != "file" && submission_type != "text" {
+        return .InvalidSettings
+    }
+    let custom = obj()
+    custom.push("Content", strv(instructions.clone()))
+    custom.push("Type", strv("Text"))
+    let payload = obj()
+    payload.push("Name", strv(name.clone()))
+    payload.push("CategoryId", .Null)
+    payload.push("CustomInstructions", custom.finish())
+    payload.push("Availability", .Null)
+    payload.push("GroupTypeId", .Null)
+    payload.push("DueDate", .Null)
+    payload.push("DisplayInCalendar", boolv(false))
+    payload.push("NotificationEmail", .Null)
+    payload.push("IsHidden", boolv(true))
+    payload.push("Assessment", .Null)
+    payload.push("IsAnonymous", boolv(false))
+    payload.push("DropboxType", uintv(2))
+    payload.push("SubmissionType", uintv(if submission_type == "file" { 0 } else { 1 }))
+    payload.push("CompletionType", uintv(0))
+    payload.push("GradeItemId", .Null)
+    payload.push("AllowOnlyUsersWithSpecialAccess", boolv(false))
+    .Ok(payload.finish())
+}
+
+priv fn parse_positive_id(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value == 0 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn parse_attempts(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = 0
+    if text.byte(0) == '+' {
+        start = 1
+    } else if text.byte(0) == '-' {
+        return .None
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    if value < 1 || value > 10 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn parse_args(args: Vec<str>) -> ParseOutcome {
+    let positionals = Vec.new<str>()
+    let name_given = false
+    let name = ""
+    let layout_given = false
+    let layout = ""
+    let attempts_given = false
+    let attempts_raw = ""
+    let json_output = false
+    let dry_run = false
+    let yes = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-assessment-create" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg == "--name" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            name_given = true
+            name = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--name=") {
+            name_given = true
+            name = arg[7..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--layout" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            layout_given = true
+            layout = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--layout=") {
+            layout_given = true
+            layout = arg[9..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--attempts" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            attempts_given = true
+            attempts_raw = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--attempts=") {
+            attempts_given = true
+            attempts_raw = arg[11..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if !name_given || positionals.len() != 1 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let resolved_layout = if layout_given { layout.clone() } else { "all".clone() }
+    if resolved_layout != "all" && resolved_layout != "one-way" {
+        return .Usage
+    }
+    let resolved_attempts = if attempts_given {
+        match parse_attempts(attempts_raw.clone()) {
+            .Some(value) => value,
+            .None => return .Usage,
+        }
+    } else {
+        1
+    }
+    .Ok(Args {
+        course_id: course_id,
+        name: name.clone(),
+        layout: resolved_layout.clone(),
+        attempts: resolved_attempts,
+        json_output: json_output,
+        dry_run: dry_run,
+        yes: yes,
+        allow_real: allow_real,
+    })
+}
+
+priv fn args_request_json(args: Vec<str>) -> bool {
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fail_envelope(code: str, message: str) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    std.json.encode(doc.finish())
+}
+
+priv fn fail_envelope_details(code: str, message: str, details: std.json.Value) -> str {
+    let err = obj()
+    err.push("code", strv(code))
+    err.push("message", strv(message))
+    let doc = obj()
+    doc.push("ok", boolv(false))
+    doc.push("error", err.finish())
+    doc.push("details", details)
+    std.json.encode(doc.finish())
+}
+
+priv fn usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: lh instructor quiz create COURSE [OPTIONS]\nTry 'lh instructor quiz create --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if args_request_json(args) {
+        emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
+        return 1
+    }
+    2
+}
+
+priv fn data_null_details() -> std.json.Value {
+    let details = obj()
+    details.push("data", .Null)
+    details.finish()
+}
+
+priv fn cancelled_details() -> std.json.Value {
+    let details = obj()
+    details.push("cancelled", boolv(true))
+    details.finish()
+}
+
+priv fn assessment_failure(
+    code: str,
+    message: str,
+    json_output: bool,
+    details: Option<std.json.Value>,
+) -> u8 needs { std.sys.Stdio } {
+    emit_err(message)
+    if json_output {
+        match details {
+            .Some(value) => emit_out("${fail_envelope_details(code, message, value)}\n"),
+            .None => emit_out("${fail_envelope(code, message)}\n"),
+        }
+    }
+    1
+}
+
+priv fn ok_envelope(value: std.json.Value) -> str {
+    let doc = obj()
+    doc.push("ok", boolv(true))
+    doc.push("data", value)
+    std.json.encode(doc.finish())
+}
+
+priv fn course_failure_details(course_id: u64) -> std.json.Value {
+    let details = obj()
+    details.push("course_id", uintv(course_id))
+    details.push("data", .Null)
+    details.finish()
+}
+
+priv fn write_failure(code: str, message: str) -> WriteFailure {
+    WriteFailure { code: code.clone(), message: message.clone() }
+}
+
+priv fn decode_utf8_lossy(body: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(body)
+}
+
+priv fn is_regex_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 || c == 11
+}
+
+priv fn skip_regex_space(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && is_regex_space(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn csrf_token_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '=' || c == '-'
+}
+
+priv fn slice_equals(text: str, start: u64, expected: str) -> bool {
+    let width = expected.len()
+    if start > text.len() || text.len() - start < width {
+        return false
+    }
+    let part = text[start..start + width].clone()
+    part == expected
+}
+
+priv fn parse_csrf_match_at(text: str, start: u64) -> Option<CsrfMatch> {
+    let n = text.len()
+    if !slice_equals(text.clone(), start, "localStorage") {
+        return .None
+    }
+    let mut_pos: u64 = start + 12
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != '.' {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if !slice_equals(text.clone(), mut_pos, "setItem") {
+        return .None
+    }
+    mut_pos += 7
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != '(' {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n {
+        return .None
+    }
+    let q1 = text.byte(mut_pos)
+    if q1 != '\'' && q1 != '"' {
+        return .None
+    }
+    mut_pos += 1
+    if !slice_equals(text.clone(), mut_pos, "XSRF.Token") {
+        return .None
+    }
+    mut_pos += 10
+    if mut_pos >= n || text.byte(mut_pos) != q1 {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != ',' {
+        return .None
+    }
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n {
+        return .None
+    }
+    let q2 = text.byte(mut_pos)
+    if q2 != '\'' && q2 != '"' {
+        return .None
+    }
+    mut_pos += 1
+    let token_start = mut_pos
+    while mut_pos < n && csrf_token_char(text.byte(mut_pos)) &&
+          mut_pos - token_start <= 4096 {
+        mut_pos += 1
+    }
+    let token_len = mut_pos - token_start
+    if token_len == 0 || token_len > 4096 {
+        return .None
+    }
+    if mut_pos >= n || text.byte(mut_pos) != q2 {
+        return .None
+    }
+    let token_end = mut_pos
+    mut_pos += 1
+    mut_pos = skip_regex_space(text.clone(), mut_pos)
+    if mut_pos >= n || text.byte(mut_pos) != ')' {
+        return .None
+    }
+    .Some(CsrfMatch {
+        token: text[token_start..token_end].clone(),
+        end: mut_pos + 1,
+    })
+}
+
+priv fn csrf_from_homepage_text(text: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(text.clone())
+    let tokens = Vec.new<str>()
+    let no_pos = text.len() + 1
+    let i: u64 = 0
+    while i < text.len() {
+        let script_pos = std.text.find_from(lower.clone(), "<script", i) ?? no_pos
+        let comment_pos = std.text.find_from(lower.clone(), "<!--", i) ?? no_pos
+        if comment_pos < no_pos && comment_pos < script_pos {
+            let cend = std.text.find_from(lower.clone(), "-->", comment_pos + 4) ?? no_pos
+            if cend >= no_pos {
+                break
+            }
+            i = cend + 3
+            continue
+        }
+        if script_pos >= no_pos {
+            break
+        }
+        let open_start = script_pos
+        let name_end = open_start + 7
+        if name_end >= text.len() {
+            break
+        }
+        let boundary = text.byte(name_end)
+        if !(boundary == '>' || is_regex_space(boundary) || boundary == '/') {
+            i = name_end
+            continue
+        }
+        let open_end = std.text.find_from(text.clone(), ">", name_end) ?? no_pos
+        if open_end >= no_pos {
+            break
+        }
+        let content_start = open_end + 1
+        let close_pos = std.text.find_from(lower.clone(), "</script", content_start) ?? no_pos
+        let content_end = if close_pos < no_pos { close_pos } else { text.len() }
+        let script = text[content_start..content_end].clone()
+        let j: u64 = 0
+        while j < script.len() {
+            let at = std.text.find_from(script.clone(), "localStorage", j) ?? no_pos
+            if at >= no_pos {
+                break
+            }
+            match parse_csrf_match_at(script.clone(), at) {
+                .Some(found) => {
+                    let seen = false
+                    let k: u64 = 0
+                    while k < tokens.len() {
+                        if tokens[k] == found.token {
+                            seen = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !seen {
+                        tokens.push(found.token.clone())
+                    }
+                    j = found.end
+                },
+                .None => {
+                    j = at + 1
+                },
+            }
+        }
+        if close_pos >= no_pos {
+            break
+        }
+        let gt = std.text.find_from(text.clone(), ">", close_pos + 8) ?? no_pos
+        if gt >= no_pos {
+            break
+        }
+        i = gt + 1
+    }
+    if tokens.len() != 1 {
+        return .None
+    }
+    .Some(tokens[0].clone())
+}
+
+priv fn login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    if parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+       (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l") {
+        return true
+    }
+    false
+}
+
+priv fn http_status_message(status: u64) -> str {
+    if status == 400 { return "Bad Request (HTTP 400)." }
+    if status == 402 { return "Payment Required (HTTP 402)." }
+    if status == 403 { return "Permission denied (HTTP 403)." }
+    if status == 404 { return "Not found (HTTP 404)." }
+    if status == 405 { return "Method Not Allowed (HTTP 405)." }
+    if status == 406 { return "Not Acceptable (HTTP 406)." }
+    if status == 407 { return "Proxy Authentication Required (HTTP 407)." }
+    if status == 408 { return "Request Timeout (HTTP 408)." }
+    if status == 409 { return "Conflict (HTTP 409)." }
+    if status == 410 { return "Gone (HTTP 410)." }
+    if status == 411 { return "Length Required (HTTP 411)." }
+    if status == 412 { return "Precondition Failed (HTTP 412)." }
+    if status == 413 { return "Request Entity Too Large (HTTP 413)." }
+    if status == 414 { return "Request-URI Too Long (HTTP 414)." }
+    if status == 415 { return "Unsupported Media Type (HTTP 415)." }
+    if status == 416 { return "Requested Range Not Satisfiable (HTTP 416)." }
+    if status == 417 { return "Expectation Failed (HTTP 417)." }
+    if status == 421 { return "Misdirected Request (HTTP 421)." }
+    if status == 422 { return "Unprocessable Entity (HTTP 422)." }
+    if status == 423 { return "Locked (HTTP 423)." }
+    if status == 424 { return "Failed Dependency (HTTP 424)." }
+    if status == 425 { return "Too Early (HTTP 425)." }
+    if status == 426 { return "Upgrade Required (HTTP 426)." }
+    if status == 428 { return "Precondition Required (HTTP 428)." }
+    if status == 429 { return "Rate limited (HTTP 429)." }
+    if status == 431 { return "Request Header Fields Too Large (HTTP 431)." }
+    if status == 451 { return "Unavailable For Legal Reasons (HTTP 451)." }
+    if status >= 500 { return "Remote server error (HTTP ${status})." }
+    "HTTP error (HTTP ${status})."
+}
+
+priv fn status_failure_code(status: u64) -> str {
+    if status == 403 { return "permission" }
+    if status == 404 { return "not_found" }
+    if status >= 500 || status == 429 {
+        return "network"
+    }
+    "refused"
+}
+
+priv fn load_session_for_write() -> SessionLoad needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    match lh.store.load_session_status(origin) {
+        .Ok(secret) => .Ok(secret.cookies),
+        .LegacyIgnored => {
+            emit_err("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")
+            .Failed
+        },
+        .Locked | .Corrupt | .Unsafe => {
+            emit_err("Warning: ignoring unreadable stored cookies.")
+            .Failed
+        },
+        .Missing => .Failed,
+    }
+}
+
+priv fn parse_csrf_retry_after_seconds(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = std.num.parse_f64(trimmed.clone()) ?? return .None
+    if !std.f64.is_finite(parsed) || parsed < 0.0 {
+        return .None
+    }
+    if parsed > 60.0 {
+        return .Some(60.0)
+    }
+    .Some(parsed)
+}
+
+priv fn csrf_retry_delay_ms(attempt: u64, headers: str) -> u64 {
+    let raw = lh.api.header_value(headers, "Retry-After")
+    let server = parse_csrf_retry_after_seconds(raw)
+    if server is .Some(seconds) {
+        let scaled = seconds * 1000.0 + 0.5
+        return scaled.to_u64()
+    }
+    let fallback_secs: u64 = if attempt == 0 { 2 } else if attempt == 1 { 4 } else { 8 }
+    fallback_secs * 1000
+}
+
+priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome needs {
+    std.sys.Clock,
+    lh.native.Native,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let attempts: u64 = 0
+    while attempts < 4 {
+        let response = lh.transport.http_get_binary(
+            lh.transport.clone_config(cfg),
+            origin,
+            CSRF_HOME_PATH.clone(),
+            cookie.clone(),
+            WRITE_TIMEOUT_MS,
+            CSRF_MAX_BYTES,
+        )
+        match response {
+            .Err(err) => {
+                if err is .BodyTooLarge {
+                    return .Err(write_failure(
+                        "network".clone(),
+                        "Binary download exceeds the configured size limit.".clone(),
+                    ))
+                }
+                let attempt_index = attempts
+                attempts += 1
+                if attempts < 4 {
+                    let delay = csrf_retry_delay_ms(attempt_index, "".clone())
+                    if delay > 0 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    continue
+                }
+                return .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone()))
+            },
+            .Ok(resp) => {
+                let status = resp.status
+                if status == 429 {
+                    let attempt_index = attempts
+                    attempts += 1
+                    if attempts >= 4 {
+                        return .Err(write_failure(
+                            status_failure_code(status).clone(),
+                            http_status_message(status),
+                        ))
+                    }
+                    let delay = csrf_retry_delay_ms(attempt_index, resp.headers.clone())
+                    if delay > 0 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    continue
+                }
+                if status == 401 || status == 403 {
+                    if status == 401 {
+                        return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
+                    }
+                    return .Err(write_failure("permission".clone(), http_status_message(status)))
+                }
+                if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                    let location = lh.api.header_value(resp.headers.clone(), "Location")
+                    if login_redirect(location) {
+                        return .Err(write_failure("session_expired".clone(), SESSION_EXPIRED_MESSAGE.clone()))
+                    }
+                    return .Err(write_failure("network".clone(), UNEXPECTED_REDIRECT_MESSAGE.clone()))
+                }
+                if status < 200 || status >= 300 {
+                    return .Err(write_failure(
+                        status_failure_code(status).clone(),
+                        http_status_message(status),
+                    ))
+                }
+                let text = decode_utf8_lossy(resp.body)
+                match csrf_from_homepage_text(text) {
+                    .Some(token) => return .Ok(token),
+                    .None => return .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone())),
+                }
+            },
+        }
+    }
+    .Err(write_failure("network".clone(), NETWORK_ERROR_MESSAGE.clone()))
+}
+
+priv fn post_quiz_create(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    payload: std.json.Value,
+) -> PostOutcome needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let path = "/d2l/api/le/1.93/${course_id}/quizzes/"
+    let body_text = std.json.encode(payload)
+    let body = std.bytes.of_str(body_text)
+    let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        origin,
+        path,
+        cookie,
+        headers,
+        body,
+        WRITE_TIMEOUT_MS,
+        WRITE_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(_) => .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 204 || status == 401 || status == 429 || status >= 500 ||
+               (status >= 300 && status < 400) {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            if status < 200 || status >= 300 {
+                return .Err(write_failure(
+                    status_failure_code(status).clone(),
+                    http_status_message(status),
+                ))
+            }
+            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if !parsed.is_object() {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            let quiz_id = match parsed.get_view("QuizId") {
+                .Some(value) => value,
+                .None => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if lh.api.positive_id_value(quiz_id) is .None {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+priv fn emit_err_raw(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn confirm_quiz_create(course_id: u64) -> ConfirmOutcome needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Create a hidden quiz in course ${course_id}? [y/N]:"
+    while true {
+        emit_err_raw(question.clone())
+        emit_err_raw(" ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Aborted,
+        }
+    }
+    .Declined
+}
+
+pub fn run_quiz_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let parsed = match parse_args(args.clone()) {
+        .Help => {
+            emit_out(quiz_create_help())
+            return 0
+        },
+        .Usage => return usage_failure(args),
+        .Ok(value) => value,
+    }
+    let payload = match quiz_payload(parsed.name.clone(), parsed.layout.clone(), parsed.attempts) {
+        .Ok(value) => value,
+        .InvalidSettings => {
+            let details = data_null_details()
+            return assessment_failure(
+                "validation",
+                INVALID_SETTINGS_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    if parsed.dry_run {
+        let projected = match lh.role.project(payload) {
+            .Ok(value) => value,
+            .Err(message) => {
+                let details = data_null_details()
+                return assessment_failure(
+                    "validation",
+                    message,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+        }
+        let doc = obj()
+        doc.push("course_id", uintv(parsed.course_id))
+        doc.push("dry_run", boolv(true))
+        doc.push("operation", strv(CREATE_QUIZ_OPERATION))
+        doc.push("data", projected)
+        let value = doc.finish()
+        if parsed.json_output {
+            emit_out("${ok_envelope(value)}\n")
+        } else {
+            emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        let details = cancelled_details()
+        return assessment_failure(
+            "cancelled",
+            NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(details),
+        )
+    }
+    if !parsed.allow_real {
+        return assessment_failure("refused", NEEDS_OPT_IN_MESSAGE, parsed.json_output, .None)
+    }
+    if !parsed.yes {
+        match confirm_quiz_create(parsed.course_id) {
+            .Confirmed => (),
+            .Declined => {
+                let details = cancelled_details()
+                return assessment_failure(
+                    "cancelled",
+                    NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+            .Aborted => {
+                emit_err("Aborted!")
+                return 1
+            },
+        }
+    }
+    let cookies = match load_session_for_write() {
+        .Ok(value) => value,
+        .Failed => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "session_expired",
+                SESSION_EXPIRED_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let cookie = lh.store.cookie_header(cookies)
+    let csrf_token = match fetch_csrf_token(lh.transport.clone_config(cfg.clone()), cookie.clone()) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let created = match post_quiz_create(
+        lh.transport.clone_config(cfg),
+        cookie,
+        csrf_token,
+        parsed.course_id,
+        payload,
+    ) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let projected = match lh.role.project(created) {
+        .Ok(value) => value,
+        .Err(_) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "storage",
+                "Command failed.",
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let doc = obj()
+    doc.push("course_id", uintv(parsed.course_id))
+    doc.push("data", projected)
+    let value = doc.finish()
+    if parsed.json_output {
+        emit_out("${ok_envelope(value)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
+}
+
+pub fn assignment_create_help() -> str {
+    "Usage: lh instructor assignment create COURSE [OPTIONS]\n\n  Create a hidden individual assignment, with no gradebook link.\n\n  The new assignment is hidden, individual and ungraded.\n\n  This remote write requires --allow-real-assessment-create. --dry-run\n  validates the settings and prints the payload without credentials or\n  network requests.\n\nOptions:\n  --name NAME                     Assignment name (required).\n  --instructions TEXT             Assignment instructions (default: empty).\n  --submission-type [file|text]   Submission type (default: file).\n  --yes                           Skip the interactive confirmation prompt.\n  --dry-run                       Validate and print the payload without writing.\n  --allow-real-assessment-create  Required opt-in for a real remote creation.\n  --json                          Output this command's JSON result.\n  --help                          Show this message and exit.\n"
+}
+
+priv fn parse_assignment_args(args: Vec<str>) -> AssignmentParseOutcome {
+    let positionals = Vec.new<str>()
+    let name_given = false
+    let name = ""
+    let instructions = ""
+    let submission_given = false
+    let submission_type = ""
+    let json_output = false
+    let dry_run = false
+    let yes = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i]
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-assessment-create" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg == "--name" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            name_given = true
+            name = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--name=") {
+            name_given = true
+            name = arg[7..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--instructions" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            instructions = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--instructions=") {
+            instructions = arg[15..].clone()
+            i += 1
+            continue
+        }
+        if options && arg == "--submission-type" {
+            if i + 1 >= args.len() {
+                return .Usage
+            }
+            submission_given = true
+            submission_type = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if options && arg.starts_with("--submission-type=") {
+            submission_given = true
+            submission_type = arg[18..].clone()
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+    if !name_given || positionals.len() != 1 {
+        return .Usage
+    }
+    let course_id = match parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let resolved_submission = if submission_given { submission_type.clone() } else { "file".clone() }
+    if resolved_submission != "file" && resolved_submission != "text" {
+        return .Usage
+    }
+    .Ok(AssignmentArgs {
+        course_id: course_id,
+        name: name.clone(),
+        instructions: instructions.clone(),
+        submission_type: resolved_submission.clone(),
+        json_output: json_output,
+        dry_run: dry_run,
+        yes: yes,
+        allow_real: allow_real,
+    })
+}
+
+priv fn assignment_usage_failure(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    emit_err("Usage: lh instructor assignment create COURSE [OPTIONS]\nTry 'lh instructor assignment create --help' for help.\n\nError: Invalid command arguments. See --help.")
+    if args_request_json(args) {
+        emit_out("${fail_envelope("usage", USAGE_MESSAGE)}\n")
+        return 1
+    }
+    2
+}
+
+priv fn confirm_assignment_create(course_id: u64) -> ConfirmOutcome needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Create a hidden assignment in course ${course_id}? [y/N]:"
+    while true {
+        emit_err_raw(question.clone())
+        emit_err_raw(" ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Aborted,
+        }
+    }
+    .Declined
+}
+
+priv fn post_assignment_create(
+    cfg: lh.transport.Config,
+    cookie: str,
+    csrf_token: str,
+    course_id: u64,
+    payload: std.json.Value,
+) -> PostOutcome needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/"
+    let body_text = std.json.encode(payload)
+    let body = std.bytes.of_str(body_text)
+    let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
+    let response = lh.transport.http_send(
+        lh.transport.clone_config(cfg),
+        "POST",
+        origin,
+        path,
+        cookie,
+        headers,
+        body,
+        WRITE_TIMEOUT_MS,
+        WRITE_MAX_RESPONSE_BYTES,
+    )
+    match response {
+        .Err(_) => .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 204 || status == 401 || status == 429 || status >= 500 ||
+               (status >= 300 && status < 400) {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            if status < 200 || status >= 300 {
+                return .Err(write_failure(
+                    status_failure_code(status).clone(),
+                    http_status_message(status),
+                ))
+            }
+            let text = std.text.from_utf8_slice(resp.body) ?? return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if !parsed.is_object() {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            let assignment_id = match parsed.get_view("Id") {
+                .Some(value) => value,
+                .None => return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone())),
+            }
+            if lh.api.positive_id_value(assignment_id) is .None {
+                return .Err(write_failure("unknown_outcome".clone(), WRITE_UNKNOWN_MESSAGE.clone()))
+            }
+            .Ok(parsed)
+        },
+    }
+}
+
+pub fn run_assignment_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let parsed = match parse_assignment_args(args.clone()) {
+        .Help => {
+            emit_out(assignment_create_help())
+            return 0
+        },
+        .Usage => return assignment_usage_failure(args),
+        .Ok(value) => value,
+    }
+    let payload = match assignment_payload(
+        parsed.name.clone(),
+        parsed.instructions.clone(),
+        parsed.submission_type.clone(),
+    ) {
+        .Ok(value) => value,
+        .InvalidSettings => {
+            let details = data_null_details()
+            return assessment_failure(
+                "validation",
+                INVALID_SETTINGS_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    if parsed.dry_run {
+        let projected = match lh.role.project(payload) {
+            .Ok(value) => value,
+            .Err(message) => {
+                let details = data_null_details()
+                return assessment_failure(
+                    "validation",
+                    message,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+        }
+        let doc = obj()
+        doc.push("course_id", uintv(parsed.course_id))
+        doc.push("dry_run", boolv(true))
+        doc.push("operation", strv(CREATE_ASSIGNMENT_OPERATION))
+        doc.push("data", projected)
+        let value = doc.finish()
+        if parsed.json_output {
+            emit_out("${ok_envelope(value)}\n")
+        } else {
+            emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        let details = cancelled_details()
+        return assessment_failure(
+            "cancelled",
+            NEEDS_YES_MESSAGE,
+            parsed.json_output,
+            .Some(details),
+        )
+    }
+    if !parsed.allow_real {
+        return assessment_failure(
+            "refused",
+            NEEDS_ASSIGNMENT_OPT_IN_MESSAGE,
+            parsed.json_output,
+            .None,
+        )
+    }
+    if !parsed.yes {
+        match confirm_assignment_create(parsed.course_id) {
+            .Confirmed => (),
+            .Declined => {
+                let details = cancelled_details()
+                return assessment_failure(
+                    "cancelled",
+                    NEEDS_YES_MESSAGE,
+                    parsed.json_output,
+                    .Some(details),
+                )
+            },
+            .Aborted => {
+                emit_err("Aborted!")
+                return 1
+            },
+        }
+    }
+    let cookies = match load_session_for_write() {
+        .Ok(value) => value,
+        .Failed => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "session_expired",
+                SESSION_EXPIRED_MESSAGE,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let cookie = lh.store.cookie_header(cookies)
+    let csrf_token = match fetch_csrf_token(lh.transport.clone_config(cfg.clone()), cookie.clone()) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let created = match post_assignment_create(
+        lh.transport.clone_config(cfg),
+        cookie,
+        csrf_token,
+        parsed.course_id,
+        payload,
+    ) {
+        .Ok(value) => value,
+        .Err(failure) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                failure.code,
+                failure.message,
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let projected = match lh.role.project(created) {
+        .Ok(value) => value,
+        .Err(_) => {
+            let details = course_failure_details(parsed.course_id)
+            return assessment_failure(
+                "storage",
+                "Command failed.",
+                parsed.json_output,
+                .Some(details),
+            )
+        },
+    }
+    let doc = obj()
+    doc.push("course_id", uintv(parsed.course_id))
+    doc.push("data", projected)
+    let value = doc.finish()
+    if parsed.json_output {
+        emit_out("${ok_envelope(value)}\n")
+    } else {
+        emit_out("${std.json.encode_pretty(value)}\n")
+    }
+    0
+}
+
+pub enum CsrfBootstrap {
+    Ok(str)
+    Failed(str, str)
+}
+
+pub fn bootstrap_csrf(cfg: lh.transport.Config, cookie: str) -> CsrfBootstrap needs {
+    std.sys.Clock,
+    lh.native.Native,
+} {
+    match fetch_csrf_token(cfg, cookie) {
+        .Ok(token) => .Ok(token),
+        .Err(failure) => .Failed(failure.code, failure.message),
+    }
+}

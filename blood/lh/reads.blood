@@ -1,0 +1,1447 @@
+namespace lh.reads
+
+pub enum ReadResult {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+pub struct CourseLabel {
+    pub id: u64
+    pub label: str
+}
+
+pub struct CollectionData {
+    pub value: std.json.Value
+    pub labels: Vec<CourseLabel>
+    pub all_courses: bool
+    pub budget_error: Option<str>
+}
+
+pub enum CollectionResult {
+    Ok(CollectionData)
+    Err(str, Option<u64>)
+}
+
+pub enum QuizResult {
+    Ok(std.json.Value)
+    Err(str, Option<u64>)
+}
+
+pub enum ResolveValue {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+pub const API_LE: str = "/d2l/api/le/1.93"
+
+pub fn list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let text = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            text.push(",")
+        }
+        text.push(std.json.encode(items[i].clone()))
+        i += 1
+    }
+    text.push("]")
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+priv fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+priv fn strv(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn intv(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn run_value(cfg: lh.transport.Config, path: str) -> lh.api.ValueResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    lh.api.get_value(mut api, path)
+}
+
+priv fn run_paged(cfg: lh.transport.Config, path: str, key: str) -> lh.api.ListResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    lh.api.get_paged(mut api, path, key)
+}
+
+pub fn semesters(cfg: lh.transport.Config) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let value = match run_value(cfg, lh.api.SEMESTERS_PATH) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    if !value.is_array() {
+        return .Err("Semester response has an invalid shape.")
+    }
+    let out = Vec.new<std.json.Value>()
+    let count = value.len()
+    let i: u64 = 0
+    while i < count {
+        let item = value.at(i) ?? break
+        if item.is_object() {
+            if item.get_view("OrgUnitId") is .Some(idn) {
+                if lh.api.positive_id_value(idn.clone()) is .Some(id) {
+                    let name = if item.get_view("Name") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
+                    let code = if item.get_view("Code") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
+                    let o = obj()
+                    o.push("OrgUnitId", intv(id))
+                    o.push("Name", strv(name))
+                    o.push("Code", strv(code))
+                    out.push(o.finish())
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(list_value(out))
+}
+
+pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: bool) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let list = match lh.api.enrolled_courses(mut api) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let tracked = lh.courseconf.load_entries()
+    let out = Vec.new<std.json.Value>()
+    for course in list {
+        let sem = lh.courseconf.semester_for(tracked.clone(), course.id)
+        if tracked_only && !lh.courseconf.is_tracked(tracked.clone(), course.id) {
+            continue
+        }
+        if !semester_filter.is_empty() && !std.text.eq_ignore_ascii_case(sem.trim().clone(), semester_filter.trim().clone()) {
+            continue
+        }
+        let o = obj()
+        o.push("OrgUnitId", intv(course.id))
+        o.push("Name", strv(course.name.clone()))
+        o.push("Code", strv(course.code.clone()))
+        o.push("IsActive", .Bool { value: course.active })
+        o.push("semester", strv(sem.clone()))
+        o.push("semester_source", strv(if sem.is_empty() { "unmapped".clone() } else { "config".clone() }))
+        out.push(o.finish())
+    }
+    if (tracked_only || !semester_filter.is_empty()) && tracked.is_empty() {
+        return .Err("No course config found. Run: lh config course setup")
+    }
+    if !semester_filter.is_empty() && out.is_empty() {
+        return .Err("No tracked courses mapped to the requested semester. Run: lh config course setup")
+    }
+    .Ok(list_value(out))
+}
+
+priv fn content_safe_text(value: std.json.Value, max_len: u64) -> str {
+    let text = lh.api.safe_text(value, "")
+    if text.len() > max_len {
+        return ""
+    }
+    let lower = std.text.lower(text.clone())
+    if lower == "ctx" || lower == "sft" || lower.contains("flowtoken") ||
+       lower.contains("flow_token") || lower.contains("opostparams") ||
+       lower.contains("d2lsamesitecanary") || lower.contains("apicanary") ||
+       lower.contains("sessionval") || lower.contains("authorization") ||
+       lower.contains("bearer ") || lower.contains("samlresponse") ||
+       lower.contains("samlrequest") || lower.contains("sessionid") {
+        return ""
+    }
+    text
+}
+
+priv fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+priv fn decode_percent(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' && i + 2 < raw.len() {
+            let hi = hex_digit(raw.byte(i + 1))
+            let lo = hex_digit(raw.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                std.text.push_scalar(mut out, ((hi * 16 + lo) & 127).to_u32())
+                i += 3
+                continue
+            }
+        }
+        std.text.push(mut out, "${raw[i..i + 1]}")
+        i += 1
+    }
+    out
+}
+
+priv fn secret_component(text: str) -> bool {
+    for part in text.split("&") {
+        let sep_eq = std.text.find(part.clone(), "=") ?? part.len()
+        let sep_colon = std.text.find(part.clone(), ":") ?? part.len()
+        let sep_at: Option<u64> = if sep_eq < part.len() { .Some(sep_eq) } else if sep_colon < part.len() { .Some(sep_colon) } else { .None }
+        let key_part = if sep_at is .Some(v) { "${part[..v]}" } else { part.clone() }
+        let lower = std.text.lower(decode_percent(key_part.clone()))
+        if lower.contains("password") || lower.contains("passwd") || lower.contains("secret") ||
+           lower.contains("token") || lower.contains("cookie") || lower.contains("canary") ||
+           lower == "ctx" || lower.contains("sft") || lower.contains("session") ||
+           lower.contains("authorization") || lower.contains("bearer") || lower == "otp" ||
+           lower == "totp" || lower.contains("saml") || lower.contains("apikey") || lower.contains("api_key") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn safe_content_url(value: std.json.Value) -> Option<str> {
+    let text = content_safe_text(value, 512)
+    if text.is_empty() {
+        return .None
+    }
+    if text.contains("\\") || text.starts_with("//") {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(text.clone())
+    let root_relative = text.starts_with("/")
+    if !root_relative {
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return .None
+        }
+        let scheme_end = std.text.find(text.clone(), "://") ?? return .None
+        let authority = "${text[scheme_end + 3..]}"
+        let slash = std.text.find(authority.clone(), "/") ?? authority.len()
+        let auth_part = "${authority[..slash]}"
+        if auth_part.is_empty() || auth_part.contains("@") {
+            return .None
+        }
+    }
+    let trimmed = text.trim()
+    if trimmed.contains("#") {
+        return .None
+    }
+    let q_at = std.text.find(trimmed.clone(), "?") ?? trimmed.len()
+    let query = "${trimmed[q_at..]}"
+    if !query.is_empty() && (secret_component(query.clone()) || secret_component(trimmed.clone())) {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn truncation_module() -> std.json.Value {
+    let o = obj()
+    o.push("ModuleId", .Null)
+    o.push("Title", strv("[content truncated]"))
+    o.push("Modules", list_value(Vec.new()))
+    o.push("Topics", list_value(Vec.new()))
+    o.push("Type", strv("truncated"))
+    o.finish()
+}
+
+priv fn truncation_topic() -> std.json.Value {
+    let o = obj()
+    o.push("TopicId", .Null)
+    o.push("Title", strv("[content truncated]"))
+    o.push("TypeIdentifier", strv("truncated"))
+    o.push("Url", .Null)
+    o.push("Type", strv("truncated"))
+    o.finish()
+}
+
+priv fn project_topic(item: std.json.Value) -> std.json.Value {
+    let o = obj()
+    let id: Option<u64> = if item.get_view("TopicId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+    match id {
+        .Some(n) => o.push("TopicId", intv(n)),
+        .None => o.push("TopicId", .Null),
+    }
+    let title = if item.get_view("Title") is .Some(v) { content_safe_text(v.clone(), 512) } else { "".clone() }
+    o.push("Title", strv(title))
+    let tid = if item.get_view("TypeIdentifier") is .Some(v) { content_safe_text(v.clone(), 64) } else { "".clone() }
+    o.push("TypeIdentifier", strv(tid))
+    let url_opt: Option<str> = if item.get_view("Url") is .Some(v) { safe_content_url(v.clone()) } else { .None }
+    match url_opt {
+        .Some(u) => o.push("Url", strv(u)),
+        .None => o.push("Url", .Null),
+    }
+    o.finish()
+}
+
+priv fn project_nodes(value: std.json.Value, depth: u64, mut count: u64, mut out: Vec<std.json.Value>) {
+    if !value.is_array() || depth > 32 {
+        return
+    }
+    let idx: u64 = 0
+    while idx < value.len() {
+        let item = value.at(idx) ?? break
+        idx += 1
+        if count >= 10000 { break }
+        if !item.is_object() { continue }
+        if count >= 9999 {
+            out.push(truncation_module())
+            count = 10000
+            break
+        }
+        let o = obj()
+        let id: Option<u64> = if item.get_view("ModuleId") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+        match id {
+            .Some(n) => o.push("ModuleId", intv(n)),
+            .None => o.push("ModuleId", .Null),
+        }
+        let title = if item.get_view("Title") is .Some(v) { content_safe_text(v.clone(), 512) } else { "".clone() }
+        o.push("Title", strv(title))
+        count += 1
+        let topics_out = Vec.new<std.json.Value>()
+        let topics_opt = item.get_view("Topics")
+        if topics_opt is .Some(topics) {
+            if topics.is_array() {
+                let ti: u64 = 0
+                while ti < topics.len() {
+                    let t = topics.at(ti) ?? break
+                    ti += 1
+                    if !t.is_object() { continue }
+                    if count >= 9999 {
+                        topics_out.push(truncation_topic())
+                        count = 10000
+                        break
+                    }
+                    topics_out.push(project_topic(t))
+                    count += 1
+                }
+            }
+        }
+        let modules_out = Vec.new<std.json.Value>()
+        let children_opt = item.get_view("Modules")
+        if children_opt is .Some(children) {
+            if children.is_array() && children.len() > 0 {
+                if depth >= 32 {
+                    modules_out.push(truncation_module())
+                    count += 1
+                } else if count < 10000 {
+                    project_nodes(children.clone(), depth + 1, mut count, mut modules_out)
+                }
+            }
+        }
+        if count >= 10000 {
+            o.push("Topics", list_value(topics_out))
+            o.push("Modules", list_value(modules_out))
+            out.push(o.finish())
+            break
+        }
+        o.push("Topics", list_value(topics_out))
+        o.push("Modules", list_value(modules_out))
+        out.push(o.finish())
+    }
+}
+
+pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let course = match lh.api.resolve_course(mut api, course_selector) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let value = match run_value(cfg, "${API_LE}/${course}/content/toc") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    if !value.is_object() {
+        return .Err("Content response has an invalid shape.")
+    }
+    let mods_val = value.get_view("Modules") ?? return .Err("Content response has an invalid shape.")
+    if !mods_val.is_array() {
+        return .Err("Content response has an invalid shape.")
+    }
+    let modules = Vec.new<std.json.Value>()
+    let counter: u64 = 0
+    project_nodes(mods_val.clone(), 0, mut counter, mut modules)
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push("modules", list_value(modules))
+    .Ok(o.finish())
+}
+
+priv fn rich_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) {
+        return text.clone()
+    }
+    if value.is_object() {
+        if value.get_view("Html") is .Some(v) {
+            if v.as_str() is .Some(text) {
+                if !text.is_empty() {
+                    return text.clone()
+                }
+            }
+        }
+        if value.get_view("Text") is .Some(v) {
+            if v.as_str() is .Some(text) {
+                return text.clone()
+            }
+        }
+    }
+    "".clone()
+}
+
+fn strip_html(text: str) -> str {
+    let out = ""
+    let inside = false
+    for c in text.chars() {
+        if c == '<' {
+            inside = true
+        } else if c == '>' {
+            inside = false
+        } else if !inside {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn collection_key(kind: str) -> str {
+    if kind == "grades" { return "grades".clone() }
+    if kind == "announcements" { return "announcements".clone() }
+    if kind == "events" { return "events".clone() }
+    if kind == "quizzes" { return "quizzes".clone() }
+    if kind == "assignments" { return "assignments".clone() }
+    "".clone()
+}
+
+pub fn course_collection(
+    cfg: lh.transport.Config,
+    course_selector: str,
+    kind: str,
+) -> CollectionResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg, .None),
+    };
+    let key = collection_key(kind.clone())
+    if course_selector.is_empty() {
+        let list = match lh.api.enrolled_courses(mut api) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg, .None),
+        };
+        let labels = Vec.new<CourseLabel>()
+        for course in list.clone() {
+            let fallback = "Course-${course.id}"
+            let label = lh.display.safe_display_text_str(course.raw_name.clone(), fallback, 512)
+            labels.push(CourseLabel { id: course.id, label: label })
+        }
+        if list.len() > 100 {
+            let message = "All-course reads are limited to 100 courses; found ${list.len()}. Specify COURSE_ID to narrow the request."
+            let o = obj()
+            o.push("course_id", .Null)
+            o.push(key, list_value(Vec.new()))
+            o.push("error", strv(message.clone()))
+            let items = Vec.new<std.json.Value>()
+            items.push(o.finish())
+            return .Ok(CollectionData {
+                value: list_value(items),
+                labels: labels,
+                all_courses: true,
+                budget_error: .Some(message),
+            })
+        }
+        let results = Vec.new<std.json.Value>()
+        for course in list {
+            let data = match collection_for_course(cfg.clone(), course.id, kind.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    let o = obj()
+                    o.push("course_id", intv(course.id))
+                    o.push(key.clone(), list_value(Vec.new()))
+                    o.push("error", strv(msg))
+                    o.finish()
+                },
+            };
+            results.push(data)
+        }
+        return .Ok(CollectionData {
+            value: list_value(results),
+            labels: labels,
+            all_courses: true,
+            budget_error: .None,
+        })
+    }
+    let course = match lh.api.resolve_course(mut api, course_selector) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg, .None),
+    };
+    match collection_for_course(cfg, course, kind) {
+        .Ok(v) => .Ok(CollectionData {
+            value: v,
+            labels: Vec.new(),
+            all_courses: false,
+            budget_error: .None,
+        }),
+        .Err(msg) => .Err(msg, .Some(course)),
+    }
+}
+
+priv fn normalize_decimal_string(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if text.is_empty() { return .None }
+    let start: u64 = 0
+    let neg = false
+    if text.byte(0) == '+' { start = 1 }
+    else if text.byte(0) == '-' { neg = true; start = 1 }
+    if start >= text.len() { return .None }
+    let seen_dot = false
+    let digits: u64 = 0
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if c >= '0' && c <= '9' {
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if digits == 0 { return .None }
+    let body = "${text[start..]}"
+    let whole_raw = body.clone()
+    let frac_raw = ""
+    if body.contains(".") {
+        let parts = body.split_once(".") ?? return .None
+        whole_raw = parts.before
+        frac_raw = parts.after
+    }
+    let wstart: u64 = 0
+    while wstart + 1 < whole_raw.len() && whole_raw.byte(wstart) == '0' {
+        wstart += 1
+    }
+    let whole = if whole_raw.is_empty() { "0".clone() } else { "${whole_raw[wstart..]}" }
+    let fend = frac_raw.len()
+    while fend > 0 && frac_raw.byte(fend - 1) == '0' {
+        fend -= 1
+    }
+    let frac = if fend == 0 { "".clone() } else { "${frac_raw[..fend]}" }
+    let combined = if frac.is_empty() { whole.clone() } else { "$whole.$frac" }
+    if combined == "0" || !neg {
+        return .Some(combined)
+    }
+    .Some("-$combined")
+}
+
+priv fn grade_char_printable(cp: u32) -> bool {
+    if cp == 32 { return true }
+    if cp < 32 || cp == 127 { return false }
+    if cp >= 0x80 && cp <= 0x9f { return false }
+    if std.text.Char.check(cp) is .Some(ch) {
+        if std.text.is_whitespace(ch) { return false }
+    }
+    if cp >= 0x200b && cp <= 0x200f { return false }
+    if cp >= 0x202a && cp <= 0x202e { return false }
+    if cp >= 0x2060 && cp <= 0x206f { return false }
+    if cp == 0xfeff { return false }
+    true
+}
+
+priv fn is_printable_grade_text(text: str) -> bool {
+    for c in text.chars() {
+        if !grade_char_printable(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn grade_number(value: std.json.Value) -> Option<str> {
+    if value.as_bool() is .Some(_) { return .None }
+    if value.as_i64() is .Some(n) { return .Some("${n}") }
+    if value.as_u64() is .Some(n) { return .Some("${n}") }
+    if value.as_f64() is .Some(n) {
+        if !std.f64.is_finite(n) { return .None }
+        if n >= -9.0e18 && n <= 9.0e18 {
+            let whole = n.to_i64()
+            if n - whole.to_f64() == 0.0 {
+                return .Some("${whole}")
+            }
+        }
+        return .Some("${n}")
+    }
+    if value.as_str() is .Some(text) {
+        let normalized = normalize_decimal_string(text.clone()) ?? return .None
+        let parsed = try {
+            std.num.parse_f64(normalized.clone())?
+        } catch {
+            _ => return .None,
+        }
+        if !std.f64.is_finite(parsed) { return .None }
+        return .Some(normalized)
+    }
+    .None
+}
+
+priv fn grade_weight(value: std.json.Value) -> std.json.Value {
+    if value.as_str() is .Some(text) {
+        if is_printable_grade_text(text.clone()) {
+            return .Str { value: text.clone() }
+        }
+        return .Str { value: "".clone() }
+    }
+    if value.as_bool() is .Some(_) {
+        return .Str { value: "".clone() }
+    }
+    if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) || value.as_f64() is .Some(_) {
+        if grade_number(value.clone()) is .Some(_) {
+            return value.clone()
+        }
+    }
+    .Str { value: "".clone() }
+}
+
+struct GradeVal {
+    id: u64
+    num: Option<str>
+    den: Option<str>
+}
+
+priv fn collection_for_course(
+    cfg: lh.transport.Config,
+    course: u64,
+    kind: str,
+) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if kind == "grades" {
+        let schema = match run_value(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/grades/") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        };
+        let values = match run_paged(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/grades/values/myGradeValues/", "Objects") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        };
+        let vals = Vec.new<GradeVal>()
+        for record in values {
+            if !record.is_object() { continue }
+            let id_val = record.get_view("GradeObjectIdentifier") ?? record.get_view("GradeObjectId") ?? continue
+            let gid = lh.api.positive_id_value(id_val.clone()) ?? continue
+            let num: Option<str> = if record.get_view("PointsNumerator") is .Some(v) { grade_number(v.clone()) } else { .None }
+            let den: Option<str> = if record.get_view("PointsDenominator") is .Some(v) { grade_number(v.clone()) } else { .None }
+            let replaced = false
+            let vi: u64 = 0
+            while vi < vals.len() {
+                if vals[vi].id == gid {
+                    vals[vi].num = num.clone()
+                    vals[vi].den = den.clone()
+                    replaced = true
+                    break
+                }
+                vi += 1
+            }
+            if !replaced {
+                vals.push(GradeVal { id: gid, num: num.clone(), den: den.clone() })
+            }
+        }
+        let out = Vec.new<std.json.Value>()
+        if schema.is_array() {
+            let count = schema.len()
+            let i: u64 = 0
+            while i < count {
+                let g = schema.at(i) ?? break
+                i += 1
+                if !g.is_object() { continue }
+                let id_opt: Option<u64> = if g.get_view("Id") is .Some(v) { lh.api.positive_id_value(v.clone()) } else { .None }
+                let gid = id_opt ?? continue
+                let name = if g.get_view("Name") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
+                let gtype = if g.get_view("GradeType") is .Some(v) { lh.courseconf.safe_display_value(v.clone(), 512) } else { "".clone() }
+                let weight_val: std.json.Value = if g.get_view("Weight") is .Some(v) {
+                    grade_weight(v.clone())
+                } else {
+                    std.json.Value.Str { value: "".clone() }
+                }
+                let max_points: Option<str> = if g.get_view("MaxPoints") is .Some(v) { grade_number(v.clone()) } else { .None }
+                let num_opt: Option<str> = .None
+                let den_opt: Option<str> = .None
+                let vi: u64 = 0
+                let vnum: Option<str> = .None
+                let vden: Option<str> = .None
+                while vi < vals.len() {
+                    if vals[vi].id == gid {
+                        vnum = vals[vi].num.clone()
+                        vden = vals[vi].den.clone()
+                        break
+                    }
+                    vi += 1
+                }
+                num_opt = vnum
+                den_opt = vden
+                let denom_text = match den_opt {
+                    .Some(d) => {
+                        if d != "0" { d } else { match max_points { .Some(m) => m, .None => "–".clone() } }
+                    },
+                    .None => match max_points { .Some(m) => m, .None => "–".clone() },
+                }
+                let grade_text = match num_opt {
+                    .Some(n) => "$n/$denom_text",
+                    .None => "–/$denom_text",
+                }
+                let o = obj()
+                o.push("name", strv(name))
+                o.push("weight", weight_val)
+                o.push("grade", strv(grade_text))
+                o.push("type", strv(gtype))
+                out.push(o.finish())
+            }
+        }
+        let o = obj()
+        o.push("course_id", intv(course))
+        o.push("grades", list_value(out))
+        return .Ok(o.finish())
+    }
+    if kind == "announcements" {
+        return collection_announcements(lh.transport.clone_config(cfg), course)
+    }
+    if kind == "events" {
+        return collection_events(lh.transport.clone_config(cfg), course)
+    }
+    if kind == "quizzes" {
+        return collection_quizzes(lh.transport.clone_config(cfg), course)
+    }
+    if kind == "assignments" {
+        return collection_assignments(lh.transport.clone_config(cfg), course)
+    }
+    .Err("Command failed.")
+}
+
+priv fn json_clone(value: std.json.Value) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(value.clone())) ?? .Null
+}
+
+priv fn plain_int_value(value: std.json.Value) -> Option<i64> {
+    if value.as_bool() is .Some(_) { return .None }
+    let encoded = std.json.encode(value.clone())
+    if encoded.is_empty() { return .None }
+    let first = encoded.byte(0)
+    if !((first >= '0' && first <= '9') || first == '-') { return .None }
+    if encoded.contains(".") || encoded.contains("e") || encoded.contains("E") { return .None }
+    value.as_i64()
+}
+
+priv fn strict_positive_int(value: std.json.Value) -> Option<u64> {
+    if value.as_bool() is .Some(_) { return .None }
+    if value.as_str() is .Some(_) { return .None }
+    let encoded = std.json.encode(value.clone())
+    if encoded.is_empty() { return .None }
+    let first = encoded.byte(0)
+    if !(first >= '0' && first <= '9') { return .None }
+    if encoded.contains(".") || encoded.contains("e") || encoded.contains("E") { return .None }
+    if value.as_i64() is .Some(n) {
+        if n > 0 { return .Some(n.to_u64()) }
+    }
+    if value.as_u64() is .Some(n) {
+        if n > 0 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn project_announcement_attachments(value: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if !value.is_array() { return out }
+    let i: u64 = 0
+    while i < value.len() {
+        let att = value.at(i) ?? break
+        i += 1
+        if !att.is_object() { continue }
+        let id_opt: Option<u64> = if att.get_view("Id") is .Some(v) {
+            lh.api.positive_id_value(v.clone())
+        } else { .None }
+        let id = match id_opt { .Some(n) => n, .None => continue }
+        let file_name_raw = "".clone()
+        let fname_ok = true
+        if att.get_view("FileName") is .Some(v) {
+            match v.as_str() {
+                .Some(s) => { file_name_raw = s.clone() }
+                .None => { fname_ok = false }
+            }
+        }
+        if !fname_ok { continue }
+        let safe_file_name = lh.display.safe_display_text_str(file_name_raw.clone(), "", 512)
+        if !file_name_raw.is_empty() && safe_file_name.is_empty() { continue }
+        let size_ok = true
+        let size_val: std.json.Value = intv(0)
+        if att.get_view("Size") is .Some(sv) {
+            if sv.as_bool() is .Some(_) || sv.as_str() is .Some(_) {
+                size_ok = false
+            } else {
+                let encoded = std.json.encode(sv.clone())
+                let fractional = encoded.contains(".") || encoded.contains("e") || encoded.contains("E")
+                if fractional {
+                    size_ok = false
+                } else if sv.as_i64() is .Some(n) {
+                    if n < 0 { size_ok = false } else { size_val = intv(n.to_u64()) }
+                } else if sv.as_u64() is .Some(n) {
+                    if n > 9223372036854775807 { size_ok = false } else { size_val = intv(n) }
+                } else {
+                    size_ok = false
+                }
+            }
+        }
+        if !size_ok { continue }
+        let type_raw = "File".clone()
+        let type_present = false
+        let type_ok = true
+        if att.get_view("Type") is .Some(tv) {
+            type_present = true
+            match tv.as_str() {
+                .Some(s) => { type_raw = s.clone() }
+                .None => { type_ok = false }
+            }
+        }
+        if !type_ok { continue }
+        let safe_type = lh.display.safe_display_text_str(type_raw.clone(), "", 512)
+        if !type_raw.is_empty() && safe_type.is_empty() { continue }
+        let _ = type_present
+        let o = obj()
+        o.push("Id", intv(id))
+        o.push("FileName", strv(safe_file_name))
+        o.push("Size", size_val)
+        o.push("Type", strv(safe_type))
+        out.push(o.finish())
+    }
+    out
+}
+
+priv fn collection_announcements(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let items = match run_paged(lh.transport.clone_config(cfg), "${API_LE}/${course}/news/", "Objects") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let out = Vec.new<std.json.Value>()
+    for item in items {
+        if !item.is_object() { continue }
+        let o = obj()
+        let has = false
+        if item.get_view("Id") is .Some(v) {
+            has = true
+            match lh.api.positive_id_value(v.clone()) {
+                .Some(id) => o.push("Id", intv(id)),
+                .None => o.push("Id", .Null),
+            }
+        }
+        if item.get_view("Title") is .Some(v) {
+            has = true
+            let safe = lh.display.safe_display_text(v.clone(), "", 512)
+            o.push("Title", strv(safe))
+        }
+        if item.get_view("Body") is .Some(v) {
+            has = true
+            let raw = lh.display.rich_text_string(v.clone(), 64)
+            let safe = lh.display.safe_display_text_str(raw, "", 4096)
+            o.push("Body", strv(safe))
+        }
+        if item.get_view("CreatedDate") is .Some(v) {
+            has = true
+            let safe = lh.display.safe_display_text(v.clone(), "", 512)
+            if safe.is_empty() {
+                o.push("CreatedDate", .Null)
+            } else {
+                o.push("CreatedDate", strv(safe))
+            }
+        }
+        if item.get_view("Attachments") is .Some(v) {
+            has = true
+            o.push("Attachments", list_value(project_announcement_attachments(v.clone())))
+        }
+        if has { out.push(o.finish()) }
+    }
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push("announcements", list_value(out))
+    .Ok(o.finish())
+}
+
+priv fn calendar_identifier(value: std.json.Value) -> Option<std.json.Value> {
+    if value.as_bool() is .Some(_) { return .None }
+    if lh.api.positive_id_value(value.clone()) is .Some(id) {
+        return .Some(intv(id))
+    }
+    if value.as_str() is .Some(raw) {
+        let candidate = raw.trim()
+        if candidate.is_empty() { return .None }
+        let first = candidate.byte(0)
+        let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+        if !first_ok { return .None }
+        let i: u64 = 0
+        while i < candidate.len() {
+            let c = candidate.byte(i)
+            let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !ok { return .None }
+            i += 1
+        }
+        return .Some(strv(candidate.clone()))
+    }
+    .None
+}
+
+priv fn collection_events(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let items = match run_paged(lh.transport.clone_config(cfg), "${API_LE}/${course}/calendar/events/", "Objects") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let out = Vec.new<std.json.Value>()
+    for item in items {
+        if !item.is_object() { continue }
+        let o = obj()
+        let has = false
+        if item.get_view("CalendarEventId") is .Some(v) {
+            match calendar_identifier(v.clone()) {
+                .Some(idv) => { o.push("CalendarEventId", idv); has = true }
+                .None => ()
+            }
+        }
+        if item.get_view("Id") is .Some(v) {
+            match calendar_identifier(v.clone()) {
+                .Some(idv) => { o.push("Id", idv); has = true }
+                .None => ()
+            }
+        }
+        for key in ["Title", "OrgUnitName", "StartDateTime", "EndDateTime"] {
+            if item.get_view(key) is .Some(v) {
+                let safe = lh.display.safe_display_text(v.clone(), "", 512)
+                o.push(key, strv(safe))
+                has = true
+            }
+        }
+        if has { out.push(o.finish()) }
+    }
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push("events", list_value(out))
+    .Ok(o.finish())
+}
+
+priv fn collection_quizzes(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let items = match run_paged(lh.transport.clone_config(cfg), "${API_LE}/${course}/quizzes/", "Objects") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let out = Vec.new<std.json.Value>()
+    for item in items {
+        if !item.is_object() { continue }
+        let o = obj()
+        let has = false
+        if item.get_view("QuizId") is .Some(v) {
+            match lh.api.positive_id_value(v.clone()) {
+                .Some(id) => { o.push("QuizId", intv(id)); has = true }
+                .None => ()
+            }
+        }
+        for key in ["Name", "StartDate", "EndDate"] {
+            if item.get_view(key) is .Some(v) {
+                let safe = lh.display.safe_display_text(v.clone(), "", 512)
+                o.push(key, strv(safe))
+                has = true
+            }
+        }
+        if item.get_view("IsActive") is .Some(v) {
+            match v.as_bool() {
+                .Some(b) => { o.push("IsActive", .Bool { value: b }); has = true }
+                .None => ()
+            }
+        }
+        if has { out.push(o.finish()) }
+    }
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push("quizzes", list_value(out))
+    .Ok(o.finish())
+}
+
+priv fn assignment_field(
+    folder: std.json.Value,
+    detail: std.json.Value,
+    has_detail: bool,
+    key: str,
+) -> Option<std.json.Value> {
+    if has_detail {
+        if detail.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    if folder.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+priv fn assignment_attachment_size(value_opt: Option<std.json.Value>) -> std.json.Value {
+    let raw = match value_opt { .Some(v) => v, .None => return intv(0) }
+    if raw.as_bool() is .Some(_) || raw.as_str() is .Some(_) { return intv(0) }
+    let encoded = std.json.encode(raw.clone())
+    let fractional = encoded.contains(".") || encoded.contains("e") || encoded.contains("E")
+    if fractional {
+        if raw.as_f64() is .Some(n) {
+            if n == n && n >= 0.0 && n <= 9223372036854775807.0 {
+                return json_clone(raw)
+            }
+        }
+        return intv(0)
+    }
+    if raw.as_i64() is .Some(n) {
+        if n < 0 { return intv(0) }
+        return intv(n.to_u64())
+    }
+    if raw.as_u64() is .Some(n) {
+        if n > 9223372036854775807 { return intv(0) }
+        return intv(n)
+    }
+    intv(0)
+}
+
+priv fn collection_assignments(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let folders = match run_paged(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/dropbox/folders/", "Objects") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    };
+    let out = Vec.new<std.json.Value>()
+    let seen = Vec.new<u64>()
+    for folder in folders {
+        if !folder.is_object() { continue }
+        let id_opt: Option<u64> = if folder.get_view("Id") is .Some(v) {
+            lh.api.positive_id_value(v.clone())
+        } else if folder.get_view("FolderId") is .Some(v) {
+            lh.api.positive_id_value(v.clone())
+        } else {
+            .None
+        }
+        let folder_id = match id_opt {
+            .Some(n) => n,
+            .None => {
+                std.sys.Stdio.eprintln("Warning: skipped malformed assignment folder.")
+                continue
+            },
+        }
+        let already = false
+        for existing_id in seen.clone() {
+            if existing_id == folder_id {
+                already = true
+                break
+            }
+        }
+        if already { continue }
+        let attachment_items: std.json.Value = .Null
+        let detail_value: std.json.Value = .Null
+        let has_detail = false
+        if folder.get_view("Attachments") is .Some(v) {
+            attachment_items = v.to_owned()
+        } else {
+            let detail = match run_value(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/dropbox/folders/${folder_id}") {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            };
+            if !detail.is_object() {
+                std.sys.Stdio.eprintln("Warning: skipped malformed assignment folder: Assignment response has an invalid shape.")
+                continue
+            }
+            let detail_id_opt: Option<u64> = if detail.get_view("Id") is .Some(v) {
+                strict_positive_int(v.clone())
+            } else { .None }
+            let detail_id = match detail_id_opt {
+                .Some(n) => n,
+                .None => {
+                    std.sys.Stdio.eprintln("Warning: skipped malformed assignment folder: Assignment record has an invalid identifier.")
+                    continue
+                },
+            }
+            if detail_id != folder_id {
+                std.sys.Stdio.eprintln("Warning: skipped malformed assignment folder: Assignment record has an invalid identifier.")
+                continue
+            }
+            detail_value = detail.clone()
+            has_detail = true
+            match detail.get_view("Attachments") {
+                .Some(av) => attachment_items = av.to_owned(),
+                .None => {
+                    std.sys.Stdio.eprintln("Warning: skipped malformed assignment folder.")
+                    continue
+                },
+            }
+        }
+        if !attachment_items.is_array() {
+            std.sys.Stdio.eprintln("Warning: skipped malformed assignment folder.")
+            continue
+        }
+        seen.push(folder_id)
+
+        let name_value: std.json.Value = match assignment_field(folder.clone(), detail_value.clone(), has_detail, "Name") {
+            .Some(v) => v,
+            .None => .Null,
+        }
+        let name_stripped = lh.display.strip_html_value(name_value)
+        let name = lh.display.safe_assignment_folder_name(name_stripped, folder_id, false)
+
+        let due = ""
+        if assignment_field(folder.clone(), detail_value.clone(), has_detail, "DueDate") is .Some(v) {
+            due = lh.display.safe_display_text(v, "", 512)
+        }
+        if due.is_empty() {
+            if assignment_field(folder.clone(), detail_value.clone(), has_detail, "Due") is .Some(v) {
+                due = lh.display.safe_display_text(v, "", 512)
+            }
+        }
+
+        let sub_code: Option<i64> = match assignment_field(folder.clone(), detail_value.clone(), has_detail, "SubmissionType") {
+            .Some(v) => lh.display.submission_type_code(v),
+            .None => .None,
+        }
+        let sub_label = lh.display.submission_type_label(sub_code)
+        let sub_final = if !sub_label.is_empty() {
+            sub_label
+        } else {
+            match assignment_field(folder.clone(), detail_value.clone(), has_detail, "CategoryName") {
+                .Some(v) => lh.display.safe_display_text(v, "", 512),
+                .None => "".clone(),
+            }
+        }
+
+        let start_opt: Option<str> = .None
+        let end_opt: Option<str> = .None
+        if assignment_field(folder.clone(), detail_value.clone(), has_detail, "Availability") is .Some(av) {
+            if av.is_object() {
+                if av.get_view("StartDate") is .Some(v) {
+                    let safe = lh.display.safe_display_text(v.clone(), "", 512)
+                    if !safe.is_empty() { start_opt = .Some(safe) }
+                }
+                if av.get_view("EndDate") is .Some(v) {
+                    let safe = lh.display.safe_display_text(v.clone(), "", 512)
+                    if !safe.is_empty() { end_opt = .Some(safe) }
+                }
+            }
+        }
+        let availability_val: std.json.Value = if start_opt is .None && end_opt is .None {
+            .Null
+        } else {
+            let avo = obj()
+            match start_opt.clone() {
+                .Some(s) => avo.push("start", strv(s)),
+                .None => avo.push("start", .Null),
+            }
+            match end_opt.clone() {
+                .Some(s) => avo.push("end", strv(s)),
+                .None => avo.push("end", .Null),
+            }
+            avo.finish()
+        }
+
+        let instr_raw = ""
+        if assignment_field(folder.clone(), detail_value.clone(), has_detail, "CustomInstructions") is .Some(v) {
+            instr_raw = lh.display.rich_text_string(v, 64)
+        }
+        let instr_safe = lh.display.safe_display_text_str(instr_raw, "", 4096)
+        let instr_val: std.json.Value = if instr_safe.is_empty() { .Null } else { strv(instr_safe.clone()) }
+        let preview_short = if instr_safe.is_empty() {
+            "".clone()
+        } else {
+            let preview_raw = lh.display.strip_html_value(.Str { value: instr_safe.clone() })
+            lh.display.short_text(preview_raw, 80)
+        }
+        let preview_val: std.json.Value = if preview_short.is_empty() { .Null } else { strv(preview_short) }
+
+        let attachments = Vec.new<std.json.Value>()
+        let ai: u64 = 0
+        while ai < attachment_items.len() {
+            let att = attachment_items.at(ai) ?? break
+            ai += 1
+            if !att.is_object() { continue }
+            let file_id_opt: Option<u64> = if att.get_view("Id") is .Some(v) {
+                lh.api.positive_id_value(v.clone())
+            } else { .None }
+            let file_id = match file_id_opt { .Some(n) => n, .None => continue }
+            let file_name_raw = ""
+            if att.get_view("FileName") is .Some(v) {
+                if v.as_str() is .Some(s) { file_name_raw = s.clone() }
+            }
+            let file_name = lh.display.safe_attachment_filename(file_name_raw, file_id, false)
+            let size_opt: Option<std.json.Value> = if att.get_view("Size") is .Some(v) { .Some(v.to_owned()) } else { .None }
+            let size_val = assignment_attachment_size(size_opt)
+            let type_raw = ""
+            if att.get_view("Type") is .Some(v) {
+                if v.as_str() is .Some(s) { type_raw = s.clone() }
+            }
+            let type_safe = lh.display.safe_display_text_str(type_raw, "", 512)
+            let att_type = if type_safe.is_empty() { "File".clone() } else { type_safe }
+            let ao = obj()
+            ao.push("file_id", intv(file_id))
+            ao.push("file_name", strv(file_name))
+            ao.push("size", size_val)
+            ao.push("attachment_type", strv(att_type))
+            attachments.push(ao.finish())
+        }
+
+        let o = obj()
+        o.push("folder_id", intv(folder_id))
+        o.push("name", strv(name))
+        o.push("due_date", strv(due))
+        o.push("attachment_count", intv(attachments.len()))
+        o.push("attachments", list_value(attachments))
+        o.push("custom_instructions", instr_val)
+        o.push("custom_instructions_preview", preview_val)
+        o.push("submission_type", strv(sub_final))
+        o.push("availability", availability_val)
+        out.push(o.finish())
+    }
+    let o = obj()
+    o.push("course_id", intv(course))
+    o.push("assignments", list_value(out))
+    .Ok(o.finish())
+}
+
+priv fn quiz_scalar(value: std.json.Value) -> Option<std.json.Value> {
+    if value.is_null() { return .None }
+    if value.as_bool() is .Some(_) { return .None }
+    if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) || value.as_f64() is .Some(_) {
+        return .Some(json_clone(value))
+    }
+    if value.as_str() is .Some(text) {
+        let safe = lh.display.safe_display_text(.Str { value: text.clone() }, "", 64)
+        if safe.is_empty() { return .None }
+        return .Some(strv(safe))
+    }
+    .None
+}
+
+priv fn quiz_rich_text(value: std.json.Value) -> str {
+    let stack = Vec.new<(std.json.Value, u64)>()
+    stack.push((value.clone(), 0))
+    while stack.len() > 0 {
+        let current_item = stack.pop() ?? break
+        let current = current_item.0
+        let depth = current_item.1
+        if current.as_str() is .Some(text) {
+            if std.text.char_count(text.clone()) <= 4096 {
+                let stripped = lh.display.strip_tags_collapse(text.clone())
+                let safe = lh.display.safe_display_text_str(stripped, "", 4096)
+                if !safe.is_empty() { return safe }
+            }
+            continue
+        }
+        if !current.is_object() || depth >= 16 { continue }
+        if current.get_view("Text") is .Some(child) {
+            if child.is_object() || child.as_str() is .Some(_) {
+                stack.push((json_clone(child.clone()), depth + 1))
+            }
+        }
+        if current.get_view("Html") is .Some(child) {
+            if child.is_object() || child.as_str() is .Some(_) {
+                stack.push((json_clone(child.clone()), depth + 1))
+            }
+        }
+    }
+    "".clone()
+}
+
+pub fn quiz_show(cfg: lh.transport.Config, course_selector: str, quiz_id: u64) -> QuizResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg, .None),
+    };
+    let course = match lh.api.resolve_course(mut api, course_selector) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg, .None),
+    };
+    let quiz = match run_value(cfg, "${API_LE}/${course}/quizzes/${quiz_id}") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg, .Some(course)),
+    };
+    if !quiz.is_object() {
+        return .Err("Quiz response has an invalid shape.", .Some(course))
+    }
+    let o = obj()
+    let qid: Option<u64> = if quiz.get_view("QuizId") is .Some(v) {
+        lh.api.positive_id_value(v.clone())
+    } else { .None }
+    match qid {
+        .Some(n) => o.push("QuizId", intv(n)),
+        .None => o.push("QuizId", .Null),
+    }
+    let name = if quiz.get_view("Name") is .Some(v) {
+        lh.display.safe_display_text(v.clone(), "Quiz", 512)
+    } else { "Quiz".clone() }
+    o.push("Name", strv(name))
+    for k in ["IsActive", "Shuffle", "PreventMovingBackwards", "IsSingleSession", "AllowHints", "AutoExportToGrades"] {
+        let val = if quiz.get_view(k) is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+        o.push(k, .Bool { value: val })
+    }
+    for k in ["StartDate", "EndDate", "DueDate"] {
+        let safe = if quiz.get_view(k) is .Some(v) {
+            lh.display.safe_display_text(v.clone(), "", 128)
+        } else { "".clone() }
+        if safe.is_empty() { o.push(k, .Null) } else { o.push(k, strv(safe)) }
+    }
+    let attempts = obj()
+    let unlimited = if quiz.get_view("AttemptsAllowed") is .Some(a) {
+        if a.get_view("IsUnlimited") is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+    } else { false }
+    attempts.push("IsUnlimited", .Bool { value: unlimited })
+    if quiz.get_view("AttemptsAllowed") is .Some(a) {
+        if a.get_view("NumberOfAttemptsAllowed") is .Some(v) {
+            match quiz_scalar(v.clone()) {
+                .Some(scalar) => attempts.push("NumberOfAttemptsAllowed", scalar),
+                .None => ()
+            }
+        }
+    }
+    o.push("AttemptsAllowed", attempts.finish())
+    let time_limit = obj()
+    let enforced = if quiz.get_view("SubmissionTimeLimit") is .Some(t) {
+        if t.get_view("IsEnforced") is .Some(v) { lh.api.boolish_value(v.clone(), false) } else { false }
+    } else { false }
+    time_limit.push("IsEnforced", .Bool { value: enforced })
+    if quiz.get_view("SubmissionTimeLimit") is .Some(t) {
+        if t.get_view("TimeLimitValue") is .Some(v) {
+            match quiz_scalar(v.clone()) {
+                .Some(scalar) => time_limit.push("TimeLimitValue", scalar),
+                .None => ()
+            }
+        }
+    }
+    o.push("SubmissionTimeLimit", time_limit.finish())
+    for k in ["Description", "Instructions"] {
+        if quiz.get_view(k) is .Some(v) {
+            let text = quiz_rich_text(json_clone(v.clone()))
+            o.push(k, strv(text))
+        }
+    }
+    let paging_opt: Option<u64> = if quiz.get_view("PagingTypeId") is .Some(v) {
+        match plain_int_value(v.clone()) {
+            .Some(n) => {
+                if n >= 0 && n <= 4 { .Some(n.to_u64()) } else { .None }
+            },
+            .None => .None,
+        }
+    } else { .None }
+    let layout = if paging_opt is .Some(paging_value) {
+        if paging_value == 0 { "All questions on one page".clone() }
+        else if paging_value == 1 { "One question per page".clone() }
+        else if paging_value == 2 { "Page breaks after each section".clone() }
+        else if paging_value == 3 { "Five questions per page".clone() }
+        else if paging_value == 4 { "Ten questions per page".clone() }
+        else { "Unknown or classic paging".clone() }
+    } else {
+        "Unknown or classic paging".clone()
+    }
+    let prevent_val: std.json.Value = if quiz.get_view("PreventMovingBackwards") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            .Bool { value: b }
+        } else {
+            .Null
+        }
+    } else {
+        .Null
+    }
+    let can_revisit_val: std.json.Value = if prevent_val.as_bool() is .Some(b) {
+        .Bool { value: !b }
+    } else {
+        .Null
+    }
+    match paging_opt {
+        .Some(p) => o.push("PagingTypeId", intv(p)),
+        .None => o.push("PagingTypeId", .Null),
+    }
+    let nav = obj()
+    match paging_opt {
+        .Some(p) => nav.push("paging_type_id", intv(p)),
+        .None => nav.push("paging_type_id", .Null),
+    }
+    nav.push("layout", strv(layout))
+    nav.push("prevent_moving_backwards", prevent_val)
+    nav.push("save_before_advancing", .Bool { value: true })
+    nav.push("can_revisit_previous_pages", can_revisit_val)
+    o.push("Navigation", nav.finish())
+    let outer = obj()
+    outer.push("course_id", intv(course))
+    outer.push("quiz", o.finish())
+    .Ok(outer.finish())
+}

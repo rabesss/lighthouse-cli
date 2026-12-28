@@ -1,0 +1,1227 @@
+namespace lh.attempt_submit
+
+pub const SUBMIT_UNKNOWN_MESSAGE: str = "Quiz submission could not be verified. Check the quiz's submissions before retrying."
+pub const REFUSE_QUIZ_UNANSWERED: str = "The quiz has unanswered questions, so it was not submitted. Answer them, or explicitly allow submitting with unanswered questions."
+const REFUSE_LEARNER_NOT_LAST_PAGE: str = "Move to the last page before submitting."
+const REFUSE_LEARNER_FORM: str = "This quiz page is not one the CLI can send as a browser would, so nothing was sent. Answer it in Brightspace in a browser."
+const REFUSE_PAGE_PROTECTION: str = "Form protection could not be read from the quiz page. Nothing was sent."
+const PAGE_TIMEOUT_MS: u64 = 30000
+const MAX_PAGE_BYTES: u64 = 2097152
+const MAX_ID: u64 = 999999999999999999
+
+pub fn submit_help() -> str {
+    "Usage: lh student attempt submit COURSE_ID QUIZ_ID [OPTIONS]\n\n  Submit the attempt from its last page, once, and verify the receipt.\n\n  Unless --allow-unanswered, nothing is submitted while any question of the\n  quiz is unanswered: the page's answers are saved and the error lists the\n  unanswered questions. A submitted attempt is final.\n\n  This remote write requires --allow-real-graded-attempt. --dry-run prints\n  the plan without opening credentials or making network requests.\n\nOptions:\n  --allow-unanswered           Submit even with unanswered questions in the quiz.\n  --yes                        Skip the interactive confirmation prompt.\n  --dry-run                    Print the plan without opening credentials or network.\n  --allow-real-graded-attempt  Required opt-in for a real graded attempt change.\n  --json                       Output this command's JSON result.\n  --help                       Show this message and exit.\n"
+}
+
+priv struct SubmitArgs {
+    course_id: u64
+    quiz_id: u64
+    allow_unanswered: bool
+    yes: bool
+    dry_run: bool
+    json_output: bool
+    allow_real: bool
+}
+
+priv enum SubmitParse {
+    Help
+    Usage
+    Ok(SubmitArgs)
+}
+
+priv fn parse_submit_args(args: Vec<str>) -> SubmitParse {
+    let positionals = Vec.new<str>()
+    let allow_unanswered = false
+    let yes = false
+    let dry_run = false
+    let json_output = false
+    let allow_real = false
+    let options = true
+    let i: u64 = 3
+    while i < args.len() {
+        let arg = args[i].clone()
+        if options && arg == "--" {
+            options = false
+            i += 1
+            continue
+        }
+        if options && arg == "--help" {
+            return .Help
+        }
+        if options && arg == "--allow-unanswered" {
+            allow_unanswered = true
+            i += 1
+            continue
+        }
+        if options && arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if options && arg == "--dry-run" {
+            dry_run = true
+            i += 1
+            continue
+        }
+        if options && arg == "--json" {
+            json_output = true
+            i += 1
+            continue
+        }
+        if options && arg == "--allow-real-graded-attempt" {
+            allow_real = true
+            i += 1
+            continue
+        }
+        if options && arg.starts_with("-") && arg != "-" {
+            return .Usage
+        }
+        positionals.push(arg)
+        i += 1
+    }
+    if positionals.len() != 2 {
+        return .Usage
+    }
+    let course_id = match lh.attempt.parse_positive_id(positionals[0].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    let quiz_id = match lh.attempt.parse_positive_id(positionals[1].clone()) {
+        .Some(value) => value,
+        .None => return .Usage,
+    }
+    .Ok(SubmitArgs {
+        course_id: course_id,
+        quiz_id: quiz_id,
+        allow_unanswered: allow_unanswered,
+        yes: yes,
+        dry_run: dry_run,
+        json_output: json_output,
+        allow_real: allow_real,
+    })
+}
+
+priv fn emit_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn emit_err_raw(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv enum ConfirmSubmit {
+    Confirmed
+    Declined
+}
+
+priv fn confirm_submit(course_id: u64, quiz_id: u64) -> ConfirmSubmit needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let question = "Submit your attempt at quiz ${quiz_id} in course ${course_id}? A submitted attempt is final and graded."
+    while true {
+        emit_err_raw("${question} [y/N]: ")
+        let answer = lh.sso.prompt_line("".clone(), true)
+        match answer {
+            .Ok(value) => {
+                let lowered = std.text.lower(value.trim().clone())
+                if lowered == "y" || lowered == "yes" {
+                    return .Confirmed
+                }
+                if lowered == "n" || lowered == "no" || lowered.is_empty() {
+                    return .Declined
+                }
+                emit_err("Error: invalid input")
+            },
+            _ => return .Declined,
+        }
+    }
+    .Declined
+}
+
+pub struct UnansweredItem {
+    pub page: u64
+    pub question_id: u64
+    pub number: u64
+}
+
+struct ConfirmData {
+    rldb_use: str
+    unanswered: Vec<UnansweredItem>
+}
+
+priv enum ConfirmParse {
+    Ok(ConfirmData)
+    Invalid
+}
+
+priv fn extract_form_inner(body: Vec<u8>) -> Option<str> {
+    if body.len() > MAX_PAGE_BYTES {
+        return .None
+    }
+    let raw_html = std.text.from_utf8_lossy(body)
+    let html = lh.attempt.mask_tag_block(
+        lh.attempt.mask_tag_block(
+            lh.attempt.mask_tag_block(raw_html, "script".clone()),
+            "style".clone(),
+        ),
+        "template".clone(),
+    )
+    let lower = std.text.ascii_lower_str(html.clone())
+    let form_count: u64 = 0
+    let at: u64 = 0
+    while at < html.len() {
+        match lh.attempt.find_open_tag(lower.clone(), "form".clone(), at) {
+            .Some(found) => {
+                form_count += 1
+                at = found + 5
+            },
+            .None => break,
+        }
+    }
+    if form_count != 1 {
+        return .None
+    }
+    let form_open = match lh.attempt.find_open_tag(lower.clone(), "form".clone(), 0) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let open_end = match lh.attempt.tag_end(html.clone(), form_open) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let close = lh.attempt.find_opt(lower, "</form".clone(), open_end + 1) ?? html.len()
+    .Some(html[open_end + 1..close].clone())
+}
+
+priv fn form_has_checkbox(form_inner: str, lower: str) -> bool {
+    let at: u64 = 0
+    while at < form_inner.len() {
+        match lh.attempt.find_open_tag(lower.clone(), "input".clone(), at) {
+            .Some(open) => {
+                let open_end = match lh.attempt.tag_end(form_inner.clone(), open) {
+                    .Some(value) => value,
+                    .None => return false,
+                }
+                let attrs = lh.attempt.parse_tag_attrs(form_inner.clone(), open + 6, open_end)
+                let kind = lh.attempt.attr_value(attrs, "type".clone()) ?? ""
+                if std.text.eq_ignore_ascii_case(kind, "checkbox".clone()) {
+                    return true
+                }
+                at = open_end + 1
+            },
+            .None => break,
+        }
+    }
+    false
+}
+
+priv fn active_submit_buttons(form_inner: str, lower: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    while at < form_inner.len() {
+        match lh.attempt.find_open_tag(lower.clone(), "button".clone(), at) {
+            .Some(open) => {
+                let open_end = match lh.attempt.tag_end(form_inner.clone(), open) {
+                    .Some(value) => value,
+                    .None => break,
+                }
+                let close = lh.attempt.find_opt(lower.clone(), "</button".clone(), open_end + 1) ?? form_inner.len()
+                let inner = if close > open_end + 1 {
+                    form_inner[open_end + 1..close].clone()
+                } else {
+                    ""
+                }
+                let label = lh.attempt.collapse_text(lh.display.html_unescape(lh.attempt.strip_tags(inner)))
+                let blocked = lh.attempt.button_disabled_deep(
+                    form_inner.clone(),
+                    lower.clone(),
+                    open,
+                    open_end,
+                )
+                if label == "Submit Quiz" && !blocked {
+                    out.push(label)
+                }
+                if close >= form_inner.len() {
+                    break
+                }
+                match lh.attempt.tag_end(form_inner.clone(), close) {
+                    .Some(close_end) => at = close_end + 1,
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn strip_spaces(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 12 && c != 11 {
+            out.push(text[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn digits_u64_range(text: str, min_len: u64, max_len: u64) -> Option<u64> {
+    if text.len() < min_len || text.len() > max_len {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    .Some(value)
+}
+
+priv fn parse_click_link(script_raw: str, quiz_id: u64, attempt_id: u64) -> Option<UnansweredItem> {
+    let script = strip_spaces(script_raw)
+    let prefix = "if(Events!==undefined){Events.ClickQuestion.Raise("
+    let suffix = "');}returnfalse;"
+    if !script.starts_with(prefix.clone()) || !script.ends_with(suffix.clone()) {
+        return .None
+    }
+    let inner = script[prefix.len()..script.len() - suffix.len()].clone()
+    let parts = inner.split(",")
+    if parts.len() != 5 {
+        return .None
+    }
+    let first = digits_u64_range(parts[0].clone(), 1, 6) ?? return .None
+    let page = digits_u64_range(parts[1].clone(), 1, 6) ?? return .None
+    let quiz = digits_u64_range(parts[2].clone(), 1, 18) ?? return .None
+    let attempt = digits_u64_range(parts[3].clone(), 1, 18) ?? return .None
+    let qpart = parts[4].clone()
+    if !qpart.starts_with("'q") {
+        return .None
+    }
+    let qid = digits_u64_range(qpart[2..].clone(), 1, 18) ?? return .None
+    if first != 0 || quiz != quiz_id || attempt != attempt_id || page == 0 || qid == 0 || qid > MAX_ID {
+        return .None
+    }
+    .Some(UnansweredItem { page: page, question_id: qid, number: 0 })
+}
+
+priv fn parse_unanswered(form_inner: str, lower: str, quiz_id: u64, attempt_id: u64) -> Option<Vec<UnansweredItem>> {
+    let found = Vec.new<UnansweredItem>()
+    let at: u64 = 0
+    while at < form_inner.len() {
+        match lh.attempt.find_open_tag(lower.clone(), "a".clone(), at) {
+            .Some(open) => {
+                let open_end = match lh.attempt.tag_end(form_inner.clone(), open) {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                let attrs = lh.attempt.parse_tag_attrs(form_inner.clone(), open + 2, open_end)
+                let onclick = lh.attempt.attr_value(attrs, "onclick".clone()) ?? ""
+                let close = lh.attempt.find_opt(lower.clone(), "</a".clone(), open_end + 1) ?? form_inner.len()
+                let inner = if close > open_end + 1 {
+                    form_inner[open_end + 1..close].clone()
+                } else {
+                    ""
+                }
+                if lh.attempt.find_opt(onclick.clone(), "ClickQuestion".clone(), 0) is .Some(_) {
+                    let item = parse_click_link(onclick, quiz_id, attempt_id) ?? return .None
+                    let label = lh.attempt.collapse_text(lh.display.html_unescape(lh.attempt.strip_tags(inner)))
+                    let prefix = "Question "
+                    if !label.starts_with(prefix.clone()) {
+                        return .None
+                    }
+                    let number = digits_u64_range(label[prefix.len()..].clone(), 1, 6) ?? return .None
+                    if number == 0 || number > 999999 {
+                        return .None
+                    }
+                    found.push(UnansweredItem {
+                        page: item.page,
+                        question_id: item.question_id,
+                        number: number,
+                    })
+                }
+                if close >= form_inner.len() {
+                    break
+                }
+                match lh.attempt.tag_end(form_inner.clone(), close) {
+                    .Some(close_end) => at = close_end + 1,
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    let text = lh.attempt.collapse_text(lh.display.html_unescape(lh.attempt.strip_tags(form_inner)))
+    let counts = Vec.new<str>()
+    let marker = "You have "
+    let tail_word = " unanswered question"
+    let scan_at: u64 = 0
+    while scan_at < text.len() {
+        match lh.attempt.find_opt(text.clone(), marker.clone(), scan_at) {
+            .Some(pos) => {
+                let rest = text[pos + marker.len()..].clone()
+                let digit_end: u64 = 0
+                while digit_end < rest.len() && digit_end < 7 {
+                    let c = rest.byte(digit_end)
+                    if c < '0' || c > '9' {
+                        break
+                    }
+                    digit_end += 1
+                }
+                if digit_end == 0 || digit_end > 6 {
+                    return .None
+                }
+                let after = rest[digit_end..].clone()
+                if !after.starts_with(tail_word.clone()) {
+                    return .None
+                }
+                let mut_pos = tail_word.len()
+                if mut_pos < after.len() && after.byte(mut_pos) == 's' {
+                    mut_pos += 1
+                }
+                if mut_pos >= after.len() || after.byte(mut_pos) != '.' {
+                    return .None
+                }
+                counts.push(rest[..digit_end].clone())
+                scan_at = pos + marker.len() + digit_end + mut_pos + 1
+            },
+            .None => break,
+        }
+    }
+    let valid = if counts.len() == 1 && counts[0] == "${found.len()}" {
+        true
+    } else if (counts.len() == 0 || (counts.len() == 1 && counts[0] == "0")) && found.len() == 0 {
+        true
+    } else {
+        false
+    }
+    if !valid {
+        return .None
+    }
+    .Some(found)
+}
+
+priv fn parse_confirmation(body: Vec<u8>, quiz_id: u64, attempt_id: u64, token: str) -> ConfirmParse {
+    let form_inner = match extract_form_inner(body) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let lower = std.text.ascii_lower_str(form_inner.clone())
+    if form_has_checkbox(form_inner.clone(), lower.clone()) {
+        return .Invalid
+    }
+    let fields = match lh.attempt.parse_hidden_fields(form_inner.clone()) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let mut_referrer: Option<str> = .None
+    let mut_rldb_use: Option<str> = .None
+    let mut_using_rldb: Option<str> = .None
+    for field in fields.clone() {
+        if field.name == "d2l_referrer" {
+            mut_referrer = .Some(field.value.clone())
+        } else if field.name == "HDN_isRldbUse" {
+            mut_rldb_use = .Some(field.value.clone())
+        } else if field.name == "HDN_isUsingRldb" {
+            mut_using_rldb = .Some(field.value.clone())
+        }
+    }
+    let referrer = match mut_referrer {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let using_rldb = match mut_using_rldb {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    if referrer != token || using_rldb != "0" {
+        return .Invalid
+    }
+    let buttons = active_submit_buttons(form_inner.clone(), lower.clone())
+    if buttons.len() != 1 || buttons[0] != "Submit Quiz" {
+        return .Invalid
+    }
+    let unanswered = match parse_unanswered(form_inner.clone(), lower.clone(), quiz_id, attempt_id) {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let rldb_use = match mut_rldb_use {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    .Ok(ConfirmData { rldb_use: rldb_use, unanswered: unanswered })
+}
+
+priv fn check_finish_reply(body: Vec<u8>, quiz_id: u64, attempt_id: u64, page: u64, page_qids: Vec<u64>) -> bool {
+    let calls = match lh.attempt_page.parse_onload_calls(body) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if calls.len() != 2 {
+        return false
+    }
+    let first = calls[0].clone()
+    let second = calls[1].clone()
+    let prefix = "parent.infoFrame.UpdateSaved('"
+    let suffix = "','')"
+    if !first.starts_with(prefix.clone()) || !first.ends_with(suffix.clone()) {
+        return false
+    }
+    let ids_text = first[prefix.len()..first.len() - suffix.len()].clone()
+    let saved_ids = Vec.new<u64>()
+    if !ids_text.is_empty() {
+        for part in ids_text.split(",") {
+            let value = match digits_u64_range(part.clone(), 1, 18) {
+                .Some(v) => v,
+                .None => return false,
+            };
+            if value == 0 || value >= 1000000000000000000 {
+                return false
+            }
+            for existing in saved_ids.clone() {
+                if existing == value {
+                    return false
+                }
+            }
+            let mut_known = false
+            for qid in page_qids.clone() {
+                if qid == value {
+                    mut_known = true
+                }
+            }
+            if !mut_known {
+                return false
+            }
+            saved_ids.push(value)
+        }
+    }
+    let expected = "DoConfirmSubmitAuto(${quiz_id},${attempt_id},${page},'',0)"
+    second == expected
+}
+
+priv fn enc_char_out(c: u8) -> Option<str> {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+       c == ',' || c == '.' || c == '_' || c == '~' || c == '-' {
+        let out = ""
+        match std.text.Char.check(c.to_u32()) {
+            .Some(ch) => std.text.push_char(mut out, ch),
+            .None => return .None,
+        }
+        return .Some(out)
+    }
+    if c == '{' { return .Some("%7B".clone()) }
+    if c == '}' { return .Some("%7D".clone()) }
+    if c == '"' { return .Some("%22".clone()) }
+    if c == ':' { return .Some("%3A".clone()) }
+    if c == '[' { return .Some("%5B".clone()) }
+    if c == ']' { return .Some("%5D".clone()) }
+    if c == '+' { return .Some("%2B".clone()) }
+    if c == '=' { return .Some("%3D".clone()) }
+    if c == '/' { return .Some("%2F".clone()) }
+    .None
+}
+
+priv fn d2l_encode(value: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c >= 128 {
+            return .None
+        }
+        let piece = match enc_char_out(c) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push(piece)
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn rpc_body(quiz_id: u64, attempt_id: u64, rldb: bool, token: str, hit_code: str) -> Option<str> {
+    let rldb_text = if rldb { "true" } else { "false" }
+    let params = "{\"param1\":\"${quiz_id}\",\"param2\":\"${attempt_id}\",\"param3\":false,\"param4\":true,\"param5\":${rldb_text},\"param6\":false,\"param7\":\"\"}"
+    let p = d2l_encode(params) ?? return .None
+    let t = d2l_encode(token) ?? return .None
+    let h = d2l_encode(hit_code) ?? return .None
+    .Some("d2l_rf=ProcessQuizSubmission&params=${p}&d2l_referrer=${t}&d2l_hitcode=${h}&d2l_action=rpc")
+}
+
+priv fn strip_ws(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 12 && c != 11 {
+            out.push(text[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn check_rpc_reply(body: Vec<u8>, quiz_id: u64, attempt_id: u64) -> bool {
+    if body.len() > 65536 {
+        return false
+    }
+    let raw = std.text.from_utf8_slice(body) ?? return false
+    let trimmed = if raw.starts_with("while(true){}") {
+        raw["while(true){}".len()..].clone()
+    } else {
+        raw.clone()
+    }
+    let reply = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !reply.is_object() {
+        return false
+    }
+    let response_type = match reply.get_view("ResponseType") {
+        .Some(v) => v.as_u64() ?? return false,
+        .None => return false,
+    }
+    if response_type != 0 {
+        return false
+    }
+    let is_min = match reply.get_view("IsResultMin") {
+        .Some(v) => v.as_bool() ?? return false,
+        .None => return false,
+    }
+    if is_min {
+        return false
+    }
+    let redirect = match reply.get_view("RedirectUrl") {
+        .Some(v) => v.as_str() ?? return false,
+        .None => return false,
+    }
+    if !redirect.is_empty() {
+        return false
+    }
+    let result = match reply.get_view("Result") {
+        .Some(v) => v.as_str() ?? return false,
+        .None => return false,
+    }
+    let mut_clean = strip_ws(result)
+    if mut_clean.ends_with(";") {
+        mut_clean = mut_clean[..mut_clean.len() - 1].clone()
+    }
+    let expected = "parent.QuizDone(${quiz_id},${attempt_id},'0','0','0','gotoSv','')"
+    mut_clean == expected
+}
+
+priv enum VerifyResult {
+    Ok(std.json.Value)
+    Invalid
+}
+
+priv fn verify_submission(
+    cfg: lh.transport.Config,
+    api: lh.api.Api,
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+    frame_page: u64,
+) -> VerifyResult needs { lh.native.Native } {
+    let listing_path = "/d2l/lms/quizzing/user/quiz_submissions.d2l?ou=${course_id}&qi=${quiz_id}"
+    let listing_headers = lh.attempt.document_headers("".clone(), true)
+    let listing = match lh.attempt.fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        listing_path,
+        listing_headers,
+    ) {
+        .Ok(value) => value,
+        _ => return .Invalid,
+    }
+    if listing.len() > MAX_PAGE_BYTES {
+        return .Invalid
+    }
+    let listing_html = std.text.from_utf8_lossy(listing)
+    let listing_lower = std.text.ascii_lower_str(listing_html.clone())
+    let row = match lh.attempt_verify.find_attempt_row(
+        listing_html.clone(),
+        listing_lower,
+        course_id,
+        quiz_id,
+        attempt_id,
+    ) {
+        .Found(value) => value,
+        .Unknown => return .Invalid,
+    }
+    if lh.attempt_verify.listing_in_progress(row.row_text.clone()) {
+        return .Invalid
+    }
+    let number_opt = lh.attempt_verify.parse_attempt_number(row.link_text.clone())
+    let frame_path = "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?qi=${quiz_id}&ai=${attempt_id}&isprv=&dnb=0&drc=&pg=${frame_page}&cfql=0&rldbsv=1&fromQB=0&cft=&d2l_body_type=1&ou=${course_id}"
+    let receipt_headers = lh.attempt.document_headers(frame_path, false)
+    let receipt_path = "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?qi=${quiz_id}&ai=${attempt_id}&isInPopup=0&isTimeUp=0&isprv=0&dnb=0&cfql=0&cft=&fromQB=0&d2l_body_type=1&ou=${course_id}"
+    let receipt = match lh.attempt.fetch_page_detail(
+        lh.transport.clone_config(cfg),
+        api,
+        receipt_path,
+        receipt_headers,
+    ) {
+        .Ok(value) => value,
+        _ => return .Invalid,
+    }
+    if receipt.len() > MAX_PAGE_BYTES {
+        return .Invalid
+    }
+    let attempt_number = match number_opt {
+        .Some(value) => value,
+        .None => return .Invalid,
+    }
+    let receipt_html = std.text.from_utf8_lossy(receipt)
+    let receipt_lower = std.text.ascii_lower_str(receipt_html.clone())
+    if !lh.attempt_verify.receipt_has_heading(receipt_html.clone(), receipt_lower.clone()) {
+        return .Invalid
+    }
+    let visible = lh.attempt_verify.element_text(
+        receipt_html.clone(),
+        receipt_lower,
+        0,
+        receipt_html.len(),
+    )
+    if lh.attempt_verify.receipt_still_in_progress(visible) {
+        return .Invalid
+    }
+    let raw_cell = match lh.attempt_verify.row_grade_cell(
+        listing_html.clone(),
+        std.text.ascii_lower_str(listing_html.clone()),
+        row.row_start,
+        row.row_end,
+        row.row_in_template,
+    ) {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    let cell = lh.attempt_verify.collapse_text(raw_cell)
+    let score_pair = lh.attempt_verify.parse_score_cell(cell.clone())
+    let percent_raw = lh.attempt_verify.percent_value(cell.clone())
+    let doc = lh.attempt.obj()
+    doc.push("mode", lh.attempt.strv("learner"))
+    doc.push("course_id", lh.attempt.uintv(course_id))
+    doc.push("quiz_id", lh.attempt.uintv(quiz_id))
+    doc.push("attempt_id", lh.attempt.uintv(attempt_id))
+    doc.push("submitted", lh.attempt.boolv(true))
+    doc.push("attempt_number", lh.attempt.uintv(attempt_number))
+    match score_pair {
+        .Some(pair) => {
+            let score = try {
+                std.num.parse_f64(pair.score.clone())?
+            } catch {
+                _ => 0.0,
+            }
+            let out_of = try {
+                std.num.parse_f64(pair.out_of.clone())?
+            } catch {
+                _ => 0.0,
+            }
+            doc.push("score", std.json.Value.from_f64(score))
+            doc.push("out_of", std.json.Value.from_f64(out_of))
+        },
+        .None => {
+            doc.push("score", .Null)
+            doc.push("out_of", .Null)
+        },
+    }
+    match percent_raw {
+        .Some(text) => {
+            let normalized = std.text.replace(text, ",".clone(), ".".clone())
+            let value = try {
+                std.num.parse_f64(normalized)?
+            } catch {
+                _ => 0.0,
+            }
+            doc.push("percent", std.json.Value.from_f64(value))
+        },
+        .None => doc.push("percent", .Null),
+    }
+    .Ok(doc.finish())
+}
+
+priv fn unanswered_details(items: Vec<UnansweredItem>) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new()
+    for item in items.clone() {
+        let entry = lh.attempt.obj()
+        entry.push("page", lh.attempt.uintv(item.page))
+        entry.push("question_id", lh.attempt.uintv(item.question_id))
+        entry.push("number", lh.attempt.uintv(item.number))
+        list.push(entry.finish())
+    }
+    let details = lh.attempt.obj()
+    details.push("unanswered", .List { items: list })
+    details.finish()
+}
+
+priv fn unanswered_listing(items: Vec<UnansweredItem>) -> str {
+    let out = ""
+    for item in items.clone() {
+        out.push(" Question ${item.number} (page ${item.page}) is unanswered.")
+    }
+    out
+}
+
+pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+    std.sys.Stdio,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let parsed = match parse_submit_args(args.clone()) {
+        .Help => {
+            lh.attempt.emit_out(submit_help())
+            return 0
+        },
+        .Usage => return lh.attempt.usage_failure(
+            args,
+            3,
+            "lh student attempt submit [OPTIONS] COURSE_ID QUIZ_ID",
+            "lh student attempt submit",
+        ),
+        .Ok(value) => value,
+    }
+    if parsed.dry_run {
+        let doc = lh.attempt.obj()
+        doc.push("mode", lh.attempt.strv("learner"))
+        doc.push("operation", lh.attempt.strv("submit"))
+        doc.push("course_id", lh.attempt.uintv(parsed.course_id))
+        doc.push("quiz_id", lh.attempt.uintv(parsed.quiz_id))
+        doc.push("dry_run", lh.attempt.boolv(true))
+        let options = lh.attempt.obj()
+        options.push("allow_unanswered", lh.attempt.boolv(parsed.allow_unanswered))
+        doc.push("options", options.finish())
+        let value = doc.finish()
+        if parsed.json_output {
+            lh.attempt.emit_out("${lh.attempt.ok_envelope(value)}\n")
+        } else {
+            lh.attempt.emit_out("${std.json.encode_pretty(value)}\n")
+        }
+        return 0
+    }
+    if !parsed.yes && lh.native.Native.isatty(0) == 0 {
+        return lh.attempt.attempt_failure(
+            "cancelled",
+            lh.attempt.NEEDS_YES_MESSAGE.clone(),
+            parsed.json_output,
+            .Some(lh.attempt.cancelled_details()),
+        )
+    }
+    if !parsed.allow_real {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.NEEDS_OPT_IN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if !parsed.yes {
+        match confirm_submit(parsed.course_id, parsed.quiz_id) {
+            .Confirmed => (),
+            .Declined => {
+                return lh.attempt.attempt_failure(
+                    "cancelled",
+                    lh.attempt.NEEDS_YES_MESSAGE.clone(),
+                    parsed.json_output,
+                    .Some(lh.attempt.cancelled_details()),
+                )
+            },
+        }
+    }
+    match lh.store.preflight_key(true) {
+        .Ok(_) => (),
+        .NoKey => return lh.attempt.attempt_failure(
+            "storage",
+            lh.sso.no_key_message(),
+            parsed.json_output,
+            .None,
+        ),
+        .UnsafePath => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !lh.store.ensure_dir_ready() {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let lock_path = lh.store.config_path("learner-${parsed.course_id}-${parsed.quiz_id}.lock")
+    let lock_path_bytes = std.bytes.of_str(lock_path)
+    let lock_fd = lh.native.Native.file_lock(lock_path_bytes, 0)
+    if lock_fd == -2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.BUSY_LOCK_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lock_fd < 0 {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    defer lh.attempt.release_attempt_lock(lock_fd)
+    let cursor = match lh.attempt.load_learner_cursor(parsed.course_id, parsed.quiz_id) {
+        .Absent => return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.NOT_OPEN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Unreadable => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.CHECKPOINT_UNREADABLE_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Malformed => return lh.attempt.attempt_failure(
+            "validation",
+            lh.attempt.CHECKPOINT_INVALID_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Unsafe => return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+        .Ok(value) => value,
+    }
+    if cursor.status != "submitted" && lh.attempt.timer_is_up(cursor.timer.clone()) {
+        return lh.attempt.attempt_failure(
+            "validation",
+            lh.attempt.TIME_UP_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+        .Ok(value) => value,
+        .Err(message) => return lh.attempt.attempt_failure(
+            "session_expired",
+            message,
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let actor = match lh.attempt.page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+        .Ok(value) => value,
+        .Failure(code, message) => return lh.attempt.attempt_failure(code, message, parsed.json_output, .None),
+    }
+    if actor != cursor.actor_id {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.OTHER_ACCOUNT_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.status == "submitted" {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.SUBMITTED_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.status == "uncertain" {
+        if cursor.operation == "submit" {
+            return lh.attempt.attempt_failure(
+                "refused",
+                lh.attempt.SUBMIT_UNVERIFIED_MESSAGE.clone(),
+                parsed.json_output,
+                .None,
+            )
+        }
+        if cursor.operation != "answer" {
+            return lh.attempt.attempt_failure(
+                "refused",
+                lh.attempt.REOPEN_MESSAGE.clone(),
+                parsed.json_output,
+                .None,
+            )
+        }
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.SAVE_UNVERIFIED_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if cursor.view_kind != 2 {
+        return lh.attempt.attempt_failure(
+            "refused",
+            lh.attempt.OLDER_CURSOR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let fetched = match lh.attempt.fetch_write_page(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        parsed.course_id,
+        parsed.quiz_id,
+        cursor.clone(),
+    ) {
+        .Ok(value) => value,
+        .Failure(code, message) => return lh.attempt.attempt_failure(code, message, parsed.json_output, .None),
+    }
+    let snap = fetched.snap.clone()
+    if snap.has_next {
+        return lh.attempt.attempt_failure(
+            "refused",
+            REFUSE_LEARNER_NOT_LAST_PAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let token = fetched.token.clone()
+    let seed = fetched.seed.clone()
+    let page_qids = Vec.new<u64>()
+    for question in snap.questions.clone() {
+        page_qids.push(question.qid)
+    }
+    let finish_gen = lh.attempt.hit_generator(seed.clone())
+    let finish_hit = lh.attempt.next_hit_code(mut finish_gen)
+    let finish_fields = match lh.attempt.build_snap_form(
+        snap.clone(),
+        "5,${cursor.page}".clone(),
+        cursor.tab_id.clone(),
+        finish_hit.clone(),
+        token.clone(),
+    ) {
+        .Some(value) => value,
+        .None => return lh.attempt.attempt_failure(
+            "refused",
+            REFUSE_LEARNER_FORM.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    // Validate the RPC body encoding before anything is sent.
+    let frame_gen = lh.attempt.hit_generator(seed.clone())
+    let frame_hit = lh.attempt.next_hit_code(mut frame_gen)
+    if rpc_body(parsed.quiz_id, cursor.attempt_id, false, token.clone(), frame_hit.clone()) is .None {
+        return lh.attempt.attempt_failure(
+            "refused",
+            REFUSE_LEARNER_FORM.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let paths = match lh.attempt.cursor_page_request_paths(parsed.course_id, parsed.quiz_id, cursor.clone()) {
+        .Some(value) => value,
+        .None => return lh.attempt.attempt_failure(
+            "validation",
+            lh.attempt.CHECKPOINT_INVALID_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let page_path = paths.0
+    if lh.attempt.timer_is_up(cursor.timer.clone()) {
+        return lh.attempt.attempt_failure(
+            "validation",
+            lh.attempt.TIME_UP_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if lh.attempt.patch_learner_cursor(
+        parsed.course_id,
+        parsed.quiz_id,
+        lh.attempt.action_status_patch("uncertain".clone(), "submit".clone()),
+    ) is .Failed {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let finish_path = "/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?dnb=0&cfql=0&fromQB=0&d2l_body_type=3&ou=${parsed.course_id}"
+    let finish_reply = lh.attempt.post_page_reply(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        finish_path.clone(),
+        finish_fields,
+        page_path.clone(),
+    )
+    let finish_body = match finish_reply {
+        .Some(value) => value,
+        .None => return lh.attempt.attempt_failure(
+            "unknown_outcome",
+            SUBMIT_UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if !check_finish_reply(finish_body, parsed.quiz_id, cursor.attempt_id, cursor.page, page_qids.clone()) {
+        return lh.attempt.attempt_failure(
+            "unknown_outcome",
+            SUBMIT_UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let confirm_path = "/d2l/lms/quizzing/user/attempt/quiz_confirm_submit_auto.d2l?qi=${parsed.quiz_id}&ai=${cursor.attempt_id}&isprv=&drc=&impcf=&dnb=0&cfql=0&btlp=${cursor.page}&fromQB=0&cft=&d2l_body_type=3&ou=${parsed.course_id}"
+    let confirm_headers = lh.attempt.document_headers(finish_path.clone(), false)
+    let confirm_body = match lh.attempt.fetch_page_detail(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        confirm_path,
+        confirm_headers,
+    ) {
+        .Ok(value) => value,
+        _ => return lh.attempt.attempt_failure(
+            "unknown_outcome",
+            SUBMIT_UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let confirmation = match parse_confirmation(confirm_body, parsed.quiz_id, cursor.attempt_id, token.clone()) {
+        .Ok(value) => value,
+        .Invalid => return lh.attempt.attempt_failure(
+            "unknown_outcome",
+            SUBMIT_UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if confirmation.unanswered.len() > 0 && !parsed.allow_unanswered {
+        if lh.attempt.patch_learner_cursor(
+            parsed.course_id,
+            parsed.quiz_id,
+            lh.attempt.action_status_patch("active".clone(), "".clone()),
+        ) is .Failed {
+            return lh.attempt.attempt_failure(
+                "storage",
+                lh.attempt.STORE_ERROR_MESSAGE.clone(),
+                parsed.json_output,
+                .None,
+            )
+        }
+        let details = unanswered_details(confirmation.unanswered.clone())
+        let stderr_message = "${REFUSE_QUIZ_UNANSWERED}${unanswered_listing(confirmation.unanswered.clone())}"
+        emit_err(stderr_message)
+        if parsed.json_output {
+            let err = lh.attempt.obj()
+            err.push("code", lh.attempt.strv("refused"))
+            err.push("message", lh.attempt.strv(REFUSE_QUIZ_UNANSWERED))
+            let doc = lh.attempt.obj()
+            doc.push("ok", lh.attempt.boolv(false))
+            doc.push("error", err.finish())
+            doc.push("details", details)
+            lh.attempt.emit_out("${std.json.encode(doc.finish())}\n")
+        }
+        return 1
+    }
+    let rldb = !confirmation.rldb_use.is_empty()
+    let rpc_text = match rpc_body(parsed.quiz_id, cursor.attempt_id, rldb, token.clone(), frame_hit.clone()) {
+        .Some(value) => value,
+        .None => return lh.attempt.attempt_failure(
+            "refused",
+            REFUSE_LEARNER_FORM.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    let frame_path = "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?qi=${parsed.quiz_id}&ai=${cursor.attempt_id}&isprv=&dnb=0&drc=&pg=${cursor.frame_page}&cfql=0&rldbsv=1&fromQB=0&cft=&d2l_body_type=1&ou=${parsed.course_id}"
+    let rpc_path = "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2lfile?qi=${parsed.quiz_id}&ai=${cursor.attempt_id}&isprv=&dnb=0&drc=&pg=${cursor.frame_page}&cfql=0&rldbsv=1&fromQB=0&cft=&d2l_body_type=1&ou=${parsed.course_id}&d2l_rh=rpc&d2l_rt=call"
+    let origin = lh.transport.lighthouse_origin()
+    let rpc_headers = "Content-Type: application/x-www-form-urlencoded\r\nOrigin: ${origin}\r\nReferer: ${origin}${frame_path}\r\n"
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let rpc_bytes = std.bytes.of_str(rpc_text)
+    let rpc_response = lh.transport.http_send(
+        lh.transport.clone_config(cfg.clone()),
+        "POST",
+        origin,
+        rpc_path,
+        cookie,
+        rpc_headers,
+        rpc_bytes,
+        PAGE_TIMEOUT_MS,
+        MAX_PAGE_BYTES,
+    )
+    let mut_rpc_ok = false
+    match rpc_response {
+        .Ok(resp) => {
+            if resp.status == 200 && check_rpc_reply(resp.body, parsed.quiz_id, cursor.attempt_id) {
+                mut_rpc_ok = true
+            }
+        },
+        .Err(_) => (),
+    }
+    if !mut_rpc_ok {
+        return lh.attempt.attempt_failure(
+            "unknown_outcome",
+            SUBMIT_UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    let receipt = match verify_submission(
+        lh.transport.clone_config(cfg.clone()),
+        api.clone(),
+        parsed.course_id,
+        parsed.quiz_id,
+        cursor.attempt_id,
+        cursor.frame_page,
+    ) {
+        .Ok(value) => value,
+        .Invalid => return lh.attempt.attempt_failure(
+            "unknown_outcome",
+            SUBMIT_UNKNOWN_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        ),
+    }
+    if lh.attempt.patch_learner_cursor(
+        parsed.course_id,
+        parsed.quiz_id,
+        lh.attempt.action_status_patch("submitted".clone(), "".clone()),
+    ) is .Failed {
+        return lh.attempt.attempt_failure(
+            "storage",
+            lh.attempt.STORE_ERROR_MESSAGE.clone(),
+            parsed.json_output,
+            .None,
+        )
+    }
+    if parsed.json_output {
+        lh.attempt.emit_out("${lh.attempt.ok_envelope(receipt)}\n")
+    } else {
+        lh.attempt.emit_out("${std.json.encode_pretty(receipt)}\n")
+    }
+    0
+}

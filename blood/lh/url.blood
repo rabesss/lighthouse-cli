@@ -1,0 +1,290 @@
+namespace lh.url
+
+pub struct Url {
+    pub origin: str
+    pub path: str
+}
+
+pub fn is_ms_origin(origin: str) -> bool {
+    origin == "https://login.microsoftonline.com" ||
+        origin == "https://login.live.com" ||
+        origin == "https://autologon.microsoftazuread-sso.com"
+}
+
+pub fn is_d2l_origin(origin: str) -> bool {
+    origin == "https://lighthouse.manipal.edu"
+}
+
+pub fn is_flow_origin(origin: str) -> bool {
+    is_ms_origin(origin) || is_d2l_origin(origin)
+}
+
+pub fn host_of(origin: str) -> str {
+    if origin == "https://lighthouse.manipal.edu" {
+        return "lighthouse.manipal.edu"
+    }
+    if origin == "https://login.microsoftonline.com" {
+        return "login.microsoftonline.com"
+    }
+    if origin == "https://login.live.com" {
+        return "login.live.com"
+    }
+    if origin == "https://autologon.microsoftazuread-sso.com" {
+        return "autologon.microsoftazuread-sso.com"
+    }
+    ""
+}
+
+pub fn origin_for_host(host: str) -> Option<str> {
+    if host == "lighthouse.manipal.edu" {
+        return .Some("https://lighthouse.manipal.edu")
+    }
+    if host == "login.microsoftonline.com" {
+        return .Some("https://login.microsoftonline.com")
+    }
+    if host == "login.live.com" {
+        return .Some("https://login.live.com")
+    }
+    if host == "autologon.microsoftazuread-sso.com" {
+        return .Some("https://autologon.microsoftazuread-sso.com")
+    }
+    .None
+}
+
+priv fn safe_url_chars(text: str) -> bool {
+    if text.is_empty() || text != text.trim() {
+        return false
+    }
+    if text.starts_with("//") || text.contains("\\") || text.contains("#") {
+        return false
+    }
+    for c in text.chars() {
+        if c < 32 || c == 127 || c == ' ' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_absolute(text: str) -> Option<Url> {
+    if !safe_url_chars(text) || !text.starts_with("https://") {
+        return .None
+    }
+    let start: u64 = 8
+    let end = text.len()
+    let at = start
+    while at < end && text.byte(at) != '/' && text.byte(at) != '?' {
+        at += 1
+    }
+    if at == start {
+        return .None
+    }
+    let authority = "${text[start..at]}"
+    if authority.contains("@") || authority.contains("\\") || authority.is_empty() {
+        return .None
+    }
+    let host_raw = if authority.contains(":") {
+        let split = authority.split_once(":") ?? return .None
+        if split.after != "443" {
+            return .None
+        }
+        split.before
+    } else {
+        authority
+    }
+    if host_raw.is_empty() || host_raw.ends_with(".") {
+        return .None
+    }
+    let host = "${std.text.ascii_lower_str(host_raw)}"
+    let origin = origin_for_host(host) ?? return .None
+    let path = if at == end {
+        "/"
+    } else if text.byte(at) == '?' {
+        "/${text[at..]}"
+    } else {
+        text[at..].clone()
+    }
+    .Some(Url { origin: origin, path: remove_dot_segments(path) })
+}
+
+// RFC 3986 5.2.4 on the path; the query is left as it is.
+priv fn remove_dot_segments(full: str) -> str {
+    let end = std.text.find(full.clone(), "?") ?? full.len()
+    let query = full[end..].clone()
+    let kept = Vec.new<str>()
+    let path_text = full[..end].clone()
+    let segments = path_text.split("/")
+    let i: u64 = 1
+    while i < segments.len() {
+        let segment = segments[i].clone()
+        let last = i + 1 == segments.len()
+        i += 1
+        if segment == "." || segment == ".." {
+            if segment == ".." {
+                let _ = kept.pop() ?? ""
+            }
+            if last {
+                kept.push("".clone())
+            }
+            continue
+        }
+        kept.push(segment)
+    }
+    let out = ""
+    for segment in kept {
+        out.push("/")
+        out.push(segment)
+    }
+    if out.is_empty() {
+        out.push("/")
+    }
+    out.push(query)
+    out
+}
+
+pub fn resolve(base: Url, candidate: str) -> Option<Url> {
+    if !safe_url_chars(candidate) {
+        return .None
+    }
+    if candidate.starts_with("https://") {
+        return parse_absolute(candidate)
+    }
+    if candidate.starts_with("http://") {
+        return .None
+    }
+    // Reject any other scheme before a path or query begins.
+    for i in 0..candidate.len() {
+        let c = candidate.byte(i)
+        if c == ':' {
+            return .None
+        }
+        if c == '/' || c == '?' {
+            break
+        }
+    }
+    let base_path = strip_query(base.path)
+    let path = if candidate.starts_with("/") {
+        candidate.clone()
+    } else if candidate.starts_with("?") {
+        "$base_path$candidate"
+    } else {
+        let dir_end = last_slash(base_path)
+        let dir = base_path[..dir_end]
+        "$dir$candidate"
+    }
+    if path.is_empty() || !path.starts_with("/") {
+        return .None
+    }
+    if path.contains("#") || path.contains("\\") || path.contains(" ") {
+        return .None
+    }
+    for c in path.chars() {
+        if c < 32 || c == 127 {
+            return .None
+        }
+    }
+    .Some(Url { origin: base.origin.clone(), path: remove_dot_segments(path) })
+}
+
+pub fn resolve_ms(base: Url, candidate: str) -> Option<Url> {
+    let resolved = resolve(base, candidate) ?? return .None
+    if !is_ms_origin(resolved.origin) {
+        return .None
+    }
+    .Some(resolved)
+}
+
+pub fn resolve_d2l(base: Url, candidate: str) -> Option<Url> {
+    let resolved = resolve(base, candidate) ?? return .None
+    if !is_d2l_origin(resolved.origin) {
+        return .None
+    }
+    .Some(resolved)
+}
+
+pub fn resolve_flow(base: Url, candidate: str) -> Option<Url> {
+    let resolved = resolve(base, candidate) ?? return .None
+    if !is_flow_origin(resolved.origin) {
+        return .None
+    }
+    .Some(resolved)
+}
+
+pub fn full(url: Url) -> str {
+    "${url.origin}${url.path}"
+}
+
+pub fn path_only(path: str) -> str {
+    strip_query(path).clone()
+}
+
+pub fn query_value(path: str, key: str) -> Option<str> {
+    let q_at = index_byte(path, '?') ?? return .None
+    let query = "${path[q_at + 1..]}"
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair = part.split_once("=") ?? std.text.Pair { before: part.clone(), after: "" }
+        if std.text.eq_ignore_ascii_case(pair.before, key) {
+            return .Some(pair.after)
+        }
+    }
+    .None
+}
+
+pub fn has_query_flag(path: str, key: str, value: str) -> bool {
+    let q_at = index_byte(path, '?') ?? return false
+    let query = "${path[q_at + 1..]}"
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let pair = part.split_once("=") ?? std.text.Pair { before: part.clone(), after: "" }
+        if std.text.eq_ignore_ascii_case(pair.before, key) &&
+           std.text.eq_ignore_ascii_case(pair.after, value) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn index_byte(text: str, want: u8) -> Option<u64> {
+    let i = 0
+    while i < text.len() {
+        if text.byte(i) == want {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_query(path: str) -> str {
+    let at = index_byte(path, '?') ?? return path.clone()
+    path[..at].clone()
+}
+
+priv fn last_slash(path: str) -> u64 {
+    let found: u64 = 0
+    let i = 0
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            found = i + 1
+        }
+        i += 1
+    }
+    if found == 0 { 1 } else { found }
+}
+
+test "resolve removes dot segments" {
+    let base = Url { origin: "https://lighthouse.manipal.edu", path: "/a/b/page?x=1" }
+    let up = resolve(base.clone(), "..") ?? Url { origin: "", path: "" }
+    assert up.path == "/a/"
+    let next = resolve(up, "next") ?? Url { origin: "", path: "" }
+    assert next.path == "/a/next"
+    let query = resolve(base.clone(), "./c?u=../d") ?? Url { origin: "", path: "" }
+    assert query.path == "/a/b/c?u=../d"
+    let above = resolve(base, "../../../../e") ?? Url { origin: "", path: "" }
+    assert above.path == "/e"
+}

@@ -267,7 +267,11 @@ class TestCIPolicies:
         # One entry per command, so `&& pip install pkg` cannot hide behind
         # the lockfile install on the same line.
         installs = re.findall(r"pip install [^\n&;|]*", ci)
-        allowed = r"pip install (--system )?(-r requirements-dev\.txt|-e \. --no-deps)\s*"
+        # The comparison job installs the Python CLI's pinned reference set.
+        allowed = (
+            r"pip install (--system )?(-r requirements-dev\.txt|-e \. --no-deps)\s*"
+            r"|pip install -q --target /tmp/lh-ref(-ws)?-deps -r blood/tests/requirements-reference(-ws)?\.txt\s*"
+        )
         floating = [cmd for cmd in installs if not re.fullmatch(allowed, cmd)]
         assert installs and floating == [], floating
 

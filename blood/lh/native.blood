@@ -1,0 +1,67 @@
+namespace lh.native
+
+pub extern service Native {
+    pub fn umask(mode: u32) -> i32 = "lh_umask"
+    pub fn isatty(fd: i32) -> i32 = "lh_isatty"
+    pub fn now_unix() -> i64 = "lh_now_unix"
+    pub fn random(mut out: [u8]) -> i32 = "lh_random"
+    pub fn cleanse(mut buf: [u8]) -> i32 = "lh_cleanse"
+    pub fn pbkdf2(pass: [u8], salt: [u8], iterations: u64, mut out: [u8]) -> i32 = "lh_pbkdf2"
+    pub fn aes_gcm_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plain: [u8],
+        mut out: [u8],
+        mut out_len: [u64],
+    ) -> i32 = "lh_aes_gcm_seal"
+    pub fn aes_gcm_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        sealed: [u8],
+        mut out: [u8],
+        mut out_len: [u64],
+    ) -> i32 = "lh_aes_gcm_open"
+    pub fn hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) -> i32 = "lh_hmac_sha1"
+    pub fn sha256(data: [u8], mut out: [u8]) -> i32 = "lh_sha256"
+    pub fn set_ca_file(path: [u8]) -> i32 = "lh_set_ca_file"
+    pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 = "lh_chmod_nofollow"
+    pub fn write_image_file(path: [u8], data: [u8]) -> i32 = "lh_write_image_file"
+    pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 = "lh_file_lock"
+    pub fn file_unlock(fd: i32) -> i32 = "lh_file_unlock"
+    pub fn keyring_get(mut out: [u8], mut out_len: [u64]) -> i32 = "lh_keyring_get"
+    pub fn keyring_set(value: [u8]) -> i32 = "lh_keyring_set"
+    pub fn http_request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32 = "lh_http_request"
+    pub fn http_take_body(mut out: [u8]) -> i32 = "lh_http_take_body"
+    pub fn http_request_file(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        prefix: [u8],
+        file_path: [u8],
+        file_size: u64,
+        tail: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32 = "lh_http_request_file"
+    pub fn ws_exchange(
+        url: [u8],
+        request: [u8],
+        mut reply: [u8],
+        timeout_ms: u64,
+    ) -> u64 = "lh_ws_exchange"
+}

@@ -1,0 +1,874 @@
+namespace lh.renewal
+
+@derive(std.Json)
+pub struct BreakerDoc {
+    pub v: u64
+    pub blocked: bool
+    pub category: Option<str>
+    pub since: Option<str>
+    pub last_attempt: Option<str>
+}
+
+pub struct UnattendedState {
+    pub configured: bool
+    pub blocked: bool
+}
+
+pub struct AuthMaterial {
+    pub username: str
+    pub secret: str
+    pub last_step: i64
+}
+
+pub enum StoredLookup {
+    Match(AuthMaterial)
+    Mismatch
+    Missing
+    Unreadable
+}
+
+pub enum RenewalOutcome {
+    Ok(lh.store.CookieSet)
+    Unavailable
+    Failed(str)
+}
+
+pub enum StoreAuthOutcome {
+    Ok
+    Busy
+    Store
+    Unreadable
+}
+
+pub enum RemoveAuthOutcome {
+    Ok(bool)
+    Busy
+    Store
+}
+
+priv enum BreakerRead {
+    Ok(BreakerDoc)
+    Missing
+    Corrupt
+    Store
+}
+
+pub const RENEWAL_NOTICE: str = "Session expired. Signing in again with the stored authenticator..."
+const STORED_NOTICE: str = "Using the stored authenticator for verification."
+
+pub fn stored_notice() -> str {
+    STORED_NOTICE
+}
+
+pub fn storage_error_message() -> str {
+    "Local sign-in data could not be read or written."
+}
+
+pub fn no_matching_authenticator_message() -> str {
+    "No stored authenticator matches the saved credentials. Run: lh auth totp setup"
+}
+
+pub fn unattended_unsupported_message() -> str {
+    "Unattended sign-in needs a POSIX system such as Linux or macOS."
+}
+
+pub fn no_saved_credentials_message() -> str {
+    "No saved credentials. Run: lh auth login --save-credentials"
+}
+
+pub fn unreadable_authenticator_message() -> str {
+    "The stored authenticator could not be read. Check the system clock, then run: lh auth totp remove and lh auth totp setup"
+}
+
+pub fn invalid_totp_message() -> str {
+    "Stored authenticator data is invalid. Run: lh auth totp setup"
+}
+
+pub fn stored_login_failure_message(category: str) -> str {
+    if category == "credentials_rejected" {
+        return "Microsoft rejected the username or password. Run: lh auth login --save-credentials"
+    }
+    if category == "code_rejected" {
+        return "The stored authenticator's code was rejected. Register the app again, then run: lh auth totp setup"
+    }
+    if category == "method_unavailable" {
+        return "The account offers no authenticator-app code method. Register the app, then run: lh auth totp setup"
+    }
+    if category == "clock_skew" {
+        return "No fresh authenticator time step is available. Check the system clock, then run: lh auth login. If this repeats with the clock right, run lh auth totp remove and lh auth totp setup first."
+    }
+    if category == "interrupt" {
+        return "Microsoft sign-in stopped at a page that needs a person. Sign in once in a browser, then run: lh auth login"
+    }
+    if category == "network" {
+        return "The sign-in service could not be reached. Check the connection, then run: lh auth login"
+    }
+    if category == "store" {
+        return "Local sign-in data could not be read or written. Check the encryption key source, then run: lh auth login"
+    }
+    if category == "busy" {
+        return "Another sign-in is in progress. Run the command again."
+    }
+    if category == "pending_human_login" {
+        return "A two-step sign-in is waiting for verification. Run: lh auth verify <code>"
+    }
+    "Sign-in with the stored authenticator failed unexpectedly. Run: lh auth login. If it fails again, use lh auth login --mfa-method choose; automatic sign-in stays blocked until lh auth login works with the stored authenticator."
+}
+
+pub fn renewal_failure_message(category: str) -> str {
+    "Session expired; automatic sign-in failed (${category}). Run: lh auth login"
+}
+
+pub fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn regular_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if lstat_opt(path) is .Some(st) {
+        return st.kind is .File
+    }
+    false
+}
+
+pub fn unattended_configured() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) {
+        return false
+    }
+    let auth = lh.store.config_path("authenticator.json")
+    let creds = lh.store.config_path("credentials.json")
+    if lh.store.has_symlink_component(auth) || lh.store.has_symlink_component(creds) {
+        return false
+    }
+    regular_file_exists(auth) && regular_file_exists(creds)
+}
+
+priv fn valid_utc(stamp: str) -> bool {
+    let parsed = try {
+        std.time.parse_rfc3339(stamp)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let _ = parsed
+    stamp.ends_with("Z") || stamp.ends_with("+00:00") || stamp.ends_with("-00:00")
+}
+
+priv fn validate_breaker(doc: BreakerDoc) -> Option<BreakerDoc> {
+    if doc.v != 1 {
+        return .None
+    }
+    let category = ""
+    let have_category = false
+    if doc.category is .Some(value) {
+        category = value.clone()
+        have_category = true
+    }
+    if have_category {
+        let blocked_ok = category == "credentials_rejected" || category == "code_rejected" ||
+            category == "method_unavailable" || category == "clock_skew" ||
+            category == "interrupt" || category == "unknown"
+        if doc.blocked {
+            if !blocked_ok {
+                return .None
+            }
+        } else {
+            if category != "network" {
+                return .None
+            }
+        }
+        if doc.since is .None || doc.last_attempt is .None {
+            return .None
+        }
+        if doc.since is .Some(since_value) {
+            if !valid_utc(since_value.clone()) {
+                return .None
+            }
+        }
+        if doc.last_attempt is .Some(attempt_value) {
+            if !valid_utc(attempt_value.clone()) {
+                return .None
+            }
+        }
+    } else {
+        if doc.blocked || doc.since is .Some(_) || doc.last_attempt is .Some(_) {
+            return .None
+        }
+    }
+    .Some(doc.clone())
+}
+
+priv fn load_breaker() -> BreakerRead needs { std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) {
+        return .Store
+    }
+    let path = lh.store.config_path("renewal.json")
+    if lh.store.has_symlink_component(path) {
+        return .Store
+    }
+    let st = match lstat_opt(path) {
+        .Some(value) => value,
+        .None => return .Missing,
+    }
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return .Store
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? return .Corrupt
+    let text = raw.to_str() ?? return .Corrupt
+    let doc = std.json.decode<BreakerDoc>(text) ?? return .Corrupt
+    let validated = validate_breaker(doc) ?? return .Corrupt
+    .Ok(validated)
+}
+
+pub fn unattended_status() -> UnattendedState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let configured = unattended_configured()
+    let blocked = match load_breaker() {
+        .Ok(doc) => doc.blocked,
+        .Missing => false,
+        .Corrupt => true,
+        .Store => true,
+    }
+    UnattendedState { configured: configured, blocked: blocked }
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn write_breaker(doc: BreakerDoc) -> bool needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) {
+        return false
+    }
+    if !lh.store.ensure_dir_ready() {
+        return false
+    }
+    let path = lh.store.config_path("renewal.json")
+    if lh.store.has_symlink_component(path) {
+        return false
+    }
+    if lstat_opt(path) is .Some(st) {
+        if st.kind is .Symlink || !(st.kind is .File) {
+            return false
+        }
+    }
+    let encoded = std.json.encode(doc)
+    let bytes = std.bytes.of_str(encoded)
+    if !lh.store.write_private_durable(path.clone(), bytes) {
+        return false
+    }
+    let path_bytes = std.bytes.of_str(path)
+    let _ = lh.native.Native.chmod_nofollow(path_bytes, 384)
+    true
+}
+
+pub fn clear_breaker() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) {
+        return false
+    }
+    let path = lh.store.config_path("renewal.json")
+    if lh.store.has_symlink_component(path) {
+        return false
+    }
+    let st = match lstat_opt(path) {
+        .Some(value) => value,
+        .None => return true,
+    }
+    if st.kind is .Symlink || !(st.kind is .File) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn unrecorded(category: str) -> bool {
+    category == "store" || category == "busy" || category == "pending_human_login"
+}
+
+priv fn blocking(category: str) -> bool {
+    category == "credentials_rejected" || category == "code_rejected" ||
+        category == "method_unavailable" || category == "clock_skew" ||
+        category == "interrupt" || category == "unknown"
+}
+
+priv fn record_failure(category: str, state: BreakerDoc) -> bool needs { lh.native.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if unrecorded(category) {
+        return true
+    }
+    if !blocking(category) && category != "network" {
+        return true
+    }
+    let is_blocked = blocking(category)
+    if state.blocked && !is_blocked {
+        return true
+    }
+    let now = now_iso()
+    let since = now.clone()
+    if state.category is .Some(old) && old == category && state.since is .Some(existing) {
+        since = existing.clone()
+    }
+    write_breaker(BreakerDoc {
+        v: 1,
+        blocked: is_blocked,
+        category: .Some(category.clone()),
+        since: .Some(since),
+        last_attempt: .Some(now),
+    })
+}
+
+pub fn stored_lookup(username: str) -> StoredLookup needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let origin = lh.transport.lighthouse_origin()
+    let doc = match lh.store.read_authenticator(origin) {
+        .Ok(value) => value,
+        .Missing => return .Missing,
+        _ => return .Unreadable,
+    }
+    let parsed = match lh.totp.parse_secret(doc.secret.clone()) {
+        .Ok(value) => value,
+        .Failed(_) => return .Unreadable,
+    }
+    if !std.text.eq_ignore_ascii_case(doc.username.clone(), username.clone()) {
+        return .Mismatch
+    }
+    .Match(AuthMaterial {
+        username: doc.username.clone(),
+        secret: parsed.canonical.clone(),
+        last_step: doc.last_step,
+    })
+}
+
+pub fn store_authenticator(username: str, secret_canonical: str) -> StoreAuthOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return .Busy,
+        .Store => return .Store,
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let now = lh.native.Native.now_unix()
+    let current_step = lh.totp.time_step(now)
+    let previous = lh.store.read_authenticator(origin)
+    let last_step = current_step
+    match previous {
+        .Ok(doc) => {
+            let parsed = match lh.totp.parse_secret(doc.secret.clone()) {
+                .Ok(value) => value,
+                .Failed(_) => {
+                    lh.store.release_sign_in_lock(fd)
+                    return .Unreadable
+                },
+            }
+            if parsed.canonical == secret_canonical && doc.last_step > last_step {
+                last_step = doc.last_step
+            }
+        },
+        .Missing => (),
+        _ => {
+            lh.store.release_sign_in_lock(fd)
+            return .Unreadable
+        },
+    }
+    let wrote = lh.store.seal_authenticator(username, secret_canonical, last_step, origin)
+    if !(wrote is .Ok) {
+        lh.store.release_sign_in_lock(fd)
+        return .Store
+    }
+    if !clear_breaker() {
+        lh.store.release_sign_in_lock(fd)
+        return .Store
+    }
+    lh.store.release_sign_in_lock(fd)
+    .Ok
+}
+
+pub fn remove_authenticator() -> RemoveAuthOutcome needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return .Busy,
+        .Store => return .Store,
+    }
+    let deleted = match lh.store.delete_authenticator() {
+        .Ok(removed) => removed,
+        .Store => {
+            lh.store.release_sign_in_lock(fd)
+            return .Store
+        },
+    }
+    let cleared = clear_breaker()
+    lh.store.release_sign_in_lock(fd)
+    if !cleared {
+        return .Store
+    }
+    .Ok(deleted)
+}
+
+priv fn pending_blocks() -> bool needs { std.sys.Env, std.sys.Fs } {
+    lh.store.pending_exists()
+}
+
+priv fn network_cooldown(state: BreakerDoc) -> bool needs { std.sys.Clock } {
+    if state.category is .Some(cat) && cat == "network" && state.last_attempt is .Some(stamp) {
+        let parsed = try {
+            std.time.parse_rfc3339(stamp)?
+        } catch {
+            std.Malformed { .. } => return true,
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let elapsed = now_ns - parsed.ns
+        return elapsed < 300000000000
+    }
+    false
+}
+
+priv fn load_renewal_pair() -> (str, str, str, i64) needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let doc = match lh.store.read_authenticator(origin) {
+        .Ok(value) => value,
+        .Missing | .Locked | .Corrupt | .Unsafe => return ("", "", "", 0),
+    }
+    let parsed = match lh.totp.parse_secret(doc.secret.clone()) {
+        .Ok(value) => value,
+        .Failed(_) => return ("", "", "", 0),
+    }
+    let creds = lh.store.read_credentials(origin) ?? return ("", "", "", 0)
+    if creds.username.is_empty() || creds.password.is_empty() {
+        return ("", "", "", 0)
+    }
+    if !std.text.eq_ignore_ascii_case(creds.username.clone(), doc.username.clone()) {
+        return ("", "", "", 0)
+    }
+    (creds.username.clone(), creds.password.clone(), parsed.canonical.clone(), doc.last_step)
+}
+
+priv enum CookieProbe {
+    Valid
+    Invalid
+    Unavailable
+}
+
+priv fn same_cookie_set(a: lh.store.CookieSet, b: lh.store.CookieSet) -> bool {
+    a.a == b.a && a.b == b.b && a.secure == b.secure && a.session == b.session
+}
+
+priv fn response_header(headers: str, want: str) -> str {
+    let lines = headers.split("\n")
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = line[..colon].trim()
+        if std.text.eq_ignore_ascii_case(name, want) {
+            return line[colon + 1..].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    if parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+       (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l") {
+        return true
+    }
+    false
+}
+
+priv fn probe_candidate(cfg: lh.transport.Config, cookies: lh.store.CookieSet) -> CookieProbe needs {
+    lh.native.Native,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let cookie = lh.store.cookie_header(cookies)
+    let response = lh.transport.http_get(
+        lh.transport.clone_config(cfg),
+        origin,
+        "/d2l/api/lp/1.47/users/whoami",
+        cookie,
+        30000,
+        262144,
+    )
+    match response {
+        .Err(_) => .Unavailable,
+        .Ok(resp) => {
+            let status = resp.status
+            if status == 401 || status == 403 {
+                return .Invalid
+            }
+            let redirect = status == 301 || status == 302 || status == 303 ||
+                status == 307 || status == 308
+            if redirect {
+                let location = response_header(resp.headers, "location")
+                if login_redirect(location) {
+                    return .Invalid
+                }
+                return .Unavailable
+            }
+            if status == 429 || status >= 500 {
+                return .Unavailable
+            }
+            if status < 200 || status >= 300 {
+                return .Invalid
+            }
+            if whitelisted_whoami(status, resp.body) {
+                .Valid
+            } else {
+                .Invalid
+            }
+        },
+    }
+}
+
+pub fn renew(
+    cfg: lh.transport.Config,
+    automatic: bool,
+    explicit_username: str,
+    explicit_password: str,
+    persist_credentials: bool,
+) -> RenewalOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    renew_internal(
+        cfg,
+        automatic,
+        explicit_username,
+        explicit_password,
+        persist_credentials,
+        .None,
+        false,
+    )
+}
+
+pub fn renew_observed(
+    observed_cookies: lh.store.CookieSet,
+    cfg: lh.transport.Config,
+) -> RenewalOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    renew_internal(
+        cfg,
+        true,
+        "",
+        "",
+        false,
+        .Some(observed_cookies.clone()),
+        true,
+    )
+}
+
+priv fn renew_internal(
+    cfg: lh.transport.Config,
+    automatic: bool,
+    explicit_username: str,
+    explicit_password: str,
+    persist_credentials: bool,
+    observed: Option<lh.store.CookieSet>,
+    enable_reuse: bool,
+) -> RenewalOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return .Failed("busy"),
+        .Store => return .Failed("store"),
+    }
+    let clear_doc = BreakerDoc { v: 1, blocked: false, category: .None, since: .None, last_attempt: .None }
+    let corrupt_doc = BreakerDoc { v: 1, blocked: true, category: .Some("unknown"), since: .None, last_attempt: .None }
+    let origin = lh.transport.lighthouse_origin()
+    let state_read = load_breaker()
+    let previous_state: Option<BreakerDoc> = .None
+    let base_state = clear_doc.clone()
+    let corrupt_automatic = false
+    let automatic_blocked = false
+    let automatic_blocked_category = "unknown".clone()
+    let automatic_cooldown = false
+    match state_read {
+        .Store => {
+            lh.store.release_sign_in_lock(fd)
+            return .Failed("store")
+        },
+        .Corrupt => {
+            base_state = corrupt_doc.clone()
+            previous_state = .Some(corrupt_doc.clone())
+            if automatic {
+                corrupt_automatic = true
+            }
+        },
+        .Ok(doc) => {
+            base_state = doc.clone()
+            previous_state = .Some(doc.clone())
+            if automatic {
+                if doc.blocked {
+                    automatic_blocked = true
+                    if doc.category is .Some(category) {
+                        automatic_blocked_category = category.clone()
+                    }
+                } else if network_cooldown(doc.clone()) {
+                    automatic_cooldown = true
+                }
+            }
+        },
+        .Missing => (),
+    }
+    if enable_reuse && automatic {
+        if observed is .Some(seen) {
+            let current_read = lh.store.read_session(origin)
+            if current_read is .Ok(stored_session) {
+                let current = stored_session.cookies.clone()
+                if !same_cookie_set(current.clone(), seen.clone()) {
+                    match probe_candidate(lh.transport.clone_config(cfg.clone()), current.clone()) {
+                        .Valid => {
+                            lh.store.release_sign_in_lock(fd)
+                            return .Ok(current)
+                        },
+                        .Unavailable => {
+                            let _ = record_failure("network", base_state.clone())
+                            lh.store.release_sign_in_lock(fd)
+                            return .Failed("network")
+                        },
+                        .Invalid => (),
+                    }
+                }
+            }
+        }
+    }
+    if automatic {
+        if corrupt_automatic {
+            lh.store.release_sign_in_lock(fd)
+            return .Failed("unknown")
+        }
+        if automatic_blocked {
+            lh.store.release_sign_in_lock(fd)
+            return .Failed(automatic_blocked_category.clone())
+        }
+        if automatic_cooldown {
+            lh.store.release_sign_in_lock(fd)
+            return .Failed("network")
+        }
+        if pending_blocks() {
+            lh.store.release_sign_in_lock(fd)
+            return .Failed("pending_human_login")
+        }
+    }
+    let username = ""
+    let password = ""
+    let secret = ""
+    let last_step: i64 = 0
+    if automatic {
+        let loaded = load_renewal_pair()
+        username = loaded.0
+        password = loaded.1
+        secret = loaded.2
+        last_step = loaded.3
+        if secret.is_empty() {
+            lh.store.release_sign_in_lock(fd)
+            return .Unavailable
+        }
+    } else {
+        let auth = match lh.store.read_authenticator(origin) {
+            .Ok(value) => value,
+            .Missing => {
+                lh.store.release_sign_in_lock(fd)
+                return .Unavailable
+            },
+            _ => {
+                lh.store.release_sign_in_lock(fd)
+                return .Unavailable
+            },
+        }
+        if !std.text.eq_ignore_ascii_case(auth.username.clone(), explicit_username.clone()) {
+            lh.store.release_sign_in_lock(fd)
+            return .Unavailable
+        }
+        let parsed = match lh.totp.parse_secret(auth.secret.clone()) {
+            .Ok(value) => value,
+            .Failed(_) => {
+                lh.store.release_sign_in_lock(fd)
+                return .Unavailable
+            },
+        }
+        username = explicit_username.clone()
+        password = explicit_password.clone()
+        secret = parsed.canonical.clone()
+        last_step = auth.last_step
+    }
+    if automatic {
+        let now = now_iso()
+        let wrote = write_breaker(BreakerDoc {
+            v: 1,
+            blocked: true,
+            category: .Some("unknown"),
+            since: .Some(now.clone()),
+            last_attempt: .Some(now),
+        })
+        if !wrote {
+            lh.store.release_sign_in_lock(fd)
+            return .Failed("store")
+        }
+        std.sys.Stdio.eprintln(RENEWAL_NOTICE)
+    }
+    let login_outcome = lh.sso.login_stored(
+        lh.transport.clone_config(cfg.clone()),
+        username.clone(),
+        password.clone(),
+        secret,
+        last_step,
+    )
+    match login_outcome {
+        .Failed { message: _message, category: category } => {
+            let _ = record_failure(category.clone(), base_state.clone())
+            if automatic && category == "store" {
+                match previous_state {
+                    .Some(old) => {
+                        let _ = write_breaker(old)
+                    },
+                    .None => {
+                        let _ = clear_breaker()
+                    },
+                }
+            }
+            lh.store.release_sign_in_lock(fd)
+            .Failed(category)
+        },
+        .Success(cookies) => {
+            let saved = lh.store.seal_session(cookies.clone(), origin)
+            if !(saved is .Ok) {
+                if automatic {
+                    match previous_state {
+                        .Some(old) => {
+                            let _ = write_breaker(old)
+                        },
+                        .None => {
+                            let _ = clear_breaker()
+                        },
+                    }
+                }
+                lh.store.release_sign_in_lock(fd)
+                return .Failed("store")
+            }
+            let cookie = lh.store.cookie_header(cookies.clone())
+            let probe = lh.transport.http_get(
+                lh.transport.clone_config(cfg),
+                origin,
+                "/d2l/api/lp/1.47/users/whoami",
+                cookie,
+                30000,
+                262144,
+            )
+            let category = match probe {
+                .Err(_) => "network",
+                .Ok(response) => {
+                    if whitelisted_whoami(response.status, response.body) {
+                        ""
+                    } else if response.status == 429 || response.status >= 500 {
+                        "network"
+                    } else {
+                        "interrupt"
+                    }
+                },
+            };
+            if !category.is_empty() {
+                let _ = record_failure(category, base_state.clone());
+                lh.store.release_sign_in_lock(fd)
+                return .Failed(category);
+            }
+            if persist_credentials {
+                let saved_creds = lh.store.seal_credentials(username.clone(), password.clone(), origin)
+                if !(saved_creds is .Ok) {
+                    let _ = record_failure("store", base_state.clone());
+                    lh.store.release_sign_in_lock(fd)
+                    return .Failed("store")
+                }
+            }
+            if !clear_breaker() {
+                lh.store.release_sign_in_lock(fd)
+                return .Failed("store")
+            }
+            lh.store.release_sign_in_lock(fd)
+            .Ok(cookies)
+        },
+    }
+}
+
+priv fn whitelisted_whoami(status: u64, body: Vec<u8>) -> bool {
+    if status < 200 || status >= 300 {
+        return false
+    }
+    let value = std.json.decode_value_bytes(body, 32) ?? return false
+    if !value.is_object() {
+        return false
+    }
+    let id_value = value.get_view("Identifier") ?? return false
+    if id_value.as_u64() is .Some(n) {
+        return n > 0
+    }
+    if id_value.as_i64() is .Some(n) {
+        return n > 0
+    }
+    if id_value.as_str() is .Some(text) {
+        let number = std.num.parse_u64(text.trim()) ?? 0
+        return number > 0
+    }
+    false
+}

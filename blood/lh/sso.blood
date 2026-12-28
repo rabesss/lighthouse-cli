@@ -1,0 +1,2389 @@
+namespace lh.sso
+
+pub struct Proof {
+    pub auth_method_id: str
+    pub data: str
+    pub is_default: bool
+}
+
+@derive(std.Json)
+pub struct MethodInfo {
+    pub id: str
+    pub method: Option<str>
+    pub display: str
+    pub is_default: bool
+}
+
+pub enum LoginOutcome {
+    Success(lh.store.CookieSet)
+    Deferred { message: str, recovery: str }
+    Interrupted
+    Failed(str)
+}
+
+pub enum VerifyOutcome {
+    Success(lh.store.CookieSet)
+    Failed(str)
+}
+
+pub enum ProbeOutcome {
+    Ok(str, Vec<MethodInfo>)
+    Failed(str)
+}
+
+@derive(std.Json)
+priv struct SavedCookie {
+    name: str
+    value: str
+    domain: str
+    host_only: bool
+    path: str
+}
+
+@derive(std.Json)
+priv struct PendingDoc {
+    mfa_method: str
+    auth_method_id: str
+    page_url: str
+    end_url: str
+    process_url: str
+    sft: str
+    sctx: str
+    canary: str
+    sft_name: str
+    login_name: str
+    begin_session: str
+    begin_flow: str
+    begin_ctx: str
+    end_auth_flow: str
+    end_auth_ctx: str
+    poll_ms: u64
+    cookies: Vec<SavedCookie>
+}
+
+@derive(std.Json)
+priv struct GctPayload {
+    username: str
+    isOtherIdpSupported: bool
+    checkPhones: bool
+    isRemoteNGCSupported: bool
+    isCookieBannerShown: bool
+    isFidoSupported: bool
+    originalRequest: str
+    flowToken: str
+    country: str
+    forceotclogin: bool
+    isExternalFederationDisallowed: bool
+    isRemoteConnectSupported: bool
+    federationFlags: u64
+    isSignup: bool
+    isAccessPassSupported: bool
+    isQrCodePinSupported: bool
+}
+
+@derive(std.Json)
+priv struct DssoPayload {
+    resultCode: u64
+    ssoDelay: u64
+    log: str
+}
+
+@derive(std.Json)
+priv struct BeginPayload {
+    AuthMethodId: str
+    Method: str
+    ctx: str
+    flowToken: str
+}
+
+pub struct MsConfig {
+    pub ms_url: lh.url.Url
+    pub url_post: str
+    pub url_get_credential_type: str
+    pub sft: str
+    pub sctx: str
+    pub canary: str
+    pub api_canary: str
+    pub session_id: str
+    pub correlation_id: str
+    pub pgid: str
+    pub sft_name: str
+    pub s_post_username: str
+    pub i19: str
+    pub f_remote_ngc: bool
+    pub f_fido: bool
+    pub f_access_pass: bool
+    pub f_qr_pin: bool
+    pub begin_url: str
+    pub end_url: str
+}
+
+struct Page {
+    url: lh.url.Url
+    status: u64
+    location: str
+    html: str
+}
+
+enum FetchResult {
+    Ok(Page)
+    Transport
+}
+
+struct Client {
+    cfg: lh.transport.Config
+    jar: lh.cookie.Jar
+}
+
+enum ConfigResult {
+    Ok(MsConfig)
+    Failed(str)
+    Unreachable(str)
+}
+
+struct SsoMessages {
+    generic: str
+}
+
+priv fn generic_error() -> str {
+    "Authentication failed. Check your credentials and try again."
+}
+
+pub fn generic_error_message() -> str {
+    "Authentication failed. Check your credentials and try again."
+}
+
+priv fn unsafe_endpoint_message() -> str {
+    "Microsoft returned an unexpected response."
+}
+
+pub fn no_key_message() -> str {
+    "No encryption key source is available. Set LH_SECRETS_PASSPHRASE or configure a system keyring backend."
+}
+
+pub fn missing_credentials_message() -> str {
+    "Credentials required. Provide LH_USERNAME/LH_PASSWORD environment variables, use encrypted saved credentials, or run interactively."
+}
+
+priv fn store_error_message() -> str {
+    "Local sign-in data could not be read or written."
+}
+
+pub fn invalid_mfa_env_message() -> str {
+    "Invalid MFA method. Use auto, sms, app, call, push, or choose."
+}
+
+priv fn expired_message(code: u64) -> str {
+    "Your Microsoft password has expired (${code}). Change it in a browser, then sign in again with the new password."
+}
+
+priv fn sso_failure_message(code: Option<u64>) -> str {
+    if code is .Some(c) {
+        if c == 50055 || c == 50144 {
+            return expired_message(c)
+        }
+        return "Authentication failed (${c})."
+    }
+    generic_error()
+}
+
+priv fn failed_config(message: str) -> ConfigResult {
+    .Failed(message)
+}
+
+priv fn new_client(cfg: lh.transport.Config) -> Client {
+    Client {
+        cfg: lh.transport.clone_config(cfg),
+        jar: lh.cookie.new_jar(),
+    }
+}
+
+priv fn response_header(headers: str, want: str) -> str {
+    let lines = headers.split("\n")
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = line[..colon].trim()
+        if std.text.eq_ignore_ascii_case(name, want) {
+            return line[colon + 1..].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn fetch(
+    mut c: Client,
+    method: str,
+    target: lh.url.Url,
+    body: Vec<u8>,
+    extra_headers: str,
+) -> FetchResult needs { lh.native.Native } {
+    let cookie = lh.cookie.header_for(c.jar, target.origin, target.path)
+    let cfg = lh.transport.clone_config(c.cfg)
+    let response = lh.transport.http_send(
+        cfg,
+        method,
+        target.origin.clone(),
+        target.path.clone(),
+        cookie,
+        extra_headers,
+        body,
+        30000,
+        2097152,
+    )
+    match response {
+        .Err(_) => .Transport,
+        .Ok(resp) => {
+            let location = response_header(resp.headers, "location")
+            lh.cookie.store_headers(mut c.jar, target.origin.clone(), resp.headers)
+            let html = std.text.from_utf8_slice(resp.body) ?? ""
+            .Ok(Page {
+                url: target.clone(),
+                status: resp.status,
+                location: location,
+                html: html,
+            })
+        },
+    }
+}
+
+priv fn get_page(mut c: Client, target: lh.url.Url) -> FetchResult needs { lh.native.Native } {
+    let headers = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+    let empty: Vec<u8> = Vec.new()
+    fetch(mut c, "GET", target, empty, headers)
+}
+
+priv fn post_form(mut c: Client, target: lh.url.Url, fields: Vec<lh.html.Field>) -> FetchResult needs { lh.native.Native } {
+    let encoded = lh.html.form_encode(fields)
+    let body = std.bytes.of_str(encoded)
+    let headers = "Content-Type: application/x-www-form-urlencoded\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+    fetch(mut c, "POST", target, body, headers)
+}
+
+priv fn post_json(
+    mut c: Client,
+    target: lh.url.Url,
+    json_text: str,
+    extra_headers: str,
+) -> FetchResult needs { lh.native.Native } {
+    let body = std.bytes.of_str(json_text)
+    fetch(mut c, "POST", target, body, extra_headers)
+}
+
+priv fn is_redirect_status(status: u64) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn config_from_value(page: Page, value: std.json.Value) -> MsConfig {
+    let cfg = MsConfig {
+        ms_url: page.url.clone(),
+        url_post: lh.html.config_str(value, "urlPost"),
+        url_get_credential_type: lh.html.config_str(value, "urlGetCredentialType"),
+        sft: lh.html.config_str(value, "sFT"),
+        sctx: lh.html.config_str(value, "sCtx"),
+        canary: lh.html.config_str(value, "canary"),
+        api_canary: lh.html.config_str(value, "apiCanary"),
+        session_id: lh.html.config_str(value, "sessionId"),
+        correlation_id: lh.html.config_str(value, "correlationId"),
+        pgid: lh.html.config_str(value, "pgid"),
+        sft_name: lh.html.config_str(value, "sFTName"),
+        s_post_username: lh.html.config_str(value, "sPOST_Username"),
+        i19: lh.html.config_str(value, "i19"),
+        f_remote_ngc: lh.html.config_bool(value, "fIsRemoteNGCSupported") ?? true,
+        f_fido: lh.html.config_bool(value, "fIsFidoSupported") ?? true,
+        f_access_pass: lh.html.config_bool(value, "fIsAccessPassSupported") ?? true,
+        f_qr_pin: lh.html.config_bool(value, "fIsQrCodePinSupported") ?? true,
+        begin_url: lh.html.config_str(value, "urlBeginAuth"),
+        end_url: lh.html.config_str(value, "urlEndAuth"),
+    }
+    cfg
+}
+
+priv fn form_field_value(fields: Vec<lh.html.Field>, want: str) -> str {
+    for field in fields {
+        if field.name == want {
+            return field.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn config_from_page(page: Page) -> ConfigResult {
+    let found = lh.html.find_config(page.html)
+    if found is .Some(value) {
+        return .Ok(config_from_value(page, value))
+    }
+    let form = lh.html.find_form(page.html, "", false, true)
+    if form is .Some(fm) {
+        let action = if fm.action.is_empty() { lh.url.full(page.url.clone()) } else { fm.action.clone() }
+        let cfg = MsConfig {
+            ms_url: page.url.clone(),
+            url_post: action,
+            url_get_credential_type: "",
+            sft: form_field_value(fm.fields.clone(), "sFT"),
+            sctx: form_field_value(fm.fields.clone(), "sCtx"),
+            canary: form_field_value(fm.fields.clone(), "canary"),
+            api_canary: form_field_value(fm.fields.clone(), "apiCanary"),
+            session_id: form_field_value(fm.fields.clone(), "sessionId"),
+            correlation_id: form_field_value(fm.fields.clone(), "correlationId"),
+            pgid: form_field_value(fm.fields.clone(), "pgid"),
+            sft_name: form_field_value(fm.fields.clone(), "sFTName"),
+            s_post_username: form_field_value(fm.fields.clone(), "sPOST_Username"),
+            i19: form_field_value(fm.fields, "i19"),
+            f_remote_ngc: true,
+            f_fido: true,
+            f_access_pass: true,
+            f_qr_pin: true,
+            begin_url: "",
+            end_url: "",
+        }
+        return .Ok(cfg)
+    }
+    .Failed("Could not find Microsoft login configuration on the page.")
+}
+
+priv fn hydrate_config(mut c: Client, cfg: MsConfig) -> ConfigResult needs { lh.native.Native } {
+    let updated_cfg = cfg.clone()
+    if !updated_cfg.sft.is_empty() && !updated_cfg.sctx.is_empty() {
+        return .Ok(updated_cfg)
+    }
+    if updated_cfg.url_post.is_empty() {
+        return .Ok(updated_cfg)
+    }
+    let post_url = lh.url.resolve_ms(updated_cfg.ms_url.clone(), updated_cfg.url_post.clone()) ?? return .Failed(unsafe_endpoint_message())
+    let fetched = get_page(mut c, post_url)
+    let page = match fetched {
+        .Transport => return .Unreachable(generic_error()),
+        .Ok(value) => value,
+    }
+    if page.status != 200 {
+        return .Ok(updated_cfg)
+    }
+    let value = lh.html.find_config(page.html) ?? return .Ok(updated_cfg)
+    let hydrated = config_from_value(page, value)
+    if !hydrated.sft.is_empty() {
+        updated_cfg.sft = hydrated.sft.clone()
+    }
+    if !hydrated.sctx.is_empty() {
+        updated_cfg.sctx = hydrated.sctx.clone()
+    }
+    if !hydrated.url_post.is_empty() {
+        updated_cfg.url_post = hydrated.url_post.clone()
+    }
+    if !hydrated.canary.is_empty() {
+        updated_cfg.canary = hydrated.canary.clone()
+    }
+    if !hydrated.api_canary.is_empty() {
+        updated_cfg.api_canary = hydrated.api_canary.clone()
+    }
+    if !hydrated.session_id.is_empty() {
+        updated_cfg.session_id = hydrated.session_id.clone()
+    }
+    if !hydrated.correlation_id.is_empty() {
+        updated_cfg.correlation_id = hydrated.correlation_id.clone()
+    }
+    if !hydrated.pgid.is_empty() {
+        updated_cfg.pgid = hydrated.pgid.clone()
+    }
+    if !hydrated.sft_name.is_empty() {
+        updated_cfg.sft_name = hydrated.sft_name.clone()
+    }
+    if !hydrated.s_post_username.is_empty() {
+        updated_cfg.s_post_username = hydrated.s_post_username.clone()
+    }
+    if !hydrated.url_get_credential_type.is_empty() {
+        updated_cfg.url_get_credential_type = hydrated.url_get_credential_type.clone()
+    }
+    if !hydrated.begin_url.is_empty() {
+        updated_cfg.begin_url = hydrated.begin_url.clone()
+    }
+    if !hydrated.end_url.is_empty() {
+        updated_cfg.end_url = hydrated.end_url.clone()
+    }
+    .Ok(updated_cfg)
+}
+
+priv fn get_ms_config(mut c: Client, ms_url: lh.url.Url) -> ConfigResult needs { lh.native.Native } {
+    let current = ms_url.clone()
+    let page_opt: Option<Page> = .None
+    let hop: u64 = 0
+    while hop < 3 {
+        let fetched = get_page(mut c, current.clone())
+        let page = match fetched {
+            .Transport => return .Unreachable(generic_error()),
+            .Ok(value) => value,
+        }
+        if page.status >= 500 {
+            return .Unreachable(generic_error())
+        }
+        if is_redirect_status(page.status) && !page.location.is_empty() {
+            let next = lh.url.resolve_ms(page.url, page.location) ?? return .Failed(unsafe_endpoint_message())
+            current = next
+            hop += 1
+            continue
+        }
+        page_opt = .Some(page)
+        break
+    }
+    let page = page_opt ?? return .Failed(generic_error())
+    let cfg = match config_from_page(page) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Unreachable(msg),
+    }
+    hydrate_config(mut c, cfg)
+}
+
+priv fn initiate_saml(mut c: Client) -> Option<lh.url.Url> needs { lh.native.Native } {
+    let login_url = lh.url.Url {
+        origin: lh.transport.lighthouse_origin(),
+        path: "/d2l/lp/auth/saml/login",
+    }
+    let fetched = get_page(mut c, login_url.clone())
+    let page = match fetched {
+        .Transport => return .None,
+        .Ok(value) => value,
+    }
+    if page.status >= 500 {
+        return .None
+    }
+    if is_redirect_status(page.status) && !page.location.is_empty() {
+        return lh.url.resolve_ms(login_url, page.location)
+    }
+    if page.status == 200 {
+        if lh.html.meta_refresh_url(page.html) is .Some(raw) {
+            return lh.url.resolve_ms(login_url, raw)
+        }
+        if lh.html.js_location_url(page.html) is .Some(raw) {
+            return lh.url.resolve_ms(login_url, raw)
+        }
+    }
+    .None
+}
+
+priv fn safe_request(
+    mut c: Client,
+    method: str,
+    target: lh.url.Url,
+    body: Vec<u8>,
+    extra_headers: str,
+) -> Option<Page> needs { lh.native.Native } {
+    let result = fetch(mut c, method, target, body, extra_headers)
+    match result {
+        .Ok(page) => .Some(page),
+        .Transport => .None,
+    }
+}
+
+priv fn post_dsso(mut c: Client, config: MsConfig, canary: str) -> bool needs { lh.native.Native } {
+    let target = lh.url.Url {
+        origin: "https://login.microsoftonline.com",
+        path: "/common/instrumentation/dssostatus",
+    }
+    let payload = DssoPayload {
+        resultCode: 2,
+        ssoDelay: 0,
+        log: "Probe image error event fired",
+    }
+    let encoded = std.json.encode(payload)
+    let headers = "Content-Type: application/json; charset=UTF-8\r\nAccept: application/json\r\ncanary: ${canary}\r\nclient-request-id: ${config.correlation_id}\r\nhpgact: 1900\r\nhpgid: 1104\r\nhpgrequestid: ${config.session_id}\r\n"
+    let result = post_json(mut c, target, encoded, headers)
+    match result {
+        .Transport => false,
+        .Ok(_) => true,
+    }
+}
+
+priv fn prepare_username_http(mut c: Client, config: MsConfig, username: str) -> ConfigResult needs { lh.native.Native } {
+    if config.url_get_credential_type.is_empty() {
+        return .Ok(config.clone())
+    }
+    if config.sft.is_empty() || config.sctx.is_empty() {
+        return .Ok(config.clone())
+    }
+    let referer = lh.url.full(config.ms_url.clone())
+    let tenant = tenant_id_from_ms_url(referer.clone())
+    let correlation = config.correlation_id.clone()
+    let session = config.session_id.clone()
+    let me = lh.url.Url { origin: "https://login.live.com", path: "/Me.htm?v=3" }
+    let me_headers = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nReferer: ${referer}\r\n"
+    let me_empty: Vec<u8> = Vec.new()
+    let me_result = get_page(mut c, me)
+    if me_result is .Transport {
+        return .Failed(generic_error())
+    }
+    let probe_path = "/$tenant/winauth/ssoprobe?client-request-id=$correlation"
+    let probe = lh.url.Url { origin: "https://autologon.microsoftazuread-sso.com", path: probe_path }
+    let probe_headers = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nReferer: ${referer}\r\n"
+    let probe_empty: Vec<u8> = Vec.new()
+    let probe_result = fetch(mut c, "GET", probe.clone(), probe_empty, probe_headers)
+    if probe_result is .Transport {
+        return .Failed(generic_error())
+    }
+    let canary = if !config.api_canary.is_empty() { config.api_canary.clone() } else { config.canary.clone() }
+    if !post_dsso(mut c, config.clone(), canary.clone()) {
+        return .Failed(generic_error())
+    }
+    let updated = config.clone()
+    if !config.url_get_credential_type.is_empty() {
+        let gct_url = lh.url.resolve_ms(config.ms_url.clone(), config.url_get_credential_type.clone()) ?? return .Failed(unsafe_endpoint_message())
+        let payload = GctPayload {
+            username: username.clone(),
+            isOtherIdpSupported: true,
+            checkPhones: true,
+            isRemoteNGCSupported: config.f_remote_ngc,
+            isCookieBannerShown: false,
+            isFidoSupported: config.f_fido,
+            originalRequest: config.sctx.clone(),
+            flowToken: config.sft.clone(),
+            country: "IN",
+            forceotclogin: false,
+            isExternalFederationDisallowed: false,
+            isRemoteConnectSupported: false,
+            federationFlags: 0,
+            isSignup: false,
+            isAccessPassSupported: config.f_access_pass,
+            isQrCodePinSupported: config.f_qr_pin,
+        }
+        let encoded = std.json.encode(payload)
+        let headers = "Content-Type: application/json\r\nAccept: application/json\r\ncanary: ${canary}\r\nclient-request-id: ${correlation}\r\nhpgact: 0\r\nhpgid: 0\r\nhpgrequestid: ${session}\r\nReferer: ${referer}\r\n"
+        let fetched = post_json(mut c, gct_url, encoded, headers)
+        let page = match fetched {
+            .Transport => return .Unreachable(generic_error()),
+            .Ok(value) => value,
+        }
+        if page.status >= 500 {
+            return .Unreachable(generic_error())
+        }
+        if page.status == 200 {
+            let maybe_value = std.json.decode_value_bytes(std.bytes.of_str(page.html), 32) ?? .Null
+            if maybe_value.is_object() {
+                let flow = lh.html.config_str(maybe_value, "FlowToken")
+                if !flow.is_empty() {
+                    updated.sft = flow
+                }
+                let api = lh.html.config_str(maybe_value, "apiCanary")
+                if !api.is_empty() {
+                    updated.api_canary = api
+                }
+            }
+        }
+    }
+    let now_ms = lh.native.Native.now_unix() * 1000
+    let second_path = "/$tenant/winauth/ssoprobe?client-request-id=$correlation&_=${now_ms}"
+    let second = lh.url.Url { origin: "https://autologon.microsoftazuread-sso.com", path: second_path }
+    let second_headers = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nReferer: ${referer}\r\n"
+    let second_empty: Vec<u8> = Vec.new()
+    let second_result = fetch(mut c, "GET", second, second_empty, second_headers)
+    if second_result is .Transport {
+        return .Failed(generic_error())
+    }
+    let post_canary = if !updated.api_canary.is_empty() { updated.api_canary.clone() } else { canary.clone() }
+    if !post_dsso(mut c, updated.clone(), post_canary) {
+        return .Failed(generic_error())
+    }
+    .Ok(updated)
+}
+
+priv fn tenant_id_from_ms_url(url: str) -> str {
+    let marker = "login.microsoftonline.com/"
+    let at = std.text.find(url, marker) ?? return "common"
+    let start = at + marker.len()
+    if start >= url.len() {
+        return "common"
+    }
+    let end = std.text.find_from(url, "/", start) ?? url.len()
+    if end <= start {
+        return "common"
+    }
+    let candidate = url[start..end]
+    if candidate.len() == 36 {
+        return candidate.clone()
+    }
+    "common"
+}
+
+priv fn password_fields(config: MsConfig, username: str, password: str) -> Vec<lh.html.Field> {
+    let fields = Vec.new<lh.html.Field>()
+    let i19 = if config.i19.is_empty() { "3120" } else { config.i19.clone() }
+    fields.push(lh.html.Field { name: "i13", value: "0" })
+    fields.push(lh.html.Field { name: "login", value: username.clone() })
+    fields.push(lh.html.Field { name: "loginfmt", value: username.clone() })
+    fields.push(lh.html.Field { name: "type", value: "11" })
+    fields.push(lh.html.Field { name: "LoginOptions", value: "3" })
+    fields.push(lh.html.Field { name: "passwd", value: password.clone() })
+    fields.push(lh.html.Field { name: "ps", value: "2" })
+    fields.push(lh.html.Field { name: "canary", value: config.canary.clone() })
+    fields.push(lh.html.Field { name: "ctx", value: config.sctx.clone() })
+    fields.push(lh.html.Field { name: "flowToken", value: config.sft.clone() })
+    fields.push(lh.html.Field { name: "NewUser", value: "1" })
+    fields.push(lh.html.Field { name: "fspost", value: "0" })
+    fields.push(lh.html.Field { name: "i19", value: i19 })
+    fields.push(lh.html.Field { name: "i21", value: "0" })
+    fields.push(lh.html.Field { name: "CookieDisclosure", value: "0" })
+    fields.push(lh.html.Field { name: "IsFidoSupported", value: "1" })
+    fields.push(lh.html.Field { name: "isSignupPost", value: "0" })
+    if !config.session_id.is_empty() {
+        fields.push(lh.html.Field { name: "hpgrequestid", value: config.session_id.clone() })
+    }
+    fields
+}
+
+priv fn post_password(
+    mut c: Client,
+    config: MsConfig,
+    username: str,
+    password: str,
+) -> Option<Page> needs { lh.native.Native } {
+    if config.url_post.is_empty() {
+        return .None
+    }
+    let login_url = lh.url.resolve_ms(config.ms_url.clone(), config.url_post.clone()) ?? return .None
+    let fields = password_fields(config, username, password)
+    let result = post_form(mut c, login_url.clone(), fields)
+    let page = match result {
+        .Transport => return .None,
+        .Ok(value) => value,
+    }
+    if is_redirect_status(page.status) && !page.location.is_empty() {
+        let next = lh.url.resolve_flow(login_url, page.location) ?? return .Some(page)
+        let fetched = get_page(mut c, next)
+        match fetched {
+            .Transport => return .None,
+            .Ok(value) => return .Some(value),
+        }
+    }
+    .Some(page)
+}
+
+priv fn parse_proofs(html: str) -> Vec<Proof> {
+    let proofs = Vec.new<Proof>()
+    let value = lh.html.find_config(html) ?? return proofs
+    if !value.is_object() {
+        return proofs
+    }
+    let array = value.get_view("arrUserProofs") ?? return proofs
+    if !array.is_array() {
+        return proofs
+    }
+    let count = array.len()
+    let i = 0
+    while i < count {
+        let item_opt = array.at_view(i)
+        if item_opt is .Some(item) {
+            if item.is_object() {
+                let id_opt = item.get_view("authMethodId")
+                if id_opt is .Some(id_value) {
+                    let id_text = id_value.as_str()
+                    if id_text is .Some(id) {
+                        if !id.is_empty() {
+                            let data = if item.get_view("data") is .Some(dv) {
+                                dv.as_str() ?? ""
+                            } else {
+                                ""
+                            }
+                            let is_default = if item.get_view("isDefault") is .Some(bv) {
+                                bv.as_bool() ?? false
+                            } else {
+                                false
+                            }
+                            proofs.push(Proof {
+                                auth_method_id: id.clone(),
+                                data: data.clone(),
+                                is_default: is_default,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    proofs
+}
+
+priv fn proof_label(auth_id: str) -> str {
+    if auth_id == "OneWaySMS" {
+        return "Text code (SMS or WhatsApp)"
+    }
+    if auth_id == "PhoneAppOTP" {
+        return "Microsoft Authenticator code"
+    }
+    if auth_id == "PhoneAppNotification" {
+        return "Microsoft Authenticator approval"
+    }
+    if auth_id == "TwoWayVoiceMobile" {
+        return "Voice call to mobile"
+    }
+    if auth_id == "TwoWayVoiceAlternateMobile" {
+        return "Voice call to alternate mobile"
+    }
+    if auth_id == "TwoWayVoiceOffice" {
+        return "Voice call to office phone"
+    }
+    "Other verification method"
+}
+
+priv fn phone_mask(data: str) -> Option<str> {
+    let digits = ""
+    for c in data.chars() {
+        if c >= '0' && c <= '9' {
+            std.text.push_char(mut digits, c)
+        }
+    }
+    if digits.len() < 4 {
+        return .None
+    }
+    let last = digits[digits.len() - 4..]
+    .Some("***$last")
+}
+
+priv fn format_proof(proof: Proof) -> str {
+    let label = proof_label(proof.auth_method_id.clone())
+    let masked = phone_mask(proof.data.clone())
+    if masked is .Some(m) {
+        return "$label: $m"
+    }
+    label
+}
+
+pub enum PromptResult {
+    Ok(str)
+    Eof
+    Interrupted
+    Failed
+}
+
+priv fn prompt_write(text: str, to_stderr: bool) needs { std.sys.Stdio } {
+    try {
+        if to_stderr {
+            std.sys.Stdio.write_err_bytes(text)?
+        } else {
+            std.sys.Stdio.write_out(text)?
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn read_cooked_line() -> PromptResult needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(4096))
+    let line = try {
+        reader.next_line()?
+    } catch {
+        std.sys.IoError { kind: .UnexpectedEof, .. } => return .Eof,
+        _ => return .Failed,
+    }
+    match line {
+        .Some(value) => .Ok(value.trim().clone()),
+        .None => .Eof,
+    }
+}
+
+priv fn wait_cooked_line(watcher: view std.sys.SignalWatcher) -> PromptResult needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let queue = poll_opt ?? return read_cooked_line()
+    let poll = queue
+    let stdin_ok = try {
+        std.sys.Poll.register(
+            mut poll,
+            0,
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stdin_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        return read_cooked_line()
+    }
+    let sig_fd = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => std.os.BorrowedFd.raw_fd(fd),
+        .None => -1,
+    }
+    if sig_fd >= 0 {
+        try {
+            std.sys.Poll.register(
+                mut poll,
+                sig_fd,
+                std.sys.Token { raw: 2 },
+                std.sys.Interest.of(.Readable),
+            )?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    let outcome: PromptResult = .Failed
+    let done = false
+    let interrupted = false
+    while !done && !interrupted {
+        events.clear()
+        let waited = try {
+            std.sys.Poll.wait(mut poll, mut events, .None)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !waited {
+            outcome = .Failed
+            break
+        }
+        if std.sys.Poller.was_interrupted(poll) {
+            interrupted = true
+            break
+        }
+        let i: u64 = 0
+        while i < events.len() {
+            let event = events[i]
+            if event.token.raw == 2 {
+                interrupted = true
+                break
+            }
+            if event.token.raw == 1 {
+                outcome = read_cooked_line()
+                done = true
+                break
+            }
+            i += 1
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    if done {
+        return outcome
+    }
+    if interrupted {
+        return .Interrupted
+    }
+    .Failed
+}
+
+pub fn prompt_line(prompt: str, to_stderr: bool) -> PromptResult needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(std.sys.Signal.Int)
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open(sigs)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    prompt_write(prompt, to_stderr)
+    match watcher_opt {
+        .None => read_cooked_line(),
+        .Some(watcher) => {
+            let outcome = wait_cooked_line(watcher)
+            std.sys.Signals.close(move watcher) ?? ()
+            outcome
+        },
+    }
+}
+
+priv fn proof_hint(auth_id: str) -> str {
+    if auth_id == "OneWaySMS" {
+        return "Check the SMS text message on your registered phone."
+    }
+    if auth_id == "PhoneAppOTP" {
+        return "Open Microsoft Authenticator and enter the 6-digit code."
+    }
+    if auth_id == "PhoneAppNotification" {
+        return "Approve the sign-in request in Microsoft Authenticator."
+    }
+    if auth_id == "TwoWayVoiceMobile" || auth_id == "TwoWayVoiceAlternateMobile" {
+        return "Answer the phone call and press # to approve the sign-in."
+    }
+    if auth_id == "TwoWayVoiceOffice" {
+        return "Answer the office phone call and press # to approve the sign-in."
+    }
+    "Enter the verification code from the method shown above."
+}
+
+priv fn proof_destination(proof: Proof) -> str {
+    match phone_mask(proof.data.clone()) {
+        .Some(masked) => masked,
+        .None => "your phone",
+    }
+}
+
+priv fn mfa_err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn print_mfa_banner(proofs: Vec<Proof>, selected: Proof) needs { std.sys.Stdio } {
+    mfa_err_line("\n--- Second factor required ---")
+    mfa_err_line("Registered verification methods on your account:")
+    for proof in proofs {
+        let marker = if proof.auth_method_id == selected.auth_method_id { " (selected)" } else { "" }
+        mfa_err_line("  • ${format_proof(proof.clone())}$marker")
+    }
+    let hint = proof_hint(selected.auth_method_id.clone())
+    if is_server_sent(selected.auth_method_id.clone()) {
+        mfa_err_line("\nA verification code was just sent to ${proof_destination(selected.clone())}.")
+        if selected.auth_method_id == "OneWaySMS" {
+            mfa_err_line("Delivery (SMS vs WhatsApp) is chosen by Microsoft; the CLI cannot force a channel.")
+        }
+    }
+    mfa_err_line("\n$hint")
+}
+
+enum ChoiceOutcome {
+    Ok(Proof)
+    Eof
+    Interrupted
+    Failed
+}
+
+priv fn prompt_proof_choice(proofs: Vec<Proof>) -> ChoiceOutcome needs {
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    mfa_err_line("\nChoose a verification method:")
+    let index: u64 = 1
+    for proof in proofs.clone() {
+        let default = if proof.is_default { " (Microsoft default)" } else { "" }
+        mfa_err_line("  ${index}) ${format_proof(proof.clone())}$default")
+        index += 1
+    }
+    loop {
+        match prompt_line("Enter 1–${proofs.len()} [1]: ", true) {
+            .Ok(value) => {
+                let trimmed = value.trim()
+                let selected_text = if trimmed.is_empty() { "1" } else { trimmed }
+                let number = std.num.parse_u64(selected_text) ?? 0
+                if number >= 1 && number <= proofs.len() {
+                    return .Ok(proofs[number - 1].clone())
+                }
+                mfa_err_line("Invalid choice, try again.")
+            },
+            .Eof => return .Eof,
+            .Interrupted => return .Interrupted,
+            .Failed => return .Failed,
+        }
+    }
+}
+
+pub fn cli_method_for_auth_id(auth_id: str) -> str {
+    if auth_id == "OneWaySMS" {
+        return "sms"
+    }
+    if auth_id == "PhoneAppOTP" {
+        return "app"
+    }
+    if auth_id == "PhoneAppNotification" {
+        return "push"
+    }
+    if auth_id == "TwoWayVoiceMobile" || auth_id == "TwoWayVoiceAlternateMobile" ||
+       auth_id == "TwoWayVoiceOffice" {
+        return "call"
+    }
+    ""
+}
+
+pub fn method_infos(proofs: Vec<Proof>) -> Vec<MethodInfo> {
+    let out = Vec.new<MethodInfo>()
+    for proof in proofs {
+        let method = cli_method_for_auth_id(proof.auth_method_id.clone())
+        let method_opt: Option<str> = if method.is_empty() { .None } else { .Some(method) }
+        out.push(MethodInfo {
+            id: proof.auth_method_id.clone(),
+            method: method_opt,
+            display: format_proof(proof),
+            is_default: proof.is_default,
+        })
+    }
+    out
+}
+
+enum ProofSelection {
+    Ok(Proof)
+    Failed(str)
+}
+
+priv fn select_proof(proofs: Vec<Proof>, preference: str) -> ProofSelection {
+    if proofs.is_empty() {
+        return .Failed("No MFA methods are registered on this account.")
+    }
+    if preference == "choose" {
+        if proofs.len() == 1 {
+            for proof in proofs {
+                return .Ok(proof.clone())
+            }
+        }
+        return .Failed("Multiple MFA methods are available; choose one with --mfa-method.")
+    }
+    if preference != "auto" {
+        let wanted = if preference == "sms" {
+            "OneWaySMS"
+        } else if preference == "app" {
+            "PhoneAppOTP"
+        } else if preference == "push" {
+            "PhoneAppNotification"
+        } else if preference == "call" {
+            "TwoWayVoiceMobile"
+        } else {
+            ""
+        }
+        let i = 0
+        while i < proofs.len() {
+            let id = proofs[i].auth_method_id.clone()
+            if preference == "call" {
+                if id == "TwoWayVoiceMobile" || id == "TwoWayVoiceAlternateMobile" ||
+                   id == "TwoWayVoiceOffice" {
+                    return .Ok(proofs[i].clone())
+                }
+            } else if id == wanted {
+                return .Ok(proofs[i].clone())
+            }
+            i += 1
+        }
+        return .Failed("Requested MFA method is not available. Use --mfa-method auto or choose.")
+    }
+    let i = 0
+    while i < proofs.len() {
+        if proofs[i].is_default {
+            return .Ok(proofs[i].clone())
+        }
+        i += 1
+    }
+    if proofs.len() > 0 {
+        return .Ok(proofs[0].clone())
+    }
+    .Failed("No MFA methods are registered on this account.")
+}
+
+priv fn is_codeless(auth_id: str) -> bool {
+    auth_id == "PhoneAppNotification" || auth_id == "TwoWayVoiceMobile" ||
+        auth_id == "TwoWayVoiceAlternateMobile" || auth_id == "TwoWayVoiceOffice"
+}
+
+priv fn is_code_submitting(auth_id: str) -> bool {
+    auth_id == "OneWaySMS" || auth_id == "PhoneAppOTP"
+}
+
+priv fn is_server_sent(auth_id: str) -> bool {
+    auth_id == "OneWaySMS"
+}
+
+enum WalkOutcome {
+    Saml(Page, str)
+    Mfa(Page)
+    PasswordChange(u64)
+    Stop(Page)
+    Failed(str)
+}
+
+struct MfaContext {
+    page_url: lh.url.Url
+    begin_url: str
+    end_url: str
+    process_url: str
+    sft: str
+    sctx: str
+    canary: str
+    sft_name: str
+    login_name: str
+}
+
+priv fn page_config(page: Page) -> Option<std.json.Value> {
+    lh.html.find_config(page.html)
+}
+
+priv fn stop_failure(page: Page) -> str {
+    let config = page_config(page)
+    if page.status >= 500 {
+        return generic_error()
+    }
+    let code = lh.html.error_code(config)
+    sso_failure_message(code)
+}
+
+priv fn classify_action(
+    mut c: Client,
+    page: Page,
+    allow_mfa_terminal: bool,
+    reloads: u64,
+) -> TransitionResult needs { lh.native.Native } {
+    let saml = lh.html.extract_saml_response(page.html)
+    if saml is .Some(value) {
+        return .Terminal(.Saml(page.clone(), value))
+    }
+    let cfg = page_config(page)
+    let expired = lh.html.password_change_code(cfg)
+    if expired is .Some(code) {
+        return .Terminal(.PasswordChange(code))
+    }
+    if lh.html.is_mfa_page(page.html, cfg) {
+        if allow_mfa_terminal {
+            return .Terminal(.Mfa(page.clone()))
+        }
+        return .Terminal(.Mfa(page.clone()))
+    }
+    let config_obj = cfg.clone() ?? .Null
+    let url_post = lh.html.config_str(config_obj, "urlPost")
+    let has_reload = url_post.contains("?") && lh.url.has_query_flag(url_post, "sso_reload", "true")
+    if page.status == 200 && has_reload {
+        if reloads >= 2 {
+            return .Terminal(.Failed(generic_error()))
+        }
+        let target = lh.url.resolve_ms(page.url.clone(), url_post) ?? return .Terminal(.Failed("Microsoft session-pull requested an unsafe re-POST target."))
+        if target.origin != page.url.origin {
+            return .Terminal(.Failed("Microsoft session-pull requested an unsafe re-POST target."))
+        }
+        let fields = lh.html.config_object_fields(page.html, "oPostParams")
+        if fields.is_empty() {
+            return .Terminal(.Failed(generic_error()))
+        }
+        let fetched = post_form(mut c, target, fields)
+        let next = match fetched {
+            .Transport => return .Terminal(.Failed(generic_error())),
+            .Ok(value) => value,
+        }
+        return .Follow(next, reloads + 1)
+    }
+    if is_redirect_status(page.status) && !page.location.is_empty() {
+        let target = lh.url.resolve_flow(page.url.clone(), page.location) ?? return .Terminal(.Failed(unsafe_endpoint_message()))
+        let fetched = get_page(mut c, target)
+        let next = match fetched {
+            .Transport => return .Terminal(.Failed(generic_error())),
+            .Ok(value) => value,
+        }
+        return .Follow(next, reloads)
+    }
+    if lh.html.is_hiddenform_page(page.html) {
+        let form = lh.html.find_form(page.html, "hiddenform", true, false) ?? return .Terminal(.Failed(generic_error()))
+        let target = lh.url.resolve_ms(page.url.clone(), form.action) ?? return .Terminal(.Failed(unsafe_endpoint_message()))
+        let fetched = post_form(mut c, target, form.fields)
+        let next = match fetched {
+            .Transport => return .Terminal(.Failed(generic_error())),
+            .Ok(value) => value,
+        }
+        return .Follow(next, reloads)
+    }
+    if lh.html.kmsi_detected(page.html, cfg, page.status) {
+        let sft_name = if lh.html.config_str(config_obj, "sFTName").is_empty() {
+            "flowToken"
+        } else {
+            lh.html.config_str(config_obj, "sFTName")
+        }
+        let fields = Vec.new<lh.html.Field>()
+        fields.push(lh.html.Field { name: sft_name.clone(), value: lh.html.config_str(config_obj, "sFT") })
+        fields.push(lh.html.Field { name: "ctx", value: lh.html.config_str(config_obj, "sCtx") })
+        fields.push(lh.html.Field { name: "LoginOptions", value: "1" })
+        let canary = lh.html.config_str(config_obj, "canary")
+        if !canary.is_empty() {
+            fields.push(lh.html.Field { name: "canary", value: canary })
+        }
+        let session_or_corr = lh.html.config_str(config_obj, "sessionId")
+        let session = if !session_or_corr.is_empty() { session_or_corr } else { lh.html.config_str(config_obj, "correlationId") }
+        if !session.is_empty() {
+            fields.push(lh.html.Field { name: "hpgrequestid", value: session })
+        }
+        let username = lh.html.config_str(config_obj, "sPOST_Username")
+        if !username.is_empty() {
+            fields.push(lh.html.Field { name: "login", value: username.clone() })
+            fields.push(lh.html.Field { name: "loginfmt", value: username })
+        }
+        let action_raw = lh.html.config_str(config_obj, "urlPost")
+        let target = lh.url.resolve_ms(page.url.clone(), choice_or(action_raw.clone(), lh.url.full(page.url.clone()))) ?? return .Terminal(.Failed(unsafe_endpoint_message()))
+        let outgoing = fields
+        if outgoing[0].value.is_empty() || outgoing[1].value.is_empty() {
+            if lh.html.find_form(page.html, "", false, false) is .Some(fm) {
+                target = lh.url.resolve_ms(page.url.clone(), choice_or(fm.action, lh.url.full(page.url.clone()))) ?? return .Terminal(.Failed(unsafe_endpoint_message()))
+                outgoing = fm.fields
+                if !has_field(outgoing.clone(), "LoginOptions") {
+                    outgoing.push(lh.html.Field { name: "LoginOptions", value: "1" })
+                }
+            }
+        }
+        let fetched = post_form(mut c, target, outgoing)
+        let next = match fetched {
+            .Transport => return .Terminal(.Failed(generic_error())),
+            .Ok(value) => value,
+        }
+        return .Follow(next, reloads)
+    }
+    if page.html.contains("SAMLRequest") && !page.html.contains("SAMLResponse") {
+        let raw = lh.html.find_saml_request_url(page.html) ?? return .Terminal(.Stop(page.clone()))
+        let target = lh.url.resolve_flow(page.url.clone(), raw) ?? return .Terminal(.Failed(unsafe_endpoint_message()))
+        let fetched = get_page(mut c, target)
+        let next = match fetched {
+            .Transport => return .Terminal(.Failed(generic_error())),
+            .Ok(value) => value,
+        }
+        return .Follow(next, reloads)
+    }
+    .Terminal(.Stop(page.clone()))
+}
+
+enum TransitionResult {
+    Follow(Page, u64)
+    Terminal(WalkOutcome)
+}
+
+pub fn walk_to_terminal(mut c: Client, start: Page) -> WalkOutcome needs { lh.native.Native } {
+    let page = start.clone()
+    let hops: u64 = 0
+    let reloads: u64 = 0
+    while hops < 12 {
+        let step = classify_action(mut c, page, true, reloads)
+        match step {
+            .Follow(next, next_reloads) => {
+                page = next
+                reloads = next_reloads
+                hops += 1
+                continue
+            },
+            .Terminal(outcome) => return outcome,
+        }
+    }
+    .Failed(generic_error())
+}
+
+priv fn mfa_context(page: Page, config: MsConfig) -> MfaContext {
+    MfaContext {
+        page_url: page.url.clone(),
+        begin_url: config.begin_url.clone(),
+        end_url: config.end_url.clone(),
+        process_url: config.url_post.clone(),
+        sft: config.sft.clone(),
+        sctx: config.sctx.clone(),
+        canary: config.canary.clone(),
+        sft_name: config.sft_name.clone(),
+        login_name: config.s_post_username.clone(),
+    }
+}
+
+priv fn poll_interval_for(html: str, auth_id: str) -> u64 {
+    let fields = lh.html.config_object_fields(html, "oPerAuthPollingInterval")
+    for field in fields {
+        if field.name == auth_id {
+            let seconds = std.num.parse_f64(field.value) ?? 2.0
+            if seconds <= 0.0 {
+                return 500
+            }
+            if seconds > 30.0 {
+                return 30000
+            }
+            let ms = seconds * 1000.0
+            let rounded = ms.to_u64()
+            if rounded < 500 {
+                return 500
+            }
+            return rounded
+        }
+    }
+    2000
+}
+
+priv fn parse_end_data(text: str) -> Option<EndData> {
+    let value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(text), 32)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !value.is_object() {
+        return .None
+    }
+    let success = j_bool(value, "Success")
+    let retry = j_bool(value, "Retry")
+    let flow = j_str(value, "FlowToken")
+    let ctx = j_str(value, "Ctx")
+    .Some(EndData { success: success, retry: retry, flow: flow, ctx: ctx })
+}
+
+struct EndData {
+    success: bool
+    retry: bool
+    flow: str
+    ctx: str
+}
+
+priv fn j_bool(value: std.json.Value, key: str) -> bool {
+    let v = value.get_view(key) ?? return false
+    v.as_bool() ?? false
+}
+
+priv fn j_str(value: std.json.Value, key: str) -> str {
+    let v = value.get_view(key) ?? return ""
+    let s = v.as_str() ?? return ""
+    s.clone()
+}
+
+priv fn make_begin_payload(auth_id: str, sctx: str, sft: str) -> str {
+    let payload = BeginPayload {
+        AuthMethodId: auth_id.clone(),
+        Method: "BeginAuth",
+        ctx: sctx.clone(),
+        flowToken: sft.clone(),
+    }
+    std.json.encode(payload)
+}
+
+priv fn make_end_payload(
+    auth_id: str,
+    end_ctx: str,
+    end_flow: str,
+    session_id: str,
+    code: str,
+) -> str {
+    let base = "{\"AuthMethodId\":${std.json.encode(auth_id)},\"Method\":\"EndAuth\",\"ctx\":${std.json.encode(end_ctx)},\"flowToken\":${std.json.encode(end_flow)},\"SessionId\":${std.json.encode(session_id)}"
+    if is_code_submitting(auth_id) && !code.is_empty() {
+        return "$base,\"AdditionalAuthData\":${std.json.encode(code)}}"
+    }
+    "$base}"
+}
+
+priv fn encode_pending(doc: PendingDoc) -> str {
+    std.json.encode(doc)
+}
+
+priv fn capture_cookies(jar: lh.cookie.Jar) -> Vec<SavedCookie> {
+    let out = Vec.new<SavedCookie>()
+    for entry in jar.entries {
+        out.push(SavedCookie {
+            name: entry.name.clone(),
+            value: entry.value.clone(),
+            domain: entry.domain.clone(),
+            host_only: entry.host_only,
+            path: entry.path.clone(),
+        })
+    }
+    out
+}
+
+priv fn restore_cookies(mut jar: lh.cookie.Jar, cookies: Vec<SavedCookie>) {
+    lh.cookie.clear(mut jar)
+    for cookie in cookies {
+        jar.entries.push(lh.cookie.Entry {
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            domain: cookie.domain.clone(),
+            host_only: cookie.host_only,
+            path: cookie.path.clone(),
+        })
+    }
+}
+
+priv fn save_pending_doc(doc: PendingDoc) -> bool needs { lh.native.Native, std.sys.Env, std.sys.Fs } {
+    let origin = lh.transport.lighthouse_origin()
+    let encoded = encode_pending(doc)
+    let result = lh.store.seal_pending(origin, encoded)
+    result is .Ok
+}
+
+priv fn clear_pending_safe() needs { std.sys.Env, std.sys.Fs } {
+    lh.store.clear_pending()
+}
+
+priv fn pending_doc(config: MsConfig, page: Page, method: str, proof: Proof, begin_session: str, begin_flow: str, begin_ctx: str, jar: lh.cookie.Jar) -> PendingDoc {
+    let end_url = lh.url.resolve_ms(page.url.clone(), choice_or(config.end_url.clone(), "/common/SAS/EndAuth")) ?? lh.url.Url { origin: page.url.origin.clone(), path: "/common/SAS/EndAuth" }
+    let process_url = lh.url.resolve_ms(page.url.clone(), choice_or(config.url_post.clone(), "/common/SAS/ProcessAuth")) ?? lh.url.Url { origin: page.url.origin.clone(), path: "/common/SAS/ProcessAuth" }
+    PendingDoc {
+        mfa_method: method.clone(),
+        auth_method_id: proof.auth_method_id.clone(),
+        page_url: lh.url.full(page.url.clone()),
+        end_url: lh.url.full(end_url),
+        process_url: lh.url.full(process_url),
+        sft: config.sft.clone(),
+        sctx: config.sctx.clone(),
+        canary: config.canary.clone(),
+        sft_name: config.sft_name.clone(),
+        login_name: config.s_post_username.clone(),
+        begin_session: begin_session.clone(),
+        begin_flow: begin_flow.clone(),
+        begin_ctx: begin_ctx.clone(),
+        end_auth_flow: "",
+        end_auth_ctx: "",
+        poll_ms: poll_interval_for(page.html.clone(), proof.auth_method_id.clone()),
+        cookies: capture_cookies(jar),
+    }
+}
+
+priv fn choice_or(value: str, fallback: str) -> str {
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+struct MfaResult {
+    outcome: MfaFlowOutcome
+}
+
+enum MfaFlowOutcome {
+    Page(Page)
+    Deferred { message: str, recovery: str }
+    Interrupted
+    Failed(str)
+}
+
+priv fn handle_legacy_mfa(
+    mut c: Client,
+    mfa_page: Page,
+    original: MsConfig,
+    totp_code: Option<str>,
+    totp_stdin: bool,
+    mfa_method: str,
+) -> MfaFlowOutcome needs { lh.native.Native, std.sys.Stdio } {
+    if totp_code is .Some(_) && mfa_method != "app" {
+        return .Failed("A pre-provided --totp code cannot be used with a legacy MFA form.")
+    }
+    let code = if totp_stdin {
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        let line = try { reader.next_line()? } catch { _ => .None } ?? ""
+        line.trim().clone()
+    } else if totp_code is .Some(value) {
+        value.trim().clone()
+    } else {
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        let line = try { reader.next_line()? } catch { _ => .None } ?? ""
+        line.trim().clone()
+    }
+    if code.is_empty() {
+        return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+    }
+    let form = lh.html.find_form(mfa_page.html, "", false, true) ?? return .Failed(generic_error())
+    let target = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(form.action, lh.url.full(mfa_page.url.clone()))) ?? return .Failed(unsafe_endpoint_message())
+    let fields = Vec.new<lh.html.Field>()
+    fields.push(lh.html.Field { name: "otc", value: code.clone() })
+    for field in form.fields {
+        if field.name != "otc" {
+            fields.push(lh.html.Field { name: field.name.clone(), value: field.value.clone() })
+        }
+    }
+    let cfg_value = lh.html.find_config(mfa_page.html) ?? .Null
+    let cfg = config_from_value(mfa_page.clone(), cfg_value)
+    if !cfg.sft.is_empty() && !has_field(fields.clone(), "sFT") {
+        fields.push(lh.html.Field { name: "sFT", value: cfg.sft.clone() })
+    }
+    if !cfg.sctx.is_empty() && !has_field(fields.clone(), "sCtx") {
+        fields.push(lh.html.Field { name: "sCtx", value: cfg.sctx.clone() })
+    }
+    if !cfg.canary.is_empty() && !has_field(fields.clone(), "canary") {
+        fields.push(lh.html.Field { name: "canary", value: cfg.canary.clone() })
+    }
+    if !cfg.api_canary.is_empty() && !has_field(fields.clone(), "apiCanary") {
+        fields.push(lh.html.Field { name: "apiCanary", value: cfg.api_canary.clone() })
+    }
+    if !cfg.session_id.is_empty() && !has_field(fields.clone(), "hpgrequestid") {
+        fields.push(lh.html.Field { name: "hpgrequestid", value: cfg.session_id.clone() })
+    }
+    if !original.sft.is_empty() && !has_field(fields.clone(), "sFT") {
+        fields.push(lh.html.Field { name: "sFT", value: original.sft.clone() })
+    }
+    if !original.sctx.is_empty() && !has_field(fields.clone(), "sCtx") {
+        fields.push(lh.html.Field { name: "sCtx", value: original.sctx.clone() })
+    }
+    let fetched = post_form(mut c, target.clone(), fields)
+    let page = match fetched {
+        .Transport => return .Failed(generic_error()),
+        .Ok(value) => value,
+    }
+    let cfg_after = page_config(page)
+    if lh.html.is_mfa_page(page.html, cfg_after) && lh.html.password_change_code(cfg_after) is .None {
+        return .Failed("2FA verification failed. Request a new code and try again.")
+    }
+    match walk_to_terminal(mut c, page) {
+        .Saml(saml_page, _) => .Page(saml_page),
+        .Mfa(_) => .Failed("2FA verification failed. Request a new code and try again."),
+        .PasswordChange(code) => .Failed(expired_message(code)),
+        .Stop(stop_page) => .Failed(stop_failure(stop_page)),
+        .Failed(msg) => .Failed(msg),
+    }
+}
+
+priv fn has_field(fields: Vec<lh.html.Field>, want: str) -> bool {
+    for field in fields {
+        if field.name == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_mfa(
+    mut c: Client,
+    mfa_page: Page,
+    original: MsConfig,
+    method: str,
+    totp_code: Option<str>,
+    totp_stdin: bool,
+    defer: bool,
+) -> MfaFlowOutcome needs {
+    lh.native.Native,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    let proofs = parse_proofs(mfa_page.html)
+    if proofs.is_empty() {
+        return handle_legacy_mfa(mut c, mfa_page, original, totp_code, totp_stdin, method)
+    }
+    let tty = lh.native.Native.isatty(0) != 0
+    let selected = if method == "choose" && proofs.len() > 1 && tty {
+        match prompt_proof_choice(proofs.clone()) {
+            .Ok(value) => value,
+            .Interrupted => return .Interrupted,
+            .Eof => return .Failed(generic_error()),
+            .Failed => return .Failed(generic_error()),
+        }
+    } else {
+        match select_proof(proofs.clone(), method) {
+            .Ok(value) => value,
+            .Failed(msg) => return .Failed(msg),
+        }
+    };
+    let auth_id = selected.auth_method_id.clone()
+    let is_otp = auth_id == "PhoneAppOTP"
+    let codeless = is_codeless(auth_id.clone())
+    if totp_code is .Some(_) && !is_otp {
+        return .Failed("A pre-provided --totp code is valid only for PhoneAppOTP.")
+    }
+    if totp_stdin && codeless {
+        return .Failed("--mfa-method is codeless; do not use --totp.")
+    }
+    let mfa_config = match lh.html.find_config(mfa_page.html) {
+        .Some(value) => config_from_value(mfa_page.clone(), value),
+        .None => original.clone(),
+    };
+    let begin_raw = choice_or(mfa_config.begin_url.clone(), "/common/SAS/BeginAuth")
+    let begin_url = lh.url.resolve_ms(mfa_page.url.clone(), begin_raw) ?? return .Failed(unsafe_endpoint_message())
+    let begin_json = make_begin_payload(auth_id.clone(), mfa_config.sctx.clone(), mfa_config.sft.clone())
+    let begin_headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+    let begin_resp = post_json(mut c, begin_url, begin_json, begin_headers)
+    let begin_page = match begin_resp {
+        .Transport => return .Failed(generic_error()),
+        .Ok(value) => value,
+    }
+    if begin_page.status >= 500 {
+        return .Failed(generic_error())
+    }
+    let begin_value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(begin_page.html), 32)?
+    } catch {
+        std.json.Bad { .. } => return .Failed(generic_error()),
+    }
+    if !begin_value.is_object() {
+        return .Failed(generic_error())
+    }
+    if !j_bool(begin_value, "Success") {
+        return .Failed("MFA setup failed. Try a different --mfa-method.")
+    }
+    let begin_session = j_str(begin_value, "SessionId")
+    let begin_flow = j_str(begin_value, "FlowToken")
+    let begin_ctx = j_str(begin_value, "Ctx")
+    if tty {
+        print_mfa_banner(proofs.clone(), selected.clone())
+    }
+    if defer {
+        let doc = pending_doc(
+            mfa_config.clone(),
+            mfa_page.clone(),
+            method.clone(),
+            selected.clone(),
+            begin_session.clone(),
+            if begin_flow.is_empty() { mfa_config.sft.clone() } else { begin_flow.clone() },
+            if begin_ctx.is_empty() { mfa_config.sctx.clone() } else { begin_ctx.clone() },
+            c.jar,
+        )
+        if !save_pending_doc(doc) {
+            return .Failed(store_error_message())
+        }
+        if auth_id == "PhoneAppNotification" {
+            return .Deferred { message: "Authenticator approval requested.", recovery: "lh auth verify ok" }
+        }
+        if codeless {
+            return .Deferred { message: "Voice approval call started.", recovery: "lh auth verify ok" }
+        }
+        if auth_id == "PhoneAppOTP" {
+            return .Deferred { message: "Authenticator code required.", recovery: "lh auth verify <current-app-code>" }
+        }
+        return .Deferred { message: "Verification code sent.", recovery: "lh auth verify <code>" }
+    }
+    let code = if codeless {
+        ""
+    } else if totp_stdin {
+        let entered = if tty {
+            match prompt_line("Enter verification code: ", true) {
+                .Ok(value) => value.trim().clone(),
+                .Interrupted => return .Interrupted,
+                .Eof => "",
+                .Failed => "",
+            }
+        } else {
+            let reader = std.io.StdinLineReader.new(std.io.Options.default())
+            let line = try { reader.next_line()? } catch { _ => .None } ?? ""
+            line.trim().clone()
+        };
+        if entered.is_empty() {
+            return .Failed("2FA code required after verification was sent.")
+        }
+        entered
+    } else if is_otp {
+        if totp_code is .Some(value) {
+            let trimmed = value.trim().clone()
+            if trimmed.is_empty() {
+                return .Failed("2FA code cannot be empty.")
+            }
+            trimmed
+        } else if tty {
+            let entered = match prompt_line("Enter verification code: ", true) {
+                .Ok(value) => value.trim().clone(),
+                .Interrupted => return .Interrupted,
+                .Eof => "",
+                .Failed => "",
+            }
+            if entered.is_empty() {
+                return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+            }
+            entered
+        } else {
+            return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+        }
+    } else if is_server_sent(auth_id.clone()) {
+        if totp_code is .Some(value) {
+            let trimmed = value.trim().clone()
+            if trimmed.is_empty() {
+                return .Failed("2FA code cannot be empty.")
+            }
+            trimmed
+        } else if tty {
+            mfa_err_line("A verification code was just sent. Enter the code from this message (not an older one):")
+            let entered = match prompt_line("Enter verification code: ", true) {
+                .Ok(value) => value.trim().clone(),
+                .Interrupted => return .Interrupted,
+                .Eof => "",
+                .Failed => "",
+            }
+            if entered.is_empty() {
+                return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+            }
+            entered
+        } else {
+            return .Failed("2FA code is required. Provide a code when prompted or use auth verify.")
+        }
+    } else {
+        ""
+    };
+    let ctx = MfaContext {
+        page_url: mfa_page.url.clone(),
+        begin_url: mfa_config.begin_url.clone(),
+        end_url: mfa_config.end_url.clone(),
+        process_url: mfa_config.url_post.clone(),
+        sft: mfa_config.sft.clone(),
+        sctx: mfa_config.sctx.clone(),
+        canary: mfa_config.canary.clone(),
+        sft_name: mfa_config.sft_name.clone(),
+        login_name: mfa_config.s_post_username.clone(),
+    };
+    let argv = EndArgs {
+        auth_method_id: auth_id.clone(),
+        end_url: ctx.end_url.clone(),
+        process_url: ctx.process_url.clone(),
+        sft: ctx.sft.clone(),
+        sctx: ctx.sctx.clone(),
+        canary: ctx.canary.clone(),
+        sft_name: ctx.sft_name.clone(),
+        login_name: ctx.login_name.clone(),
+        session_id: begin_session,
+        begin_flow: begin_flow,
+        begin_ctx: begin_ctx,
+        code: code,
+        poll_ms: poll_interval_for(mfa_page.html, auth_id.clone()),
+        skip_end_auth: false,
+    }
+    run_after_begin(mut c, mfa_page.clone(), argv, .None)
+}
+
+struct EndArgs {
+    auth_method_id: str
+    end_url: str
+    process_url: str
+    sft: str
+    sctx: str
+    canary: str
+    sft_name: str
+    login_name: str
+    session_id: str
+    begin_flow: str
+    begin_ctx: str
+    code: str
+    poll_ms: u64
+    skip_end_auth: bool
+}
+
+priv fn run_after_begin(
+    mut c: Client,
+    base_page: Page,
+    args: EndArgs,
+    pending_for_update: Option<PendingDoc>,
+) -> MfaFlowOutcome needs { lh.native.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let end_raw = choice_or(args.end_url.clone(), "/common/SAS/EndAuth")
+    let end_url = lh.url.resolve_ms(base_page.url.clone(), end_raw) ?? return .Failed(unsafe_endpoint_message())
+    let process_raw = choice_or(args.process_url.clone(), "/common/SAS/ProcessAuth")
+    let process_url = lh.url.resolve_ms(base_page.url.clone(), process_raw) ?? return .Failed(unsafe_endpoint_message())
+    let end_flow = if args.begin_flow.is_empty() { args.sft.clone() } else { args.begin_flow.clone() }
+    let end_ctx = if args.begin_ctx.is_empty() { args.sctx.clone() } else { args.begin_ctx.clone() }
+    let pending_doc_opt = pending_for_update.clone()
+    let success_end = args.skip_end_auth
+    let poll: u64 = 0
+    while poll < 30 && !args.skip_end_auth {
+        let payload = make_end_payload(
+            args.auth_method_id.clone(),
+            end_ctx.clone(),
+            end_flow.clone(),
+            args.session_id.clone(),
+            args.code.clone(),
+        )
+        let headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+        let fetched = post_json(mut c, end_url.clone(), payload, headers)
+        let page = match fetched {
+            .Transport => {
+                if pending_doc_opt is .Some(_) {
+                    clear_pending_safe()
+                }
+                return .Failed(generic_error())
+            },
+            .Ok(value) => value,
+        }
+        if page.status >= 500 {
+            if pending_doc_opt is .Some(_) {
+                clear_pending_safe()
+            }
+            return .Failed(generic_error())
+        }
+        let data = parse_end_data(page.html) ?? {
+            if pending_doc_opt is .Some(_) {
+                clear_pending_safe()
+            }
+            return .Failed(generic_error())
+        }
+        if data.success {
+            if !data.flow.is_empty() {
+                end_flow = data.flow.clone()
+            }
+            if !data.ctx.is_empty() {
+                end_ctx = data.ctx.clone()
+            }
+            if pending_doc_opt is .Some(_) {
+                let previous = pending_doc_opt.clone()
+                match move previous {
+                    .Some(doc) => {
+                        let updated_doc = doc.clone()
+                        updated_doc.end_auth_flow = end_flow.clone()
+                        updated_doc.end_auth_ctx = end_ctx.clone()
+                        updated_doc.cookies = capture_cookies(c.jar)
+                        let _ = save_pending_doc(updated_doc.clone())
+                        pending_doc_opt = .Some(updated_doc)
+                    },
+                    .None => (),
+                }
+            }
+            success_end = true
+            break
+        }
+        if data.retry {
+            if !data.flow.is_empty() {
+                end_flow = data.flow.clone()
+            }
+            if !data.ctx.is_empty() {
+                end_ctx = data.ctx.clone()
+            }
+            if poll + 1 < 30 {
+                std.time.sleep(std.time.millis(args.poll_ms.to_i64()))
+            }
+            poll += 1
+            continue
+        }
+        if pending_doc_opt is .Some(_) {
+            clear_pending_safe()
+        }
+        return .Failed("2FA verification failed. Request a new code and try again.")
+    }
+    if !success_end {
+        if pending_doc_opt is .Some(_) {
+            clear_pending_safe()
+        }
+        return .Failed("2FA verification timed out waiting for approval.")
+    }
+    let fields = Vec.new<lh.html.Field>()
+    let sft_key = choice_or(args.sft_name.clone(), "flowToken")
+    fields.push(lh.html.Field { name: sft_key, value: end_flow.clone() })
+    fields.push(lh.html.Field { name: "request", value: end_ctx.clone() })
+    if !args.login_name.is_empty() {
+        fields.push(lh.html.Field { name: "login", value: args.login_name.clone() })
+    }
+    if !args.canary.is_empty() {
+        fields.push(lh.html.Field { name: "canary", value: args.canary.clone() })
+    }
+    let fetched = post_form(mut c, process_url, fields)
+    let process_page = match fetched {
+        .Transport => return .Failed(generic_error()),
+        .Ok(value) => value,
+    }
+    let cfg_after = page_config(process_page)
+    if lh.html.password_change_code(cfg_after) is .Some(code) {
+        if pending_doc_opt is .Some(_) {
+            clear_pending_safe()
+        }
+        return .Failed(expired_message(code))
+    }
+    if lh.html.is_mfa_page(process_page.html, cfg_after) {
+        return .Failed("2FA verification failed. Request a new code and try again.")
+    }
+    match walk_to_terminal(mut c, process_page) {
+        .Saml(page, _) => .Page(page),
+        .Mfa(_) => .Failed("2FA verification failed. Request a new code and try again."),
+        .PasswordChange(code) => {
+            if pending_doc_opt is .Some(_) {
+                clear_pending_safe()
+            }
+            .Failed(expired_message(code))
+        },
+        .Stop(stop_page) => .Failed(stop_failure(stop_page)),
+        .Failed(msg) => .Failed(msg),
+    }
+}
+
+enum AcsResult {
+    Ok(Page)
+    Failed(str)
+    Unreachable(str)
+}
+
+enum CookieResult {
+    Ok(lh.store.CookieSet)
+    Failed(str)
+    Unreachable(str)
+}
+
+priv fn post_saml_and_home(mut c: Client, saml_page: Page) -> CookieResult needs { lh.native.Native } {
+    let saml = lh.html.extract_saml_response(saml_page.html) ?? return .Failed(generic_error())
+    let form = lh.html.find_form(saml_page.html, "", false, false)
+    let acs_base = lh.url.Url {
+        origin: lh.transport.lighthouse_origin(),
+        path: "/d2l/lp/auth/saml/consume",
+    }
+    let acs_url = acs_base.clone()
+    let fields = Vec.new<lh.html.Field>()
+    if form is .Some(fm) {
+        let resolved = lh.url.resolve_d2l(acs_base.clone(), choice_or(fm.action, lh.url.full(acs_base.clone()))) ?? return .Failed(unsafe_endpoint_message())
+        acs_url = resolved
+        let has_saml = false
+        for field in fm.fields {
+            if field.name == "SAMLResponse" {
+                has_saml = true
+                fields.push(lh.html.Field { name: "SAMLResponse", value: saml.clone() })
+            } else {
+                fields.push(lh.html.Field { name: field.name.clone(), value: field.value.clone() })
+            }
+        }
+        if !has_saml {
+            fields.push(lh.html.Field { name: "SAMLResponse", value: saml.clone() })
+        }
+    } else {
+        fields.push(lh.html.Field { name: "SAMLResponse", value: saml.clone() })
+    }
+    let response = post_with_d2l_redirects(mut c, acs_url.clone(), fields.clone())
+    let page = match response {
+        .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Unreachable(msg),
+        .Ok(value) => value,
+    };
+    if page.status >= 500 {
+        return .Unreachable(generic_error())
+    }
+    if lh.cookie.d2l_cookies(c.jar) is .Some(cookies) {
+        return .Ok(cookies)
+    }
+    let home_url = lh.url.Url { origin: lh.transport.lighthouse_origin(), path: "/d2l/home" }
+    let fetched_home = get_page(mut c, home_url.clone())
+    let home = match fetched_home {
+        .Transport => return .Unreachable(generic_error()),
+        .Ok(value) => value,
+    }
+    let hops: u64 = 0
+    while is_redirect_status(home.status) && !home.location.is_empty() {
+        if hops >= 8 {
+            return .Failed("D2L home redirect limit exceeded.")
+        }
+        let next = lh.url.resolve_d2l(home.url.clone(), home.location.clone()) ?? return .Failed(unsafe_endpoint_message())
+        let fetched = get_page(mut c, next)
+        home = match fetched {
+            .Transport => return .Unreachable(generic_error()),
+            .Ok(value) => value,
+        }
+        hops += 1
+    }
+    if home.status < 400 && lh.cookie.d2l_cookies(c.jar) is .Some(cookies) {
+        return .Ok(cookies)
+    }
+    if home.status >= 500 {
+        return .Unreachable(generic_error())
+    }
+    .Failed(generic_error())
+}
+
+priv fn post_with_d2l_redirects(
+    mut c: Client,
+    start: lh.url.Url,
+    fields: Vec<lh.html.Field>,
+) -> AcsResult needs { lh.native.Native } {
+    let current = start.clone()
+    let post_mode = true
+    let hops: u64 = 0
+    while hops < 8 {
+        let fetched = if post_mode {
+            post_form(mut c, current.clone(), fields.clone())
+        } else {
+            get_page(mut c, current.clone())
+        }
+        let page = match fetched {
+            .Transport => return .Unreachable(generic_error()),
+            .Ok(value) => value,
+        }
+        if !is_redirect_status(page.status) || page.location.is_empty() {
+            return .Ok(page)
+        }
+        let next = lh.url.resolve_d2l(page.url.clone(), page.location.clone()) ?? return .Failed(unsafe_endpoint_message())
+        if lh.cookie.d2l_cookies(c.jar) is .Some(_) {
+            return .Ok(page)
+        }
+        if (page.status == 307 || page.status == 308) && post_mode {
+            current = next
+        } else {
+            current = next
+            post_mode = false
+        }
+        hops += 1
+    }
+    .Failed("D2L ACS redirect limit exceeded.")
+}
+
+pub fn login(
+    cfg: lh.transport.Config,
+    username: str,
+    password: str,
+    mfa_method: str,
+    totp_code: Option<str>,
+    totp_stdin: bool,
+    defer: bool,
+    human_progress: bool,
+) -> LoginOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+} {
+    // Resume a matching pending challenge before starting a fresh login.
+    if totp_code is .Some(code) && !totp_stdin && mfa_method != "auto" && mfa_method != "choose" {
+        let origin = lh.transport.lighthouse_origin()
+        if lh.store.pending_exists() {
+            let raw_result = lh.store.read_pending(origin)
+            if raw_result is .Ok(raw) {
+                let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms.")
+                if cli_method_for_auth_id(doc.auth_method_id.clone()) == mfa_method {
+                    let c = new_client(lh.transport.clone_config(cfg))
+                    restore_cookies(mut c.jar, doc.cookies.clone())
+                    let outcome = complete_pending(mut c, doc, code)
+                    return match outcome {
+                        .Success(cookies) => .Success(cookies),
+                        .Failed(msg) => .Failed(msg),
+                    }
+                }
+            }
+        }
+    }
+    clear_pending_safe()
+    let c = new_client(cfg)
+    let ms_url = initiate_saml(mut c) ?? return .Failed("Failed to redirect to Microsoft SSO.")
+    let config = match get_ms_config(mut c, ms_url) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Failed(msg),
+    };
+    if !config.url_get_credential_type.is_empty() {
+        config = match prepare_username_http(mut c, config, username.clone()) {
+            .Ok(value) => value,
+            .Failed(msg) => return .Failed(msg),
+            .Unreachable(msg) => return .Failed(msg),
+        }
+    }
+    let page_after_password = post_password(mut c, config.clone(), username.clone(), password.clone()) ?? return .Failed(generic_error())
+    let walk = walk_to_terminal(mut c, page_after_password)
+    let saml_page = match walk {
+        .Saml(page, _) => page,
+        .Mfa(mfa_page) => {
+            if human_progress {
+                prompt_write("Password accepted. Completing second factor...\n", false)
+            }
+            match handle_mfa(mut c, mfa_page, config.clone(), mfa_method, totp_code, totp_stdin, defer) {
+                .Page(page) => page,
+                .Deferred { message, recovery } => return .Deferred { message: message, recovery: recovery },
+                .Interrupted => return .Interrupted,
+                .Failed(msg) => return .Failed(msg),
+            }
+        },
+        .PasswordChange(code) => return .Failed(expired_message(code)),
+        .Stop(stop_page) => return .Failed(stop_failure(stop_page)),
+        .Failed(msg) => return .Failed(msg),
+    };
+    let cookies = match post_saml_and_home(mut c, saml_page) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Failed(msg),
+    }
+    clear_pending_safe()
+    .Success(cookies)
+}
+
+enum PendingOutcome {
+    Success(lh.store.CookieSet)
+    Failed(str)
+}
+
+priv fn complete_pending(mut c: Client, doc: PendingDoc, code: str) -> PendingOutcome needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let page_url = lh.url.parse_absolute(doc.page_url.clone()) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms.")
+    let end_url = lh.url.parse_absolute(doc.end_url.clone()) ?? return .Failed(generic_error())
+    let process_url = lh.url.parse_absolute(doc.process_url.clone()) ?? return .Failed(generic_error())
+    let skip_end = !doc.end_auth_flow.is_empty() && !doc.end_auth_ctx.is_empty()
+    let begin_flow = if skip_end {
+        doc.end_auth_flow.clone()
+    } else if doc.begin_flow.is_empty() {
+        doc.sft.clone()
+    } else {
+        doc.begin_flow.clone()
+    };
+    let begin_ctx = if skip_end {
+        doc.end_auth_ctx.clone()
+    } else if doc.begin_ctx.is_empty() {
+        doc.sctx.clone()
+    } else {
+        doc.begin_ctx.clone()
+    };
+    let args = EndArgs {
+        auth_method_id: doc.auth_method_id.clone(),
+        end_url: lh.url.full(end_url),
+        process_url: lh.url.full(process_url),
+        sft: doc.sft.clone(),
+        sctx: doc.sctx.clone(),
+        canary: doc.canary.clone(),
+        sft_name: doc.sft_name.clone(),
+        login_name: doc.login_name.clone(),
+        session_id: doc.begin_session.clone(),
+        begin_flow: begin_flow,
+        begin_ctx: begin_ctx,
+        code: code.clone(),
+        poll_ms: doc.poll_ms,
+        skip_end_auth: skip_end,
+    };
+    let base_page = Page {
+        url: page_url,
+        status: 0,
+        location: "",
+        html: "",
+    };
+    match run_after_begin(mut c, base_page, args, .Some(doc.clone())) {
+        .Page(page) => {
+            let cookies = match post_saml_and_home(mut c, page) {
+                .Ok(value) => value,
+                .Failed(msg) => return .Failed(msg),
+                .Unreachable(msg) => return .Failed(msg),
+            }
+            clear_pending_safe()
+            .Success(cookies)
+        },
+        .Failed(msg) => .Failed(msg),
+        .Deferred { message, recovery } => {
+            let _ = message
+            let _ = recovery
+            .Failed(generic_error())
+        },
+        .Interrupted => .Failed(generic_error()),
+    }
+}
+
+pub fn verify_pending(cfg: lh.transport.Config, code: str) -> VerifyOutcome needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let raw_result = lh.store.read_pending(origin)
+    let raw = match raw_result {
+        .Ok(value) => value,
+        .Missing => return .Failed("No pending MFA session. Run: lh auth login --mfa-method sms"),
+        .Locked => return .Failed(no_key_message()),
+        .Corrupt => return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms"),
+        .Unsafe => return .Failed(store_error_message()),
+    }
+    let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms")
+    let c = new_client(cfg)
+    restore_cookies(mut c.jar, doc.cookies.clone())
+    match complete_pending(mut c, doc, code) {
+        .Success(cookies) => .Success(cookies),
+        .Failed(msg) => .Failed(msg),
+    }
+}
+
+pub fn probe_methods(
+    cfg: lh.transport.Config,
+    username: str,
+    password: str,
+) -> ProbeOutcome needs { lh.native.Native } {
+    let c = new_client(cfg)
+    let ms_url = initiate_saml(mut c) ?? return .Failed("Failed to redirect to Microsoft SSO.")
+    let config = match get_ms_config(mut c, ms_url) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Failed(msg),
+    };
+    if !config.url_get_credential_type.is_empty() {
+        config = match prepare_username_http(mut c, config, username.clone()) {
+            .Ok(value) => value,
+            .Failed(msg) => return .Failed(msg),
+            .Unreachable(msg) => return .Failed(msg),
+        }
+    }
+    let page_after_password = post_password(mut c, config.clone(), username.clone(), password.clone()) ?? return .Failed(generic_error())
+    match walk_to_terminal(mut c, page_after_password) {
+        .Mfa(page) => {
+            let proofs = parse_proofs(page.html)
+            let methods = method_infos(proofs.clone())
+            if proofs.is_empty() {
+                return .Ok("legacy_form", Vec.new())
+            }
+            return .Ok("converged", methods)
+        },
+        .Saml(_, _) => .Ok("no_mfa", Vec.new()),
+        .PasswordChange(code) => .Failed(expired_message(code)),
+        .Stop(page) => .Failed(stop_failure(page)),
+        .Failed(msg) => .Failed(msg),
+    }
+}
+
+pub enum StoredLoginOutcome {
+    Success(lh.store.CookieSet)
+    Failed { message: str, category: str }
+}
+
+priv fn categorize_sso_code(code: Option<u64>) -> str {
+    if code is .Some(c) {
+        if c == 50034 || c == 50053 || c == 50055 || c == 50056 || c == 50057 ||
+           c == 50126 || c == 50133 || c == 50144 {
+            return "credentials_rejected"
+        }
+        if c == 50059 {
+            return "network"
+        }
+    }
+    "interrupt"
+}
+
+priv fn categorize_stop_page(page: Page) -> StoredLoginOutcome {
+    if page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    let config = page_config(page)
+    let code = lh.html.error_code(config)
+    .Failed { message: sso_failure_message(code), category: categorize_sso_code(code) }
+}
+
+priv fn finish_stored_success(mut c: Client, saml_page: Page) -> StoredLoginOutcome needs { lh.native.Native } {
+    let cookies = match post_saml_and_home(mut c, saml_page) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "interrupt" },
+        .Unreachable(msg) => return .Failed { message: msg, category: "network" },
+    }
+    .Success(cookies)
+}
+
+priv fn stored_after_mfa_walk(mut c: Client, page: Page) -> StoredLoginOutcome needs { lh.native.Native } {
+    match walk_to_terminal(mut c, page) {
+        .Saml(saml_page, _) => finish_stored_success(mut c, saml_page),
+        .Mfa(_) => .Failed { message: "2FA verification failed. Request a new code and try again.", category: "interrupt" },
+        .PasswordChange(code) => .Failed { message: expired_message(code), category: "credentials_rejected" },
+        .Stop(stop_page) => categorize_stop_page(stop_page),
+        .Failed(msg) => .Failed { message: msg, category: "network" },
+    }
+}
+
+priv fn handle_stored_mfa(
+    mut c: Client,
+    mfa_page: Page,
+    original: MsConfig,
+    username: str,
+    secret_b32: str,
+    last_step: i64,
+) -> StoredLoginOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let proofs = parse_proofs(mfa_page.html)
+    if proofs.is_empty() {
+        return .Failed { message: "This sign-in page cannot use the stored authenticator.", category: "method_unavailable" }
+    }
+    let selected = match select_proof(proofs.clone(), "app") {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "method_unavailable" },
+    }
+    if selected.auth_method_id != "PhoneAppOTP" {
+        return .Failed { message: "The account offers no authenticator-app code method.", category: "method_unavailable" }
+    }
+    let mfa_config = match lh.html.find_config(mfa_page.html) {
+        .Some(value) => config_from_value(mfa_page.clone(), value),
+        .None => original.clone(),
+    };
+    let begin_url = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(mfa_config.begin_url.clone(), "/common/SAS/BeginAuth")) ?? return .Failed { message: unsafe_endpoint_message(), category: "interrupt" }
+    let begin_json = make_begin_payload(selected.auth_method_id.clone(), mfa_config.sctx.clone(), mfa_config.sft.clone())
+    let begin_headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+    let begin_resp = post_json(mut c, begin_url, begin_json, begin_headers)
+    let begin_page = match begin_resp {
+        .Transport => return .Failed { message: generic_error(), category: "network" },
+        .Ok(value) => value,
+    }
+    if begin_page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    let begin_value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(begin_page.html), 32)?
+    } catch {
+        std.json.Bad { .. } => return .Failed { message: "Microsoft MFA BeginAuth returned an invalid response.", category: "interrupt" },
+    }
+    if !begin_value.is_object() {
+        return .Failed { message: "Microsoft MFA BeginAuth returned an invalid response.", category: "interrupt" }
+    }
+    if !j_bool(begin_value, "Success") {
+        return .Failed { message: "MFA setup failed. Try a different --mfa-method.", category: "interrupt" }
+    }
+    let begin_session = j_str(begin_value, "SessionId")
+    let begin_flow = j_str(begin_value, "FlowToken")
+    let begin_ctx = j_str(begin_value, "Ctx")
+    let origin = lh.transport.lighthouse_origin()
+    let code = match lh.totp.provide_stored_code(username, secret_b32, last_step, origin) {
+        .Ok(value) => value,
+        .Failed { message, category } => return .Failed { message: message, category: category },
+    }
+    let end_url = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(mfa_config.end_url.clone(), "/common/SAS/EndAuth")) ?? return .Failed { message: unsafe_endpoint_message(), category: "interrupt" }
+    let process_url = lh.url.resolve_ms(mfa_page.url.clone(), choice_or(mfa_config.url_post.clone(), "/common/SAS/ProcessAuth")) ?? return .Failed { message: unsafe_endpoint_message(), category: "interrupt" }
+    let mut_flow = if begin_flow.is_empty() { mfa_config.sft.clone() } else { begin_flow.clone() }
+    let mut_ctx = if begin_ctx.is_empty() { mfa_config.sctx.clone() } else { begin_ctx.clone() }
+    let payload = make_end_payload(selected.auth_method_id.clone(), mut_ctx.clone(), mut_flow.clone(), begin_session.clone(), code.clone())
+    let end_headers = "Content-Type: application/json\r\nAccept: application/json\r\n"
+    let end_resp = post_json(mut c, end_url, payload, end_headers)
+    let end_page = match end_resp {
+        .Transport => return .Failed { message: generic_error(), category: "network" },
+        .Ok(value) => value,
+    }
+    if end_page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    let end_data = parse_end_data(end_page.html) ?? return .Failed { message: "Microsoft MFA EndAuth returned an invalid response.", category: "interrupt" }
+    if !end_data.success {
+        return .Failed { message: "The authenticator code was rejected.", category: "code_rejected" }
+    }
+    if !end_data.flow.is_empty() {
+        mut_flow = end_data.flow.clone()
+    }
+    if !end_data.ctx.is_empty() {
+        mut_ctx = end_data.ctx.clone()
+    }
+    let fields = Vec.new<lh.html.Field>()
+    let sft_key = choice_or(mfa_config.sft_name.clone(), "flowToken")
+    fields.push(lh.html.Field { name: sft_key, value: mut_flow })
+    fields.push(lh.html.Field { name: "request", value: mut_ctx })
+    let login_name = mfa_config.s_post_username.clone()
+    if !login_name.is_empty() {
+        fields.push(lh.html.Field { name: "login", value: login_name })
+    }
+    if !mfa_config.canary.is_empty() {
+        fields.push(lh.html.Field { name: "canary", value: mfa_config.canary.clone() })
+    }
+    let fetched = post_form(mut c, process_url, fields)
+    let process_page = match fetched {
+        .Transport => return .Failed { message: generic_error(), category: "network" },
+        .Ok(value) => value,
+    }
+    let cfg_after = page_config(process_page)
+    if lh.html.password_change_code(cfg_after) is .Some(expired_code) {
+        return .Failed { message: expired_message(expired_code), category: "credentials_rejected" }
+    }
+    if lh.html.is_mfa_page(process_page.html, cfg_after) {
+        return .Failed { message: "2FA verification failed. Request a new code and try again.", category: "interrupt" }
+    }
+    stored_after_mfa_walk(mut c, process_page)
+}
+
+pub fn login_stored(
+    cfg: lh.transport.Config,
+    username: str,
+    password: str,
+    secret_b32: str,
+    last_step: i64,
+) -> StoredLoginOutcome needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let client = new_client(cfg)
+    let ms_url = initiate_saml(mut client) ?? return .Failed { message: "Failed to redirect to Microsoft SSO.", category: "network" }
+    let config = match get_ms_config(mut client, ms_url) {
+        .Ok(value) => value,
+        .Failed(msg) => return .Failed { message: msg, category: "interrupt" },
+        .Unreachable(msg) => return .Failed { message: msg, category: "network" },
+    };
+    let config = config
+    if !config.url_get_credential_type.is_empty() {
+        config = match prepare_username_http(mut client, config, username.clone()) {
+            .Ok(value) => value,
+            .Failed(msg) => return .Failed { message: msg, category: "network" },
+            .Unreachable(msg) => return .Failed { message: msg, category: "network" },
+        }
+    }
+    let page_opt = post_password(mut client, config.clone(), username.clone(), password.clone())
+    let page = match page_opt {
+        .Some(value) => value,
+        .None => return .Failed { message: generic_error(), category: "network" },
+    }
+    if page.status >= 500 {
+        return .Failed { message: generic_error(), category: "network" }
+    }
+    match walk_to_terminal(mut client, page) {
+        .Saml(saml_page, _) => finish_stored_success(mut client, saml_page),
+        .Mfa(mfa_page) => handle_stored_mfa(mut client, mfa_page, config.clone(), username, secret_b32, last_step),
+        .PasswordChange(code) => .Failed { message: expired_message(code), category: "credentials_rejected" },
+        .Stop(stop_page) => categorize_stop_page(stop_page),
+        .Failed(msg) => .Failed { message: msg, category: "network" },
+    }
+}

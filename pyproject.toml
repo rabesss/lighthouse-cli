@@ -67,6 +67,16 @@ ignore = [
     "RUF003",
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# Parity harness for the native rewrite: support modules re-export helpers across
+# suites and were not written against this style set. Undefined names, syntax and
+# the other bug rules still apply.
+"blood/tests/**" = [
+    "B007", "B023", "E731", "F401", "F402", "F541", "F811", "F841", "I001",
+    "N806", "N815", "N818", "RUF005", "RUF022", "RUF059", "RUF060", "RUF100",
+    "UP012", "UP035", "UP037",
+]
+
 [tool.mypy]
 python_version = "3.10"
 strict = true
@@ -129,7 +139,7 @@ forbidden_modules = [
 
 [tool.deptry]
 # python_version is derived from requires-python; scan the shipped package only.
-exclude = ["tests", ".venv", "docs", "scripts"]
+exclude = ["tests", ".venv", "docs", "scripts", "blood"]
 
 [tool.deptry.per_rule_ignores]
 # Dev/test/CI tooling: declared for contributors and CI, never imported at runtime.

@@ -1,0 +1,21 @@
+# What the Python CLI needs as the comparison reference. Click stays at 8.1.8:
+# newer versions print prompts differently from the recorded behaviour.
+beautifulsoup4==4.15.0
+certifi==2026.10.23
+cffi==2.1.1
+charset_normalizer==3.5.2
+click==8.1.8
+cryptography==50.0.2
+idna==3.20
+jaraco.classes==3.4.0
+jaraco_context==6.1.2
+jaraco_functools==4.6.0
+jeepney==0.9.0
+keyring==25.7.0
+more_itertools==11.2.1
+pycparser==3.11
+requests==2.34.2
+secretstorage==3.5.0
+soupsieve==2.10
+typing_extensions==4.16.0
+urllib3==2.8.0

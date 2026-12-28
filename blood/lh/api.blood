@@ -1,0 +1,970 @@
+namespace lh.api
+
+pub struct CourseHit {
+    pub id: u64
+    pub raw_name: str
+    pub name: str
+    pub code: str
+    pub active: bool
+}
+
+pub struct Api {
+    pub cfg: lh.transport.Config
+    pub cookies: lh.store.CookieSet
+}
+
+pub enum OpenResult {
+    Ok(Api)
+    Err(str)
+}
+
+pub enum ValueResult {
+    Ok(std.json.Value)
+    Err(str)
+}
+
+pub enum ListResult {
+    Ok(Vec<std.json.Value>)
+    Err(str)
+}
+
+pub enum CourseListResult {
+    Ok(Vec<CourseHit>)
+    Err(str)
+}
+
+pub enum ResolveResult {
+    Ok(u64)
+    Err(str)
+}
+
+pub struct RawResponse {
+    pub headers: str
+    pub body: Vec<u8>
+}
+
+pub enum RawResult {
+    Ok(RawResponse)
+    Err(str)
+}
+
+pub const ENROLLMENTS_PATH: str = "/d2l/api/lp/1.47/enrollments/myenrollments/"
+pub const SEMESTERS_PATH: str = "/d2l/le/manageCourses/api/mysemesters"
+pub const COURSES_PATH: str = "/d2l/le/manageCourses/api/mycourses"
+
+pub fn session_expired_message() -> str {
+    "Session expired. Run: lh auth login"
+}
+
+pub fn network_message() -> str {
+    "Network error. Check your connection and try again."
+}
+
+pub fn permission_message() -> str {
+    "Permission denied (HTTP 403)."
+}
+
+pub fn open(cfg: lh.transport.Config) -> OpenResult needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let origin = lh.transport.lighthouse_origin()
+    let dir = lh.store.config_dir()
+    if lh.store.has_symlink_component(dir) {
+        return .Err("Command failed.")
+    }
+    let state = lh.renewal.unattended_status()
+    let read_result = lh.store.load_session_status(origin)
+    match read_result {
+        .Ok(secret) => return .Ok(Api {
+            cfg: lh.transport.clone_config(cfg),
+            cookies: secret.cookies,
+        }),
+        .LegacyIgnored => {
+            std.sys.Stdio.eprintln("Warning: legacy plaintext cookies were not used because they could not be sealed. Configure LH_SECRETS_PASSPHRASE or an OS keyring, then run: lh auth login")
+        },
+        .Locked | .Corrupt | .Unsafe => {
+            std.sys.Stdio.eprintln("Warning: ignoring unreadable stored cookies.")
+        },
+        .Missing => (),
+    }
+    if !state.configured {
+        return .Err(session_expired_message())
+    }
+    let outcome = lh.renewal.renew(lh.transport.clone_config(cfg.clone()), true, "", "", false)
+    match outcome {
+        .Ok(cookies) => .Ok(Api { cfg: lh.transport.clone_config(cfg), cookies: cookies }),
+        .Unavailable => .Err(session_expired_message()),
+        .Failed(category) => .Err(lh.renewal.renewal_failure_message(category)),
+    }
+}
+
+priv fn valid_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("#") || path.contains(" ") {
+        return false
+    }
+    for c in path.chars() {
+        if c < 32 || c == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn absolute_https_path(path: str) -> Option<str> {
+    if path.len() < 8 {
+        return .None
+    }
+    let prefix = std.text.ascii_lower_str("${path[..8]}")
+    if prefix != "https://" {
+        return .None
+    }
+    .Some("https://${path[8..]}")
+}
+
+priv fn resolve_api_path(path: str) -> Option<str> {
+    let maybe_absolute = absolute_https_path(path.clone())
+    if maybe_absolute is .Some(normalized) {
+        let parsed = lh.url.parse_absolute(normalized) ?? return .None
+        if parsed.origin != lh.transport.lighthouse_origin() {
+            return .None
+        }
+        return .Some(parsed.path)
+    }
+    let normalized = if path.starts_with("/") { path.clone() } else { "/$path" }
+    if !valid_path(normalized) {
+        return .None
+    }
+    .Some(normalized)
+}
+
+priv fn response_header(headers: str, want: str) -> str {
+    let lines = headers.split("\n")
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = line[..colon].trim()
+        if std.text.eq_ignore_ascii_case(name, want) {
+            return line[colon + 1..].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn login_redirect(location: str) -> bool {
+    let raw = location.trim()
+    let lower_raw = std.text.ascii_lower_str(raw.clone())
+    let path_part = if lower_raw.starts_with("https://") || lower_raw.starts_with("http://") {
+        let scheme_end = std.text.find(raw.clone(), "://") ?? return false
+        let rest_start = scheme_end + 3
+        let slash = std.text.find_from(raw.clone(), "/", rest_start) ?? return false
+        "${raw[slash..]}"
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return false
+    }
+    let query_at = std.text.find(path_part.clone(), "?") ?? path_part.len()
+    let fragment_at = std.text.find(path_part.clone(), "#") ?? path_part.len()
+    let cut = if query_at < fragment_at { query_at } else { fragment_at }
+    let path_only = std.text.ascii_lower_str("${path_part[..cut]}")
+    let parts = Vec.new<str>()
+    for segment in path_only.split("/") {
+        if !segment.is_empty() {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.len() == 1 && parts[0] == "login" {
+        return true
+    }
+    if parts.len() == 2 && parts[0] == "d2l" && parts[1] == "login" {
+        return true
+    }
+    if parts.len() >= 4 && parts[0] == "d2l" && parts[1] == "lp" && parts[2] == "auth" &&
+       (parts[parts.len() - 1] == "login" || parts[parts.len() - 1] == "login.d2l") {
+        return true
+    }
+    false
+}
+
+priv fn probe_whoami_signed_out(api: Api) -> bool needs { lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    let cookie = lh.store.cookie_header(api.cookies.clone())
+    let response = lh.transport.http_get(
+        lh.transport.clone_config(api.cfg),
+        origin,
+        "/d2l/api/lp/1.47/users/whoami",
+        cookie,
+        15000,
+        262144,
+    )
+    match response {
+        .Err(_) => false,
+        .Ok(resp) => {
+            if resp.status == 401 || resp.status == 403 {
+                return true
+            }
+            let redirect = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+                resp.status == 307 || resp.status == 308
+            if redirect {
+                let location = response_header(resp.headers, "location")
+                return login_redirect(location)
+            }
+            false
+        },
+    }
+}
+
+priv fn try_renew(mut api: Api) -> bool needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    if !lh.renewal.unattended_configured() {
+        return false
+    }
+    let outcome = lh.renewal.renew(lh.transport.clone_config(api.cfg), true, "", "", false)
+    match outcome {
+        .Ok(cookies) => {
+            api.cookies = cookies
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_retry_after_seconds(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = std.num.parse_f64(trimmed.clone()) ?? return .None
+    if !std.f64.is_finite(parsed) || parsed < 0.0 {
+        return .None
+    }
+    if parsed > 60.0 {
+        return .Some(60.0)
+    }
+    .Some(parsed)
+}
+
+pub fn retry_delay_ms(attempt: u64, headers: str) -> u64 {
+    let raw = response_header(headers, "retry-after")
+    let server = parse_retry_after_seconds(raw)
+    if server is .Some(seconds) {
+        let scaled = seconds * 1000.0 + 0.5
+        return scaled.to_u64()
+    }
+    let fallback_secs: u64 = if attempt == 0 { 2 } else if attempt == 1 { 4 } else { 8 }
+    fallback_secs * 1000
+}
+
+priv fn parse_cdp_port_text(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let parsed = std.num.parse_u64(text.clone()) ?? return .None
+    if parsed < 1 || parsed > 65535 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv enum ReadRecovery {
+    Ok(lh.store.CookieSet)
+    Failed(str)
+}
+
+priv fn refresh_read_cookies(cfg: lh.transport.Config) -> ReadRecovery needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    std.sys.Stdio.eprintln("Session expired. Refreshing from browser...")
+    let raw_port = match std.sys.Env.var("LH_CDP_PORT") {
+        .Some(value) => value,
+        .None => "34165".clone(),
+    }
+    let port = match parse_cdp_port_text(raw_port) {
+        .Some(value) => value,
+        .None => return .Failed(session_expired_message()),
+    }
+    let cookies = match lh.refresh.extract_cookies(port) {
+        .Ok(value) => value,
+        .Failed(_) => return .Failed(session_expired_message()),
+    }
+    let lock = lh.store.acquire_sign_in_lock(120000)
+    let fd = match lock {
+        .Ok(value) => value,
+        .Busy => return .Failed(session_expired_message()),
+        .Store => return .Failed(session_expired_message()),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let saved = lh.store.seal_session(cookies.clone(), origin)
+    lh.store.release_sign_in_lock(fd)
+    if !(saved is .Ok) {
+        return .Failed(session_expired_message())
+    }
+    .Ok(cookies)
+}
+
+priv fn recover_read_session(api: Api, browser_fallback: bool) -> ReadRecovery needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    if lh.renewal.unattended_configured() {
+        let outcome = lh.renewal.renew_observed(
+            api.cookies.clone(),
+            lh.transport.clone_config(api.cfg.clone()),
+        )
+        match outcome {
+            .Ok(cookies) => return .Ok(cookies),
+            .Failed(category) => return .Failed(lh.renewal.renewal_failure_message(category)),
+            .Unavailable => (),
+        }
+    }
+    if !browser_fallback {
+        return .Failed(session_expired_message())
+    }
+    refresh_read_cookies(lh.transport.clone_config(api.cfg))
+}
+
+pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let path = match resolve_api_path(raw_path) {
+        .Some(value) => value,
+        .None => return .Err("Invalid API URL."),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let attempts: u64 = 0
+    let recovered = false
+    while attempts < 4 {
+        let cookie = lh.store.cookie_header(api.cookies.clone())
+        let response = lh.transport.http_get(
+            lh.transport.clone_config(api.cfg),
+            origin,
+            path.clone(),
+            cookie,
+            30000,
+            4194304,
+        )
+        match response {
+            .Err(_) => {
+                if attempts >= 3 {
+                    return .Err(network_message())
+                }
+                let delay = retry_delay_ms(attempts, "".clone())
+                attempts += 1
+                if delay > 0 {
+                    std.time.sleep(std.time.millis(delay.to_i64()))
+                }
+                continue
+            },
+            .Ok(resp) => {
+                let status = resp.status
+                if status == 429 {
+                    if attempts >= 3 {
+                        return .Err("Rate limited (HTTP 429).")
+                    }
+                    let delay = retry_delay_ms(attempts, resp.headers)
+                    attempts += 1
+                    if delay > 0 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    continue
+                }
+                if status >= 500 {
+                    return .Err("Remote server error (HTTP ${status}).")
+                }
+                let redirect = status == 301 || status == 302 || status == 303 ||
+                    status == 307 || status == 308
+                if redirect {
+                    let location = response_header(resp.headers, "location")
+                    if login_redirect(location) {
+                        if recovered {
+                            return .Err(session_expired_message())
+                        }
+                        let recovery = recover_read_session(api.clone(), true)
+                        match recovery {
+                            .Ok(cookies) => {
+                                api.cookies = cookies
+                                recovered = true
+                                attempts = 0
+                                continue
+                            },
+                            .Failed(msg) => return .Err(msg),
+                        }
+                    }
+                    return .Err("The server returned an unexpected redirect.")
+                }
+                if status == 401 {
+                    if recovered {
+                        return .Err(session_expired_message())
+                    }
+                    let recovery = recover_read_session(api.clone(), true)
+                    match recovery {
+                        .Ok(cookies) => {
+                            api.cookies = cookies
+                            recovered = true
+                            attempts = 0
+                            continue
+                        },
+                        .Failed(msg) => return .Err(msg),
+                    }
+                }
+                if status == 403 {
+                    if !probe_whoami_signed_out(api.clone()) {
+                        return .Err(permission_message())
+                    }
+                    if recovered {
+                        return .Err(session_expired_message())
+                    }
+                    let recovery = recover_read_session(api.clone(), true)
+                    match recovery {
+                        .Ok(cookies) => {
+                            api.cookies = cookies
+                            recovered = true
+                            attempts = 0
+                            continue
+                        },
+                        .Failed(msg) => return .Err(msg),
+                    }
+                }
+                if status < 200 || status >= 300 {
+                    return .Err(raw_status_error(status))
+                }
+                let text = std.text.from_utf8_slice(resp.body) ?? return .Err("Command failed.")
+                let parsed = try {
+                    std.json.Value.parse(text)?
+                } catch {
+                    std.json.Bad { .. } => return .Err("Command failed."),
+                }
+                return .Ok(parsed)
+            },
+        }
+    }
+    .Err(network_message())
+}
+
+pub fn raw_size_limit_valid(limit: u64) -> bool {
+    limit > 0 && limit <= 1073741824
+}
+
+pub fn raw_status_error(status: u64) -> str {
+    if status == 400 { return "Bad Request (HTTP 400)." }
+    if status == 404 { return "Not found (HTTP 404)." }
+    if status == 409 { return "Conflict (HTTP 409)." }
+    if status == 410 { return "Gone (HTTP 410)." }
+    if status == 422 { return "Unprocessable Entity (HTTP 422)." }
+    "HTTP error (HTTP ${status})."
+}
+
+fn retry_after_ms(headers: str) -> u64 {
+    let raw = response_header(headers, "retry-after")
+    let text = raw.trim()
+    if text.is_empty() || text.len() > 10 {
+        return 0
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return 0
+        }
+        i += 1
+    }
+    let secs = std.num.parse_u64(text.clone()) ?? 0
+    if secs > 60 {
+        return 60000
+    }
+    secs * 1000
+}
+
+pub fn header_value(headers: str, want: str) -> str {
+    response_header(headers, want)
+}
+
+pub fn parse_decimal_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 10 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(trimmed.clone()) ?? return .None
+    .Some(value)
+}
+
+pub fn get_raw(mut api: Api, raw_path: str, max_bytes: u64) -> RawResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if !raw_size_limit_valid(max_bytes) {
+        return .Err("Binary download size limit is invalid.")
+    }
+    let path = match resolve_api_path(raw_path) {
+        .Some(value) => value,
+        .None => return .Err("Invalid API URL."),
+    }
+    let origin = lh.transport.lighthouse_origin()
+    let attempts: u64 = 0
+    let recovered = false
+    while attempts < 4 {
+        let cookie = lh.store.cookie_header(api.cookies.clone())
+        let response = lh.transport.http_get_binary(
+            lh.transport.clone_config(api.cfg),
+            origin,
+            path.clone(),
+            cookie,
+            30000,
+            max_bytes,
+        )
+        match response {
+            .Err(.BodyTooLarge) => {
+                return .Err("Binary download exceeds the configured size limit.")
+            },
+            .Err(_) => {
+                attempts += 1
+                if attempts < 4 {
+                    std.time.sleep(std.time.millis(200))
+                    continue
+                }
+                return .Err(network_message())
+            },
+            .Ok(resp) => {
+                let status = resp.status
+                if status == 429 {
+                    attempts += 1
+                    if attempts < 4 {
+                        let wait = retry_after_ms(resp.headers)
+                        std.time.sleep(std.time.millis(wait.to_i64()))
+                        continue
+                    }
+                    return .Err("Rate limited (HTTP 429).")
+                }
+                if status >= 500 {
+                    return .Err("Remote server error (HTTP ${status}).")
+                }
+                let redirect = status == 301 || status == 302 || status == 303 ||
+                    status == 307 || status == 308
+                if redirect {
+                    let location = response_header(resp.headers, "location")
+                    if login_redirect(location) {
+                        if !recovered && try_renew(mut api) {
+                            recovered = true
+                            continue
+                        }
+                        return .Err(session_expired_message())
+                    }
+                    return .Err("The server returned an unexpected redirect.")
+                }
+                if status == 401 {
+                    if !recovered && try_renew(mut api) {
+                        recovered = true
+                        continue
+                    }
+                    return .Err(session_expired_message())
+                }
+                if status == 403 {
+                    if !probe_whoami_signed_out(api.clone()) {
+                        return .Err(permission_message())
+                    }
+                    if !recovered && try_renew(mut api) {
+                        recovered = true
+                        continue
+                    }
+                    return .Err(session_expired_message())
+                }
+                if status < 200 || status >= 300 {
+                    return .Err(raw_status_error(status))
+                }
+                let length_header = response_header(resp.headers, "content-length")
+                if parse_decimal_u64(length_header.clone()) is .Some(declared) {
+                    if declared > max_bytes {
+                        return .Err("Binary download exceeds the configured size limit.")
+                    }
+                }
+                let count = resp.body.len()
+                if count > max_bytes {
+                    return .Err("Binary download exceeds the configured size limit.")
+                }
+                return .Ok(RawResponse {
+                    headers: resp.headers.clone(),
+                    body: resp.body,
+                })
+            },
+        }
+    }
+    .Err(network_message())
+}
+
+pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let items = Vec.new<std.json.Value>()
+    let current = raw_path.clone()
+    let seen = Vec.new<str>()
+    let pages: u64 = 0
+    while pages < 100 {
+        if seen.contains(current.clone()) {
+            return .Err(network_message())
+        }
+        seen.push(current.clone())
+        let value = match get_value(mut api, current.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        if value.is_array() {
+            let count = value.len()
+            let i: u64 = 0
+            while i < count {
+                let item = value.at(i) ?? break
+                items.push(item)
+                i += 1
+            }
+            return .Ok(items)
+        }
+        if !value.is_object() {
+            return .Err(network_message())
+        }
+        if value.get_view(items_key) is .Some(collection) {
+            if !collection.is_array() {
+                return .Err(network_message())
+            }
+            let count = collection.len()
+            let i: u64 = 0
+            while i < count {
+                let item = collection.at(i) ?? break
+                items.push(item)
+                i += 1
+            }
+        }
+        if value.get_view("Next") is .None {
+            return .Ok(items)
+        }
+        let next_raw = value.get_view("Next") ?? return .Ok(items)
+        if next_raw.is_null() {
+            return .Ok(items)
+        }
+        let next = match next_raw.as_str() {
+            .Some(v) => v.clone(),
+            .None => return .Err(network_message()),
+        }
+        if next.is_empty() {
+            return .Ok(items)
+        }
+        let resolved = match pagination_next(current.clone(), next) {
+            .Some(v) => v,
+            .None => return .Err(network_message()),
+        }
+        current = resolved
+        pages += 1
+    }
+    .Err(network_message())
+}
+
+priv fn pagination_next(base_path: str, next: str) -> Option<str> {
+    if next.is_empty() || next != next.trim() || next.contains("\\") || next.contains("#") || next.starts_with("//") {
+        return .None
+    }
+    for c in next.chars() {
+        if c < 32 || c == 127 {
+            return .None
+        }
+    }
+    let maybe_absolute = absolute_https_path(next.clone())
+    if maybe_absolute is .Some(normalized) {
+        let parsed = lh.url.parse_absolute(normalized) ?? return .None
+        if parsed.origin != lh.transport.lighthouse_origin() {
+            return .None
+        }
+        return .Some(parsed.path)
+    }
+    let i: u64 = 0
+    while i < next.len() {
+        let c = next.byte(i)
+        if c == ':' {
+            return .None
+        }
+        if c == '/' || c == '?' {
+            break
+        }
+        i += 1
+    }
+    if next.starts_with("/") {
+        if next.starts_with("/d2l/") {
+            return .Some(next.clone())
+        }
+        return .Some("/d2l/api/le/1.93${next}")
+    }
+    if next.starts_with("?") {
+        let query_at = base_path.find("?") ?? base_path.len()
+        let base = "${base_path[..query_at]}"
+        return .Some("$base$next")
+    }
+    .Some("/d2l/api/le/1.93/$next")
+}
+
+pub fn safe_text(value: std.json.Value, fallback: str) -> str {
+    let text = value.as_str() ?? return fallback.clone()
+    for c in text.chars() {
+        if c < 32 || c == 127 {
+            return fallback.clone()
+        }
+    }
+    let lower = std.text.lower(text.clone())
+    if lower.contains("password=") || lower.contains("passwd=") || lower.contains("token=") ||
+       lower.contains("secret=") || lower.contains("cookie=") || lower.contains("authorization:") ||
+       lower.contains("samlresponse") || lower.contains("samlrequest") {
+        return fallback.clone()
+    }
+    let cleaned = ""
+    let space = false
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !space && !cleaned.is_empty() {
+                cleaned.push(" ")
+                space = true
+            }
+        } else {
+            std.text.push_char(mut cleaned, c)
+            space = false
+        }
+    }
+    let trimmed = cleaned.trim()
+    if trimmed.is_empty() {
+        return fallback.clone()
+    }
+    trimmed.clone()
+}
+
+pub fn positive_id_value(value: std.json.Value) -> Option<u64> {
+    if value.as_u64() is .Some(n) {
+        if n > 0 {
+            return .Some(n)
+        }
+    }
+    if value.as_i64() is .Some(n) {
+        if n > 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    if value.as_str() is .Some(text) {
+        let trimmed = text.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let i: u64 = 0
+        while i < trimmed.len() {
+            let c = trimmed.byte(i)
+            if c < '0' || c > '9' {
+                return .None
+            }
+            i += 1
+        }
+        let parsed = std.num.parse_u64(trimmed) ?? return .None
+        if parsed > 0 {
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+pub fn boolish_value(value: std.json.Value, default: bool) -> bool {
+    if value.as_bool() is .Some(v) {
+        return v
+    }
+    if value.as_i64() is .Some(n) {
+        return n != 0
+    }
+    if value.as_u64() is .Some(n) {
+        return n != 0
+    }
+    if value.as_f64() is .Some(n) {
+        return n != 0.0
+    }
+    if value.as_str() is .Some(text) {
+        let lower = std.text.lower(text.trim().clone())
+        if lower == "true" || lower == "yes" || lower == "y" || lower == "1" ||
+           lower == "on" || lower == "active" {
+            return true
+        }
+        if lower == "false" || lower == "no" || lower == "n" || lower == "0" ||
+           lower == "off" || lower == "inactive" || lower.is_empty() {
+            return false
+        }
+    }
+    default
+}
+
+pub fn enrolled_courses(mut api: Api) -> CourseListResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let items = match get_paged(mut api, ENROLLMENTS_PATH, "Items") {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let courses = Vec.new<CourseHit>()
+    for item in items {
+        if !item.is_object() {
+            continue
+        }
+        let org = item.get_view("OrgUnit") ?? continue
+        if !org.is_object() {
+            continue
+        }
+        let type_node = org.get_view("Type") ?? continue
+        let type_code = type_node.get_view("Code") ?? continue
+        let code_text = type_code.as_str() ?? continue
+        if code_text != "Course Offering" {
+            continue
+        }
+        let id_node = org.get_view("Id") ?? continue
+        let id = positive_id_value(id_node.clone()) ?? continue
+        let duplicate = false
+        for existing in courses {
+            if existing.id == id {
+                duplicate = true
+                break
+            }
+        }
+        if duplicate {
+            continue
+        }
+        let name_node = org.get_view("Name")
+        let raw_name_opt: Option<str> = if name_node is .Some(n) { n.as_str().clone() } else { .None }
+        let raw_name = match raw_name_opt {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let name = if name_node is .Some(n) { safe_text(n.clone(), "") } else { "".clone() }
+        let code_node = org.get_view("Code")
+        let code = if code_node is .Some(n) { safe_text(n.clone(), "") } else { "".clone() }
+        let active = if item.get_view("Access") is .Some(access) {
+            if access.get_view("IsActive") is .Some(v) {
+                boolish_value(v.clone(), true)
+            } else {
+                true
+            }
+        } else {
+            true
+        }
+        courses.push(CourseHit { id: id, raw_name: raw_name, name: name, code: code, active: active })
+    }
+    let sorted = Vec.new<CourseHit>()
+    let remaining = courses
+    while remaining.len() > 0 {
+        let best = 0
+        let j: u64 = 1
+        while j < remaining.len() {
+            if remaining[j].id < remaining[best].id {
+                best = j
+            }
+            j += 1
+        }
+        sorted.push(remaining[best].clone())
+        let next = Vec.new<CourseHit>()
+        let k: u64 = 0
+        while k < remaining.len() {
+            if k != best {
+                next.push(remaining[k].clone())
+            }
+            k += 1
+        }
+        remaining = next
+    }
+    .Ok(sorted)
+}
+
+pub fn resolve_course(mut api: Api, identifier: str) -> ResolveResult needs {
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let trimmed = identifier.trim()
+    if trimmed.is_empty() {
+        return .Err("Command failed. Run: lh course list")
+    }
+    let numeric = true
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' {
+            numeric = false
+            break
+        }
+        i += 1
+    }
+    if numeric {
+        let parsed = std.num.parse_u64(trimmed) ?? 0
+        if parsed > 0 {
+            return .Ok(parsed)
+        }
+    }
+    let courses = match enrolled_courses(mut api) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let needle = std.text.lower(trimmed.clone())
+    let matches = Vec.new<CourseHit>()
+    for course in courses {
+        let lower_name = std.text.lower(course.name.clone())
+        if lower_name.contains(needle.clone()) {
+            matches.push(course.clone())
+        }
+    }
+    if matches.len() == 1 {
+        return .Ok(matches[0].id)
+    }
+    if matches.len() > 1 {
+        return .Err("Ambiguous course match. Use a numeric OrgUnitId for an exact match.")
+    }
+    .Err("Course not found. Run: lh course list")
+}
