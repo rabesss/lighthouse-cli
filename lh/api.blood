@@ -734,7 +734,7 @@ pub fn get_paged(mut api: Api, raw_path: str, items_key: str) -> ListResult need
 }
 
 priv fn pagination_next(base_path: str, next: str) -> Option<str> {
-    if next.is_empty() || next != next.trim() || next.contains("\\") || next.contains("#") || next.starts_with("//") {
+    if next.is_empty() || next != next.trim() || is_unsafe_link(next.clone()) || next.contains("\\") || next.contains("#") || next.starts_with("//") {
         return .None
     }
     for c in next.chars() {

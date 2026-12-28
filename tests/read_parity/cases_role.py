@@ -623,6 +623,28 @@ def rd_12_role_quiz_list(tc: TargetCase) -> dict[str, Any]:
         requests=[("GET", path)],
     )
 
+    # A link that climbs out of its path or uses a backslash is never followed.
+    for unsafe_next in (
+        f"{path}../../../../lp/1.0/users/whoami",
+        f"{ORIGIN}{path}%2E%2e/20",
+        f"{path}..%2f20",
+        f"{path}%5C20",
+    ):
+        install_routes(tc, {("GET", path): json_reply({"Objects": [q1], "Next": unsafe_next})})
+        unsafe = _run_role(
+            tc, "instructor", ["quizzes"], ["assessment", "quiz", "list"], (course,), json_output=True
+        )
+        _assert_role_failure(
+            tc,
+            unsafe,
+            failure_fields,
+            "Network error. Check your connection and try again.",
+            label=f"RD-12 unsafe Next {unsafe_next}",
+            cookies=cookies,
+            secrets=secrets,
+            requests=[("GET", path)],
+        )
+
     # Pagination cycle is bounded before issuing the repeated request.
     install_routes(
         tc,

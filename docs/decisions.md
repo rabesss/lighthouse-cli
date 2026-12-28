@@ -6,7 +6,7 @@ against actual CLI help/usage behavior at verified base
 is test-only commit `1358b7f638e26b3d9e7e7206568d67992a570f13`, which adds
 registered CLI-08 comparisons without changing `lh` behavior. The shipped
 [`coverage.md`](coverage.md) is authoritative for final coverage totals; counts
-quoted for an earlier base are explicitly dated snapshots. [GUIDE.md](../README.md)
+quoted for an earlier base are explicitly dated snapshots. [README.md](../README.md)
 documents usage. The "Current state" section below describes shipped behavior;
 the dated checkpoints after it are historical records and are superseded where
 they disagree.
