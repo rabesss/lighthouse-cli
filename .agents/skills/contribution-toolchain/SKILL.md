@@ -1,70 +1,31 @@
 ---
 name: contribution-toolchain
 description: >-
-  Run the full local quality gate for lighthouse-cli before opening a PR
-  (format, lint, strict types, architecture layers, dependency scan, tests
-  with coverage). Use when a change is ready to validate or CI is red.
+  Build lh and run every check before opening a PR (unit tests, comparison
+  with the Python CLI, lint, secret scans). Use when a change is ready to
+  validate or CI is red.
 ---
 
 # Contribution toolchain
 
-## When to use
+The commands are in [CONTRIBUTING.md](../../../CONTRIBUTING.md#build-and-test).
+Run them in this order:
 
-- You changed anything under `lighthouse_cli/` or `tests/` and are about to
-  open or update a PR.
-- A CI run is red and you need to reproduce the failing gate locally.
+1. `scripts/build.sh TOOLCHAIN fixture`, then the unit tests.
+2. `tests/run_all.py --filter` with the cases for your change.
+3. `ruff check .`, `python scripts/check_secrets.py`,
+   `python tests/check_coverage.py`, `pytest -q`.
+4. Push. CI runs all comparison cases in about six minutes.
 
-## Setup (once)
-
-```sh
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-pip install -e . --no-deps
-pre-commit install
-```
-
-`requirements-dev.txt` is the pinned superset (runtime + dev tools). Regenerate
-both lockfiles after touching `pyproject.toml`:
-
-```sh
-uv pip compile pyproject.toml --python-version 3.10 -o requirements.txt
-uv pip compile pyproject.toml --extra dev --extra auth --extra credentials \
-  --extra cdp --extra rich --python-version 3.10 -o requirements-dev.txt
-```
-
-## The full gate (run in this order)
-
-```sh
-ruff check .            # lint
-mypy                    # strict type check (config in pyproject.toml)
-lint-imports            # layered architecture contracts
-deptry .                # unused/undeclared dependency scan
-xenon -a B -m C -b F -e "*/ms_auth.py" lighthouse_cli   # average/module complexity
-python scripts/check_secrets.py   # rejecting secret scan (never edits the baseline)
-pytest -q -n auto --durations=10 --cov --cov-report=term
-```
-
-Everything above must pass. CI (`.github/workflows/ci.yml`) runs the same
-commands, so a green local run means a green CI run.
+If a check fails, see `docs/runbooks/ci-red-triage.md`.
 
 ## Common failures
 
-- **`mypy` no-any-return at an API boundary** — raw D2L JSON is intentionally
-  `Any` at the boundary; `cast(...)` to the declared shape at the return site.
-- **`lint-imports` breaks** — you added an import that violates the layer
-  contract in `pyproject.toml` ([tool.importlinter]); the layers mirror the real
-  dependency graph, so either move the code down or hoist the helper into a
-  lower layer. Do not edit the contract to make an import legal.
-- **`xenon` fails** — the average or a module rank regressed; extract helpers.
-  `-b F` does not block individual rank-F functions, so check new code for
-  them yourself. The `ms_auth.py` SSO state machine is a known, deliberately
-  excluded hotspot.
-- **`check_secrets.py` fails** — see the Secrets row of
-  `docs/runbooks/ci-red-triage.md`; never regenerate the baseline to pass.
-
-## CI mapping
-
-| CI job | Local command |
-| --- | --- |
-| quality | gitleaks history scan (`.gitleaks.toml`), `python scripts/check_secrets.py`, ruff check, mypy, lint-imports, deptry, xenon |
-| tests | pytest matrix (3.10 with coverage, 3.13 without; both from `requirements-dev.txt`), including the policy tests |
+- **`private hosts mapping did not resolve to loopback`:** this machine looks
+  names up through `systemd-resolved` before `/etc/hosts`. Put `files` first on
+  the `hosts:` line of `/etc/nsswitch.conf`, or run the suites on Ubuntu 24.04.
+- **Python-side failures in help or prompt cases:** the packages in
+  `/tmp/lh-ref-deps` are not the pinned ones. Run `scripts/setup-reference.sh`
+  again.
+- **The secret check fails:** see the Secrets part of the runbook. Never
+  regenerate the baseline just to pass.

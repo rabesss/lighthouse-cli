@@ -1,30 +1,28 @@
 # Best Practices — lighthouse-cli
 
-Repo-wide coding standards Qodo Merge checks PRs against. Canonical, fuller
-rules: [`REVIEW.md`](REVIEW.md).
+Standards Qodo Merge checks PRs against. The full rules are in
+[`REVIEW.md`](REVIEW.md).
 
 ## Secrets handling
-Never log, print, or include credentials, session cookies, TOTP codes, or SAML
-tokens in messages or exceptions. Use key names, not values. Credentials flow
-only through `CredentialStore` (Fernet + keyring).
+Never print or include credentials, session cookies, TOTP codes or SAML tokens
+in messages. Secrets reach disk only through `lh/store.blood`.
 
 ## --json stdout contract
-Under `--json`, write only machine-parseable JSON to stdout; route all prompts,
-banners, and logs to `sys.stderr`. Print `input()` prompts to stderr first.
+Under `--json`, stdout is exactly one JSON document. Everything else goes to
+stderr.
+
+## Remote writes
+Send a write once. Report `unknown_outcome` when a sent write has no clear
+result.
 
 ## MFA correctness
 SMS/WhatsApp codes are server-sent on `BeginAuth` (a literal `--totp` cannot
-match; use `auth login` → `auth verify`). Offline Authenticator `PhoneAppOTP`
-codes are valid pre-provided. Resume a pending session only when its method
-matches.
+match; use `auth login`, then `auth verify`). Offline `PhoneAppOTP` codes are
+valid pre-provided. Resume a pending session only when its method matches.
 
-## Static typing
-Use `from __future__ import annotations` and `X | None`; never a bare `Callable`.
-
-## Subprocess / Playwright robustness
-Wrap external (subprocess/Playwright/CDP) calls; surface a clean error, never a
-raw traceback.
+## C layer
+`lh/native.c` only binds libraries. Check lengths, and free resources on every
+error path.
 
 ## Dependencies
-Pin dependency versions in `pyproject.toml` (no open ranges); flag unpinned or
-suspicious package names.
+Pin versions and checksums; flag suspicious package names.

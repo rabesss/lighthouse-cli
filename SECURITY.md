@@ -22,7 +22,7 @@ Changes to these areas need careful review:
 
 ## Local Credential Guidance
 
-Prefer environment variables or OS keyring-backed storage. Keep local config directories private to your user account. Do not commit `cookies.json`, `mfa_pending.json`, credential files, downloaded LMS material, or local manifests that reveal private course data.
+Prefer environment variables or OS keyring-backed storage. Keep local config directories private to your user account. Do not commit `session.json`, `mfa_pending.json`, credential files, downloaded LMS material, or local manifests that reveal private course data.
 
 ## Reporting
 

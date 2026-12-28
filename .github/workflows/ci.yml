@@ -1,10 +1,8 @@
 name: CI
 
-# Kept to three short jobs: every job repeats checkout, Python setup and the
-# lockfile install, so splitting cheap checks into more jobs only adds overhead.
-# Job names are required checks in the protect-main ruleset; rename them there
-# too. No path filters: a skipped workflow leaves required checks pending, and
-# the secret scans cover docs as well.
+# "checks" and "comparison" are required checks in the protect-main ruleset;
+# rename them there too. No path filters: a skipped workflow leaves required
+# checks pending, and the secret scans cover docs as well.
 on:
   push:
     branches: [main]
@@ -20,7 +18,7 @@ concurrency:
 
 jobs:
   quality:
-    name: lint / types / architecture / deps
+    name: checks
     # Draft PRs wait for ready_for_review; a skipped job satisfies a required check.
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
@@ -38,67 +36,22 @@ jobs:
           GITLEAKS_VERSION: "8.30.1"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.10"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          enable-cache: true
-          cache-dependency-glob: requirements-dev.txt
-      - name: Install pinned dev toolchain
-        # uv installs the same lockfile as pip, in a few seconds instead of ~15.
-        run: uv pip install --system -r requirements-dev.txt
+          python-version: "3.12"
+      - name: Install the pinned tools
+        run: pip install -q -r requirements-dev.txt
       - name: Working tree secret scan (audited baseline)
         # Rejects any finding in git-tracked files that is not in the audited
         # baseline and never writes the baseline (scripts/check_secrets.py).
         run: python scripts/check_secrets.py
       - name: Lint
         run: ruff check .
-      - name: Type check (strict)
-        run: mypy
-      - name: Architecture layers
-        run: lint-imports
-      - name: Unused / undeclared dependency scan
-        run: deptry .
-      - name: Complexity ratchet
-        # Gates the average (-a B) and per-module (-m C) complexity only.
-        # `-b F` is the loosest block rank, so it does NOT stop a new
-        # worst-case (rank F) block from landing; review catches those.
-        # ms_auth.py (SSO state machine) is excluded as a known hotspot.
-        run: xenon -a B -m C -b F -e "*/ms_auth.py" lighthouse_cli
-
-  tests:
-    name: tests (py${{ matrix.python-version }})
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The lockfile is compiled for 3.10 but every pin also resolves on
-          # 3.13; both legs install it so 3.13 never floats to new versions.
-          # Coverage is measured on one leg only.
-          - python-version: "3.10"
-            pytest-args: --cov --cov-report=term
-          - python-version: "3.13"
-            pytest-args: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          enable-cache: true
-          cache-dependency-glob: requirements-dev.txt
-      - name: Install
-        run: uv pip install --system -r requirements-dev.txt && uv pip install --system -e . --no-deps
-      # The full suite includes the repository policy and secret-gate tests.
-      # pytest-xdist spreads it over the runner's cores.
-      - name: Test suite
-        run: pytest -q -n auto --durations=10 ${{ matrix.pytest-args }}
+      - name: Coverage map
+        run: python tests/check_coverage.py
+      - name: Repository tests
+        run: pytest -q
 
   native:
-    name: native build and comparison (${{ matrix.shard }}/6)
+    name: build and compare (${{ matrix.shard }}/6)
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -117,21 +70,29 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends clang lld libc6-dev \
             libsecret-1-dev libsoup-3.0-dev libxml2-dev libssl-dev glib-networking dbus
       - name: Set up Blood
-        run: bash blood/tools/setup-toolchain.sh "$RUNNER_TEMP/tc"
+        run: bash scripts/setup-toolchain.sh "$RUNNER_TEMP/tc"
       - name: Build lh and the test binary
         run: |
-          bash blood/build.sh "$RUNNER_TEMP/tc"
+          bash scripts/build.sh "$RUNNER_TEMP/tc"
           "$RUNNER_TEMP/tc/lh" --version
-          bash blood/build.sh "$RUNNER_TEMP/tc" fixture
+          bash scripts/build.sh "$RUNNER_TEMP/tc" fixture
       - name: Unit tests
         run: cd "$RUNNER_TEMP/tc/project-lh" && env -i HOME="$RUNNER_TEMP/tc" PATH=/usr/bin:/bin BLOOD_DAEMON=0 "$RUNNER_TEMP/tc/blood" test
-      - name: Reference dependencies
-        run: |
-          python -m pip install -q --target /tmp/lh-ref-deps -r blood/tests/requirements-reference.txt
-          python -m pip install -q --target /tmp/lh-ref-ws-deps -r blood/tests/requirements-reference-ws.txt
+      - name: Set up the Python reference
+        run: bash scripts/setup-reference.sh
       - name: Compare with the Python CLI
         # Each case runs in its own network and user namespace.
         run: |
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
-          PYTHONPATH=/tmp/lh-ref-deps:/tmp/lh-ref-ws-deps:. python blood/tests/run_all.py \
+          python tests/run_all.py \
             --native-bin "$RUNNER_TEMP/tc/lh-fixture" --shard ${{ matrix.shard }}/6 --jobs 6
+
+  comparison:
+    name: comparison
+    # One required check for all six parts.
+    if: ${{ always() && !github.event.pull_request.draft }}
+    needs: native
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "${{ needs.native.result }}" = success

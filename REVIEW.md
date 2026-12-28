@@ -26,23 +26,26 @@ Severity: **P0 / Critical** = block merge; **P1 / High** = must address;
 
 ## P0 — Secrets & credentials
 
-- Never log, print, `repr`, f-string, or include in exception/traceback text any
-  **password, session cookie** (`d2lSecureSessionVal`, `d2lSessionVal`,
-  `d2lSameSiteCanaryA`, `d2lSameSiteCanaryB`), **TOTP/OTP code**, or **SAML
-  token / `SAMLResponse`**.
-- Credentials must flow only through `CredentialStore` (Fernet + OS keyring).
-  Never write secrets to disk in plaintext or to stdout/stderr. Redact by key
-  name, never by value.
+- Never log, print or include in an error a **password, session cookie**
+  (`d2lSecureSessionVal`, `d2lSessionVal`, `d2lSameSiteCanaryA`,
+  `d2lSameSiteCanaryB`), **TOTP/OTP code**, or **SAML token / `SAMLResponse`**.
+- Secrets reach disk only through `lh/store.blood` (AES-256-GCM, key from
+  `LH_SECRETS_PASSPHRASE` or the OS keyring), never in plain text.
 - No credential files (`.env*`, `credentials*.env`) may be committed.
 
 ## P0 — `--json` stdout contract
 
-- When `--json` is passed, **stdout must contain only valid, machine-parseable
-  JSON**. All prompts, banners, progress, logs, and errors go to `sys.stderr`.
-- `input(prompt)` writes its prompt to stdout — print the prompt to
-  `sys.stderr` first, then call `input()` with no argument. `getpass` already
-  prompts on stderr.
-- Commands return exit code `0` on success, `1` on error.
+- With `--json`, **stdout is exactly one JSON document**. Prompts, banners,
+  progress, logs and errors go to stderr.
+- Commands exit `0` on success and `1` on failure.
+
+## P0 — Remote writes
+
+- A write is sent once and never repeated automatically.
+- A write that was sent and got no clear answer is `unknown_outcome`, not a
+  plain failure.
+- Real submissions, assessment creation and graded quiz changes need their
+  `--allow-real-...` option.
 
 ## P1 — MFA correctness
 
@@ -55,28 +58,23 @@ Severity: **P0 / Critical** = block merge; **P1 / High** = must address;
   requested method (an explicit `--mfa-method app` must not hijack a stale SMS
   pending session).
 
-## P1 — Static typing
+## P1 — C layer
 
-- Require `from __future__ import annotations`. Prefer `X | None` over
-  `Optional[X]`. Never use a bare `Callable` — parameterize it
-  (`Callable[..., T]`).
-
-## P1 — External-process robustness
-
-- Wrap `subprocess`, Playwright, and CDP/websocket calls so external failures
-  raise a clean `MicrosoftSSOError`-style message to stderr — never a raw
-  traceback to the user.
+- `lh/native.c` only binds libraries. Check every length and pointer it gets,
+  and free everything on each error path.
+- No application decisions in C.
 
 ## P2 — Dependencies / supply-chain
 
-- Keep dependency versions pinned/bounded in `pyproject.toml`. Flag new
-  unpinned/loosely-ranged deps or unfamiliar package names (typosquat risk).
+- Pin versions, and check the SHA-256 of anything downloaded. Flag unfamiliar
+  package names.
 
 ## What NOT to flag (avoid false positives)
 
 - Passing `--totp` for `--mfa-method app` (offline TOTP) is correct.
-- `dict[str, Any]` for raw D2L REST JSON at the API boundary is intentional.
-- Reading external JSON fields with `.get(...)` (optional fields) is correct.
+- `lighthouse_cli` and `lighthouse` in `tests/`: they are the last Python CLI,
+  unpacked by `scripts/setup-reference.sh` for the comparison.
+- Passwords, tokens and names in `tests/`: they are made up.
 
 ## Agent-Maintained Review Memory
 Agents that open or update PRs in this repository must keep this section current when review history shows a repeated pattern. Add dated bullets only for durable repo-specific lessons, not one-off PR commentary.

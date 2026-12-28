@@ -5,13 +5,12 @@ version: 2
 
 # Scan when Python dependency manifests change.
 triggerPaths:
-  - "pyproject.toml"
   - "requirements*.txt"
 
 issueRules:
   # Typosquats — the project handles credentials; a malicious look-alike dep is high risk.
   didYouMean: true
-  # Unpinned VCS/HTTP deps — this repo pins exact versions in pyproject.toml.
+  # Unpinned VCS/HTTP deps — this repo pins exact versions.
   gitDependency: true
   httpDependency: true
   # Malware and critical CVEs on new/updated dependencies.

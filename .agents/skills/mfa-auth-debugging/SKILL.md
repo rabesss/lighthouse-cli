@@ -23,31 +23,30 @@ description: >-
 ## Triage flow
 
 ```sh
-lighthouse auth status --json        # validates stored cookies against the API
-lighthouse auth login --json         # starts SSO; may return mfa_pending
-lighthouse auth verify CODE --json   # positional CODE completes server-sent codes
-lighthouse auth mfa-methods --json   # lists methods; real sign-in, stops before BeginAuth
+lh auth status --json        # validates stored cookies against the API
+lh auth login --json         # starts SSO; may return mfa_pending
+lh auth verify CODE --json   # positional CODE completes server-sent codes
+lh auth mfa-methods --json   # lists methods; real sign-in, stops before BeginAuth
 ```
 
-- **`SessionExpiredError` mid-flow**: cookies are origin-bound. Stored state
-  lives in `~/.config/lighthouse-cli/` (override: `LIGHTHOUSE_CONFIG_DIR`);
+- **Session expired mid-flow**: cookies are origin-bound. Stored state
+  lives in `~/.config/lh/` (override: `LH_CONFIG_DIR`);
   `auth status` makes a live API call to confirm the cookies still work. Never
   print cookie values.
 - **`auth mfa-methods` is not side-effect free**: it performs a real sign-in
   through the post-password stage and may advance KMSI/session state, but it
   never calls BeginAuth, so no SMS/call/push is sent.
 - **Loop between KMSI/SAML pages**: the state machine lives in
-  `ms_auth.py` (`_step_*` methods); reproduce with the recorded fixtures in
-  `tests/test_ms_auth*.py` before touching logic.
-- **Pending checkpoint mismatch**: `CredentialStore` seals the pending state;
+  `lh/sso.blood`; reproduce it with the pages in `tests/auth_parity/` before
+  touching logic.
+- **Pending checkpoint mismatch**: `lh/store.blood` seals the pending state;
   a method mismatch must abort, not overwrite.
 
 ## Debugging rules
 
 - All diagnostics go to stderr (never stdout on `--json` paths).
 - Never log cookies, TOTP codes, or SAML tokens; refer to them by key name.
-- Wrap any new subprocess/Playwright/CDP failure in `MicrosoftSSOError` with a
-  recovery hint; no raw tracebacks to users.
+- Turn every new failure into a clear error with a recovery hint.
 
 ## Deep background
 

@@ -8,20 +8,20 @@ belong to the calling agent.
 
 ## Discover and wait
 
-Run the installed `lighthouse` command. Put `--json` on each leaf command;
+Run the installed `lh` command. Put `--json` on each leaf command;
 it is not a global option.
 
 ```bash
-lighthouse auth status --json
-lighthouse courses --json
-lighthouse quizzes COURSE_ID --json
-lighthouse quiz COURSE_ID QUIZ_ID --json
+lh auth status --json
+lh course list --json
+lh quiz list COURSE_ID --json
+lh quiz show COURSE_ID QUIZ_ID --json
 ```
 
-Check exit codes and parse stdout as one JSON document. Diagnostics go to
+Check exit codes and parse stdout as one JSON document: results are in `data`. Diagnostics go to
 stderr. Use course and quiz IDs from these results, rather than guessed names
 or question IDs. Quiz listings contain settings and dates, not attempt
-questions. Instructors' `quiz-questions` is a different permission-gated
+questions. `lh instructor quiz questions` is a different permission-gated
 surface, not a way to read a learner's attempt.
 
 The calling agent can repeat the quiz listing to discover newly visible
@@ -35,11 +35,13 @@ Before starting, check the quiz's dates, attempt allowance and time limit.
 An open attempt may resume instead of creating a new one:
 
 ```bash
-lighthouse student attempt status COURSE_ID QUIZ_ID --json
-lighthouse student attempt start COURSE_ID QUIZ_ID --yes --json
+lh student attempt status COURSE_ID QUIZ_ID --json
+lh student attempt start COURSE_ID QUIZ_ID --yes --allow-real-graded-attempt --json
 ```
 
-`--yes` allows the remote change without a terminal prompt. If the quiz has
+`--allow-real-graded-attempt` is required for every command that changes a real
+attempt (`start`, `answer`, `next`, `previous`, `submit`); the examples below
+leave it out of the text. `--yes` allows the change without a terminal prompt. If the quiz has
 not opened, a refusal may include `opens_at` (UTC) and
 `seconds_until_open`. Wait until then and recheck. Other refusals must be
 resolved, not treated as a countdown. `start --dry-run` only describes the
@@ -56,8 +58,8 @@ A successful start returns `attempt_id`, `page`, `questions`,
 needed:
 
 ```bash
-lighthouse student attempt page COURSE_ID QUIZ_ID --json
-lighthouse student attempt images COURSE_ID QUIZ_ID --json
+lh student attempt page COURSE_ID QUIZ_ID --json
+lh student attempt images COURSE_ID QUIZ_ID --json
 ```
 
 Each question has `question_id`, `number`, `text`, `kind`,
@@ -80,8 +82,9 @@ The answer object maps question IDs to the following values:
 For example, using synthetic IDs:
 
 ```bash
-lighthouse student attempt answer COURSE_ID QUIZ_ID \
-  --answers '{"101":"o2","102":["o11","o13"],"103":["four","six"]}' --yes --json
+lh student attempt answer COURSE_ID QUIZ_ID \
+  --answers '{"101":"o2","102":["o11","o13"],"103":["four","six"]}' \
+  --yes --allow-real-graded-attempt --json
 ```
 
 Questions omitted from the object keep their current answers. Each changed
@@ -115,8 +118,8 @@ this attempt"): nothing is sent, so complete that quiz through Brightspace.
 On the last page, after checking saved answers and the time remaining:
 
 ```bash
-lighthouse student attempt submit COURSE_ID QUIZ_ID --yes --json
-lighthouse student attempt verify COURSE_ID QUIZ_ID --json
+lh student attempt submit COURSE_ID QUIZ_ID --yes --allow-real-graded-attempt --json
+lh student attempt verify COURSE_ID QUIZ_ID --json
 ```
 
 Success includes `submitted: true`, the attempt identity and attempt number.
@@ -163,9 +166,8 @@ an unreadable checkpoint and inspect the remote attempt before recovery.
 `start` to create another graded attempt. Use it only after inspecting
 Brightspace and deliberately deciding that a new attempt is wanted.
 
-Errors currently include a human-readable `error`; some also include
-structured countdown or unanswered-question data. There is no versioned error
-code or recovery-action schema. Use the checkpoint's state/operation plus the
-error details, and stop on an unrecognized failure. Serialize commands for the
+A failure is `{"ok": false, "error": {"code": ..., "message": ...}, "details": ...}`;
+`details` can hold the countdown or the unanswered questions. Stop on a code you
+do not recognize, and never repeat a write after `unknown_outcome`. Serialize commands for the
 same course/quiz: the CLI locks each operation, but does not coordinate the
 intent of multiple independent agents across commands.

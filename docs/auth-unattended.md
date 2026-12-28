@@ -1,6 +1,6 @@
 # Unattended sign-in with a stored authenticator
 
-An opt-in way for an agent or script to keep using `lighthouse` past the
+An opt-in way for an agent or script to keep using `lh` past the
 ~5-day session limit without a person entering the password and a second
 factor.
 
@@ -16,7 +16,7 @@ factor.
 
 ## How it works
 
-- `lighthouse auth totp-setup` seals the secret of an authenticator app
+- `lh auth totp setup` seals the secret of an authenticator app
   registered on your Microsoft account. It is stored next to your saved
   username and password, bound to that username.
 - When a read (GET or HEAD, on the built-in Lighthouse connection) finds the
@@ -29,11 +29,11 @@ factor.
   answer keeps the 403.
 - The code is generated only after Microsoft starts the challenge
   (`BeginAuth`). It is submitted once and never shown.
-- `lighthouse auth login` uses the stored authenticator when you give no
+- `lh auth login` uses the stored authenticator when you give no
   `--totp` and no `--mfa-method` (or `--mfa-method app`), and the username
   matches the one the secret is bound to. It prints "Using the stored
   authenticator for verification." to stderr and never prompts for a code.
-- One sign-in runs at a time. Other `lighthouse` processes wait for it (up to
+- One sign-in runs at a time. Other `lh` processes wait for it (up to
   2 minutes) and then use the new session instead of signing in again.
 
 **What never signs in automatically:**
@@ -43,22 +43,20 @@ factor.
 - connections other than the built-in Lighthouse one.
 
 These fail with "Session expired" as before, and a write is never sent twice.
-Run `lighthouse auth login`, or any read command, to sign in. The reads a write
-command makes first, such as `submit` looking up the course and folder, are
+Run `lh auth login`, or any read command, to sign in. The reads a write
+command makes first, such as `assignment submit` looking up the course and folder, are
 ordinary reads: they can sign in, and the write then runs once with the new
 session.
 
 ## Setup
 
-You need an encryption key source (`LIGHTHOUSE_SECRETS_PASSPHRASE` or the OS
-keyring; see "Encryption key sources" in the README), and a POSIX system such
-as Linux or macOS, which can keep sign-ins one at a time across processes.
-Elsewhere `totp-setup` refuses and the other commands work as before.
+You need an encryption key source (`LH_SECRETS_PASSPHRASE` or the OS
+keyring).
 
 1. Sign in once and save your username and password:
 
    ```bash
-   lighthouse auth login --save-credentials
+   lh auth login --save-credentials
    ```
 
 2. Open <https://mysignins.microsoft.com/security-info> and choose **Add
@@ -68,13 +66,13 @@ Elsewhere `totp-setup` refuses and the other commands work as before.
 3. Store the secret. Paste it at the hidden prompt:
 
    ```bash
-   lighthouse auth totp-setup
+   lh auth totp setup
    ```
 
    Or pipe it on stdin, for example from a password manager:
 
    ```bash
-   pass show mahe/authenticator | lighthouse auth totp-setup --json
+   pass show mahe/authenticator | lh auth totp setup --json
    ```
 
    It accepts the bare base32 key or an `otpauth://totp/...` URI with SHA1,
@@ -88,7 +86,7 @@ Elsewhere `totp-setup` refuses and the other commands work as before.
    authenticator:
 
    ```bash
-   lighthouse auth login
+   lh auth login
    ```
 
    The first sign-in after setup can wait up to 30 seconds. The CLI never
@@ -96,8 +94,8 @@ Elsewhere `totp-setup` refuses and the other commands work as before.
 7. Check that it is configured:
 
    ```bash
-   lighthouse auth status --json
-   # {"valid": true, ..., "unattended_login": {"configured": true, "blocked": false}}
+   lh auth status --json
+   # {"ok": true, "data": {"valid": true, ..., "unattended_login": {"configured": true, "blocked": false}}}
    ```
 
 If step 6 fails with `code_rejected` while the phone app accepts the same
@@ -108,26 +106,26 @@ than one authenticator-app method, and the CLI cannot choose between them.
 
 | Command | What it does |
 |---------|--------------|
-| `lighthouse auth totp-setup [--json]` | Store the authenticator secret (hidden prompt or stdin). Needs saved credentials. Clears the breaker. Refuses to replace a stored secret it cannot read; run `totp-remove` first. JSON: `{"success": true, "configured": true}` |
-| `lighthouse auth totp-remove [--json]` | Delete the stored secret and the breaker state. Saved credentials and cookies stay. JSON: `{"success": true, "removed": true}` (`false` if nothing was stored) |
-| `lighthouse auth login [--json]` | With the stored authenticator configured, signs in with no prompt. Any `--totp`, or `--mfa-method sms\|call\|push\|choose\|auto`, keeps the person-driven flow |
-| `lighthouse auth status [--json]` | Signs in again if needed, like any read. Reports `renewed` and `unattended_login: {configured, blocked}` |
+| `lh auth totp setup [--json]` | Store the authenticator secret (hidden prompt or stdin). Needs saved credentials. Clears the breaker. Refuses to replace a stored secret it cannot read; run `totp remove` first. JSON `data`: `{"configured": true}` |
+| `lh auth totp remove [--json]` | Delete the stored secret and the breaker state. Saved credentials and cookies stay. JSON `data`: `{"removed": true}` (`false` if nothing was stored) |
+| `lh auth login [--json]` | With the stored authenticator configured, signs in with no prompt. Any `--totp`, or `--mfa-method sms\|call\|push\|choose\|auto`, keeps the person-driven flow |
+| `lh auth status [--json]` | Signs in again if needed, like any read. Reports `renewed` and `unattended_login: {configured, blocked}` |
 
 ## When automatic sign-in fails
 
-Failures are recorded in `relogin_state.json`, so a wrong password or secret
+Failures are recorded in `renewal.json`, so a wrong password or secret
 cannot cause repeated failed sign-ins on your account. The file holds only a
 category and timestamps. Commands then fail with:
 
 ```
-Session expired; automatic sign-in failed (<category>). Run: lighthouse auth login
+Session expired; automatic sign-in failed (<category>). Run: lh auth login
 ```
 
 | Category | Meaning | Effect | Fix |
 |----------|---------|--------|-----|
 | `credentials_rejected` | Microsoft rejected the saved username or password | Blocked | See "Password change" below |
-| `code_rejected` | Microsoft rejected the generated code | Blocked | Check the clock. If it was wrong, see "Clock" below. If it is right, register the app again and run `auth totp-setup` |
-| `method_unavailable` | The account offers no authenticator-app code method | Blocked | Register the app, then `auth totp-setup` |
+| `code_rejected` | Microsoft rejected the generated code | Blocked | Check the clock. If it was wrong, see "Clock" below. If it is right, register the app again and run `auth totp setup` |
+| `method_unavailable` | The account offers no authenticator-app code method | Blocked | Register the app, then `auth totp setup` |
 | `clock_skew` | No unused time step is available (the clock went back, or a fast clock used the steps ahead) | Blocked | See "Clock" below |
 | `interrupt` | Microsoft showed a page that needs a person (for example a security-info prompt) | Blocked | Sign in once in a browser, then `auth login` |
 | `unknown` | Anything else, including a corrupt state file or an automatic sign-in that was interrupted (it counts as failed until it finishes) | Blocked | `auth login` |
@@ -137,10 +135,10 @@ Session expired; automatic sign-in failed (<category>). Run: lighthouse auth log
 **While blocked**, automatic sign-in is refused without contacting Microsoft.
 These clear the block:
 
-- a successful `lighthouse auth login` with the stored authenticator (explicit
+- a successful `lh auth login` with the stored authenticator (explicit
   login is never refused by the breaker);
-- `lighthouse auth totp-setup`;
-- `lighthouse auth totp-remove`.
+- `lh auth totp setup`;
+- `lh auth totp remove`.
 
 A login by SMS, call or push gives you a session but leaves the block in place.
 
@@ -152,9 +150,9 @@ more than about 30 seconds off gives `code_rejected`. A clock that goes back
 past the last step used gives `clock_skew`. Both block automatic sign-in.
 
 To recover, fix the clock, then run `auth login`. A time step is never used
-twice, even after `auth totp-setup` with the same secret. So if a fast clock
+twice, even after `auth totp setup` with the same secret. So if a fast clock
 used steps ahead, `auth login` keeps giving `clock_skew` until the clock
-reaches them. To skip the wait, run `auth totp-remove`, then `auth totp-setup`
+reaches them. To skip the wait, run `auth totp remove`, then `auth totp setup`
 and `auth login`. Do that only once the clock is right: removing forgets which
 steps were used.
 
@@ -164,9 +162,9 @@ A plain `auth login` keeps using the saved password. After changing it, save
 the new one without typing it into the command line:
 
 ```bash
-read -rsp 'New password: ' LIGHTHOUSE_PASSWORD; echo
-LIGHTHOUSE_PASSWORD="$LIGHTHOUSE_PASSWORD" lighthouse auth login --save-credentials
-unset LIGHTHOUSE_PASSWORD
+read -rsp 'New password: ' LH_PASSWORD; echo
+LH_PASSWORD="$LH_PASSWORD" lh auth login --save-credentials
+unset LH_PASSWORD
 ```
 
 ## Security trade-off
@@ -174,7 +172,7 @@ unset LIGHTHOUSE_PASSWORD
 The password and the second factor sit in the same sealed store. Anyone who
 can unseal it can sign in to your whole MAHE Microsoft 365 account, not only
 Lighthouse. That means anyone with your OS keyring session, or with
-`LIGHTHOUSE_SECRETS_PASSPHRASE`. Use this only on a machine you control, and
+`LH_SECRETS_PASSPHRASE`. Use this only on a machine you control, and
 keep the passphrase out of shell history and shared files.
 
 The CLI never prints, logs or stores in plain text the secret, a generated
@@ -183,12 +181,12 @@ and time steps only move forward.
 
 ## Revoking
 
-1. `lighthouse auth totp-remove`
+1. `lh auth totp remove`
 2. At <https://mysignins.microsoft.com/security-info>, delete the
    authenticator app you registered for the CLI.
 3. If the machine or passphrase may be exposed, change your MAHE password and
-   delete `credentials.json` and `cookies.json` from the config directory
-   (`~/.config/lighthouse-cli/`, or `LIGHTHOUSE_CONFIG_DIR`).
+   delete `credentials.json` and `session.json` from the config directory
+   (`~/.config/lh/`, or `LH_CONFIG_DIR`).
 
 ## Out of scope
 
@@ -209,5 +207,5 @@ All in the config directory, mode `0600`:
 |------|----------|
 | `credentials.json` | Username and password (sealed) |
 | `authenticator.json` | Authenticator secret, its username and the last time step used (sealed). Plaintext metadata: kind, algorithm, digits, period |
-| `relogin_state.json` | Breaker state: blocked flag, category, timestamps. No secrets |
-| `relogin.lock` | Empty lock file that keeps sign-ins one at a time |
+| `renewal.json` | Breaker state: blocked flag, category, timestamps. No secrets |
+| `renewal.lock` | Empty lock file that keeps sign-ins one at a time |
