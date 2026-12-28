@@ -244,6 +244,23 @@ pub fn code_for_step(key: Vec<u8>, step: i64) -> str needs { lh.native.Native } 
     out
 }
 
+// A code to type into Microsoft's page while the authenticator is registered.
+// It has at least 10 seconds left and is never the code of `shown_step` again.
+pub fn setup_code(canonical: str, shown_step: i64) -> (str, i64) needs { lh.native.Native, std.sys.Clock } {
+    let secret = match parse_secret(canonical) {
+        .Ok(value) => value,
+        .Failed(_) => return ("", shown_step),
+    }
+    let now = lh.native.Native.now_unix()
+    let left = 30 - now % 30
+    if left < 10 || time_step(now) == shown_step {
+        std.time.sleep(std.time.millis(left * 1000 + 50))
+        now = lh.native.Native.now_unix()
+    }
+    let step = time_step(now)
+    (code_for_step(secret.key, step), step)
+}
+
 pub fn provide_stored_code(
     username: str,
     secret_b32: str,

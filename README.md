@@ -103,7 +103,8 @@ see [Microsoft sign-in](docs/auth-microsoft-sso.md).
   start/continue/uncertain states, handles enforced timers and expiry locally,
   and never automatically replays uncertain writes.
 - **Secrets:** passwords, session cookies, TOTP/OTP codes, SAML responses, and
-  decrypted credentials are never printed. Credentials and cookies are sealed
+  decrypted credentials are never printed, except the one code the guided setup
+  shows in the terminal. Credentials and cookies are sealed
   through the credential store using `LH_SECRETS_PASSPHRASE` (PBKDF2-HMAC-
   SHA256) or the OS keyring. Cookies are restricted to the four D2L session
   names and sent only to the built-in HTTPS origin.
