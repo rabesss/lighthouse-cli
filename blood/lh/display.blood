@@ -415,7 +415,9 @@ fn lower_latin(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || ascii_digit(b) || b == '.' || b == '_' || b == '-'
 }
 
-fn has_bare_secret_value(lower: str) -> bool {
+fn has_bare_secret_value(text: str) -> bool {
+    // Keys match in any case; "Password Security" is an ordinary title.
+    let lower = std.text.ascii_lower_str(text.clone())
     let i: u64 = 0
     while i < lower.len() {
         if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
@@ -426,8 +428,8 @@ fn has_bare_secret_value(lower: str) -> bool {
                     if v < lower.len() {
                         let mut_e = v
                         let has_digit = false
-                        while mut_e < lower.len() && lower_latin(lower.byte(mut_e)) {
-                            if ascii_digit(lower.byte(mut_e)) { has_digit = true }
+                        while mut_e < lower.len() && lower_latin(text.byte(mut_e)) {
+                            if ascii_digit(text.byte(mut_e)) { has_digit = true }
                             mut_e += 1
                         }
                         let count = mut_e - v
@@ -435,7 +437,7 @@ fn has_bare_secret_value(lower: str) -> bool {
                             if has_digit {
                                 return true
                             }
-                            let first = lower.byte(v)
+                            let first = text.byte(v)
                             if first >= 'a' && first <= 'z' && count >= 8 {
                                 return true
                             }
@@ -457,7 +459,9 @@ fn mixed_value_byte(b: u8) -> bool {
     (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || ascii_digit(b) || b == '_' || b == '-'
 }
 
-fn has_upper_secret_value(lower: str) -> bool {
+fn has_upper_secret_value(text: str) -> bool {
+    // Keys match in any case; the value keeps its own case.
+    let lower = std.text.ascii_lower_str(text.clone())
     let i: u64 = 0
     while i < lower.len() {
         if i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1)) {
@@ -467,20 +471,20 @@ fn has_upper_secret_value(lower: str) -> bool {
                     let v = skip_ws(lower, p)
                     if v < lower.len() {
                         let mut_u = v
-                        while mut_u < lower.len() && upper_value_byte(lower.byte(mut_u)) {
+                        while mut_u < lower.len() && upper_value_byte(text.byte(mut_u)) {
                             mut_u += 1
                         }
                         let upper_len = mut_u - v
                         if upper_len >= 2 {
-                            let next_ok = mut_u >= lower.len() || !(lower.byte(mut_u) >= 'a' && lower.byte(mut_u) <= 'z') && !ascii_digit(lower.byte(mut_u))
+                            let next_ok = mut_u >= lower.len() || !(text.byte(mut_u) >= 'a' && text.byte(mut_u) <= 'z') && !ascii_digit(text.byte(mut_u))
                             if next_ok {
                                 return true
                             }
                         }
                         let mut_m = v
                         let has_digit = false
-                        while mut_m < lower.len() && mixed_value_byte(lower.byte(mut_m)) {
-                            if ascii_digit(lower.byte(mut_m)) { has_digit = true }
+                        while mut_m < lower.len() && mixed_value_byte(text.byte(mut_m)) {
+                            if ascii_digit(text.byte(mut_m)) { has_digit = true }
                             mut_m += 1
                         }
                         if mut_m - v >= 3 && has_digit {
@@ -688,8 +692,8 @@ pub fn safe_display_text_str(value: str, fallback: str, max_len: u64) -> str {
     let lower = std.text.ascii_lower_str(candidate.clone())
     if has_quoted_secret_key(lower.clone()) ||
        has_secret_key_value(lower.clone(), 0) ||
-       has_bare_secret_value(lower.clone()) ||
-       has_upper_secret_value(lower.clone()) ||
+       has_bare_secret_value(candidate.clone()) ||
+       has_upper_secret_value(candidate.clone()) ||
        has_bearer_value(lower.clone()) ||
        has_key_only(lower.clone()) ||
        is_bare_secret_word(lower.clone()) ||
@@ -755,7 +759,7 @@ fn named_entity(name: str) -> Option<str> {
     if name == "nbsp" { return .Some(std.text.from_scalar(160)) }
     if name == "copy" { return .Some(std.text.from_scalar(169)) }
     if name == "reg" { return .Some(std.text.from_scalar(174)) }
-    if name == "mdash" { return .Some("–") }
+    if name == "mdash" { return .Some(std.text.from_scalar(8212)) }
     if name == "ndash" { return .Some("–") }
     if name == "hellip" { return .Some("…") }
     if name == "rsquo" { return .Some(std.text.from_scalar(8217)) }
@@ -1194,4 +1198,15 @@ pub fn http_status_phrase(status: u64) -> str {
     if status == 510 { return "Not Extended" }
     if status == 511 { return "Network Authentication Required" }
     "HTTP error"
+}
+
+test "an uppercase value after a secret word is hidden" {
+    assert safe_display_text_str("password ABCDEF", "hidden", 256) == "hidden"
+    assert safe_display_text_str("Password Security", "hidden", 256) == "Password Security"
+    assert safe_display_text_str("Token Ring", "hidden", 256) == "Token Ring"
+}
+
+test "mdash and ndash differ" {
+    assert html_unescape("a&mdash;b") == html_unescape("a&#8212;b")
+    assert html_unescape("a&ndash;b") == html_unescape("a&#8211;b")
 }

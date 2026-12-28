@@ -99,8 +99,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{case.id}\t{','.join(case.auth_rows)}\t{case.title}")
         print(f"{len(selected)} case(s)")
         return 0
+    if not selected:
+        print("error: no case matches the selection", file=sys.stderr)
+        return 2
 
-    native_bin = Path(args.native_bin).expanduser() if args.native_bin else None
+    native_bin = Path(args.native_bin).expanduser().resolve() if args.native_bin else None
     if native_bin is not None and not native_bin.is_file():
         print(f"error: native fixture binary not found: {native_bin}", file=sys.stderr)
         return 2
@@ -169,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                 "fail": "fail",
             }[native_state]
             print(
-                f"{'PASS' if ref_ok else 'FAIL'} {case.id:<42} "
+                f"{'PASS' if ref_ok and native_state != 'fail' else 'FAIL'} {case.id:<42} "
                 f"[{','.join(case.auth_rows)}] ref={'pass' if ref_ok else 'fail'} "
                 f"native={native_label} {elapsed:.2f}s"
             )

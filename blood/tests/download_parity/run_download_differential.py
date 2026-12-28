@@ -141,6 +141,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(selected)} case(s)")
         return 0
     if not selected:
+        print("error: no case matches the selection", file=sys.stderr)
+        return 2
+    if not selected:
         print("error: no download-parity cases matched the selection", file=sys.stderr)
         return 2
 
@@ -154,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        native_bin = Path(args.native_bin).expanduser()
+        native_bin = Path(args.native_bin).expanduser().resolve()
         if not native_bin.is_file():
             print(f"error: native fixture binary not found: {native_bin}", file=sys.stderr)
             return 2

@@ -122,7 +122,8 @@ def _assert_manifest_entry(
 def dl_01_basic_download(tc: TargetCase) -> dict[str, Any]:
     cookies, secrets = seed_cookies(tc)
     out = tc.root / "out"
-    lecture = b"PDF content here \x00\xff binary"
+    # Larger than the client's 1 MiB and 16 MiB internal buffers.
+    lecture = b"PDF content here \x00\xff binary" * (20 * 1024 * 1024 // 26)
     notes = b"notes body"
     fallback = b"no disposition \x01\xfe"
     lm_lecture = "2026-02-03T04:05:06Z"
@@ -252,7 +253,7 @@ def dl_01_basic_download(tc: TargetCase) -> dict[str, Any]:
         human,
         [
             "  [1/3] Unit 1/Sub 2/notes.txt (0 KB)",
-            "  [2/3] Unit 1/Lecture 1.pdf (0 KB)",
+            f"  [2/3] Unit 1/Lecture 1.pdf ({len(lecture) / 1024:.0f} KB)",
             "  [3/3] Unit 1/topic_12346 (0 KB)",
             f"Done: 3/3 files downloaded to {human_out / f'{COURSE_NAME}-{COURSE}'}",
         ],

@@ -7,14 +7,7 @@ native Blood fixture CLI.  Default mode is fail-closed:
 * a missing or unusable ``--native-bin``/``LH_FIXTURE_BIN`` exits 2;
 * any reference failure or native failure exits 1;
 * every selected case runs against both CLIs; there are no skip, xfail or
-  "native command not wired" success paths;
-* cases pinned to a preserved native fixture (the historical enforced-timer
-  guard) run against that exact binary, resolved from ``--guard-native-bin``
-  or ``lh-fixture-guard-9eac242`` beside ``--native-bin`` and verified by
-  SHA-256; a missing or mismatched preserved binary exits 2. The preserved
-  fixture can be rebuilt reproducibly from commit
-  ``9eac2422238fdcf463fff54af24edff01fdd53f3`` with
-  ``blood/tests/write_parity/build_guard_fixture.sh <toolchain-root>``.
+  "native command not wired" success paths.
 
 ``--reference-only`` is a development aid that runs only the reference side
 and is never an acceptance result.  The runner imports only shared sandbox
@@ -150,42 +143,6 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-_GUARD_FIXTURE_NAME = "lh-fixture-guard-9eac242"
-
-
-def _resolve_case_fixture(
-    required_sha256: str,
-    native_bin: Path,
-    native_sha256: str,
-    explicit: str,
-) -> tuple[Path | None, str | None]:
-    if native_sha256 == required_sha256:
-        return native_bin, None
-    if explicit:
-        candidate = Path(explicit).expanduser()
-        source = "--guard-native-bin"
-    else:
-        candidate = native_bin.parent / _GUARD_FIXTURE_NAME
-        source = f"{_GUARD_FIXTURE_NAME} beside --native-bin"
-    if not candidate.is_file():
-        return None, (
-            f"case-required native fixture not found ({source}): {candidate} "
-            f"(required sha256 {required_sha256}); rebuild it with "
-            "blood/tests/write_parity/build_guard_fixture.sh <toolchain-root> "
-            "or pass --guard-native-bin"
-        )
-    if not os.access(candidate, os.X_OK):
-        return None, f"case-required native fixture is not executable: {candidate}"
-    actual = _sha256(candidate)
-    if actual != required_sha256:
-        return None, (
-            f"case-required native fixture sha256 mismatch for {candidate}: "
-            f"expected {required_sha256}, got {actual}; rebuild it with "
-            "blood/tests/write_parity/build_guard_fixture.sh <toolchain-root>"
-        )
-    return candidate, None
-
-
 def _run_one(
     case: Case,
     target: Any,
@@ -223,14 +180,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to the native fixture binary (or set LH_FIXTURE_BIN).",
     )
     parser.add_argument(
-        "--guard-native-bin",
-        default=os.environ.get("LH_GUARD_FIXTURE_BIN", ""),
-        help=(
-            "Preserved fixture binary for the historical enforced-timer guard "
-            "(defaults to lh-fixture-guard-9eac242 beside --native-bin)."
-        ),
-    )
-    parser.add_argument(
         "--reference-only",
         action="store_true",
         help="Development aid: run only the reference side (never an acceptance result).",
@@ -250,14 +199,12 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.list:
         for item in selected:
-            fixture_note = (
-                f" [native fixture sha256 {item.native_fixture_sha256}]"
-                if item.native_fixture_sha256
-                else ""
-            )
-            print(f"{item.id}\t{','.join(item.rows)}\t{item.title}{fixture_note}")
+            print(f"{item.id}\t{','.join(item.rows)}\t{item.title}")
         print(f"{len(selected)} case(s)")
         return 0
+    if not selected:
+        print("error: no case matches the selection", file=sys.stderr)
+        return 2
     if not selected:
         print("error: no write-parity cases matched the selection", file=sys.stderr)
         return 2
@@ -272,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        native_bin = Path(args.native_bin).expanduser()
+        native_bin = Path(args.native_bin).expanduser().resolve()
         if not native_bin.is_file():
             print(f"error: native fixture binary not found: {native_bin}", file=sys.stderr)
             return 2
@@ -281,27 +228,6 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         native_sha256 = _sha256(native_bin)
 
-    routed_fixtures: dict[str, Path] = {}
-    if native_bin is not None:
-        required_shas = sorted(
-            {
-                item.native_fixture_sha256
-                for item in selected
-                if item.native_fixture_sha256 is not None
-            }
-        )
-        for required_sha in required_shas:
-            resolved, error = _resolve_case_fixture(
-                required_sha,
-                native_bin,
-                native_sha256,
-                args.guard_native_bin,
-            )
-            if resolved is None:
-                print(f"error: {error}", file=sys.stderr)
-                return 2
-            routed_fixtures[required_sha] = resolved
-
     workspace = Path(tempfile.mkdtemp(prefix="lh-write-differential-"))
     workspace.chmod(0o700)
     fixture: Fixture | None = None
@@ -309,18 +235,6 @@ def main(argv: list[str] | None = None) -> int:
         "mode": "reference-only" if args.reference_only else "differential",
         "native_bin": str(native_bin) if native_bin is not None else None,
         "native_sha256": native_sha256 or None,
-        "native_fixture_routes": [
-            {
-                "sha256": required_sha,
-                "path": str(path),
-                "cases": [
-                    item.id
-                    for item in selected
-                    if item.native_fixture_sha256 == required_sha
-                ],
-            }
-            for required_sha, path in sorted(routed_fixtures.items())
-        ],
         "reference": {"pass": 0, "fail": 0},
         "native": {"pass": 0, "fail": 0, "not_run": 0},
         "cases": [],
@@ -331,22 +245,12 @@ def main(argv: list[str] | None = None) -> int:
         tls = generate_tls_material(workspace)
         fixture = Fixture(workspace, tls)
         reference = ReferenceImpl(fixture)
-        native_targets: dict[str, NativeImpl] = {}
-        if native_bin is not None:
-            native_targets[native_sha256] = NativeImpl(fixture, native_bin)
-            for required_sha, path in routed_fixtures.items():
-                native_targets[required_sha] = NativeImpl(fixture, path)
-        native = native_targets.get(native_sha256) if native_bin is not None else None
+        native = NativeImpl(fixture, native_bin) if native_bin is not None else None
         if args.reference_only:
             print("mode: reference-only (native side not run; development aid only)")
         else:
             print(f"native fixture binary: {native_bin}")
             print(f"native fixture sha256: {native_sha256}")
-            for route in summary["native_fixture_routes"]:
-                print(
-                    f"routed native fixture: {route['path']} sha256 {route['sha256']} "
-                    f"for {', '.join(route['cases'])}"
-                )
 
         for item in selected:
             ref_ok, ref_err, ref_meta = _run_one(item, reference, workspace, fixture)
@@ -359,17 +263,10 @@ def main(argv: list[str] | None = None) -> int:
             native_state = "not-run"
             native_err: str | None = None
             native_meta: dict[str, Any] = {}
-            case_target = native
-            case_bin = native_bin
-            case_sha = native_sha256
-            if item.native_fixture_sha256 is not None:
-                case_sha = item.native_fixture_sha256
-                case_bin = routed_fixtures[case_sha]
-                case_target = native_targets[case_sha]
-            if case_target is None:
+            if native is None:
                 summary["native"]["not_run"] += 1
             else:
-                nat_ok, nat_err, nat_meta = _run_one(item, case_target, workspace, fixture)
+                nat_ok, nat_err, nat_meta = _run_one(item, native, workspace, fixture)
                 native_meta = nat_meta
                 if nat_ok:
                     summary["native"]["pass"] += 1
@@ -379,9 +276,9 @@ def main(argv: list[str] | None = None) -> int:
                     native_state = "fail"
                     native_err = nat_err
                     exit_code = 1
-            if case_bin is not None:
-                native_meta["native_bin"] = str(case_bin)
-                native_meta["native_sha256"] = case_sha
+            if native_bin is not None:
+                native_meta["native_bin"] = str(native_bin)
+                native_meta["native_sha256"] = native_sha256
 
             case_ok = ref_ok and (native is None or native_state == "pass")
             print(

@@ -28,6 +28,8 @@ pub enum HttpError {
     BodyTooLarge
     HeadersTooLarge
     FileRead
+    // The whole upload was sent but no reply arrived.
+    SentNoReply
     RequestFailed
 }
 
@@ -118,7 +120,7 @@ pub fn http_send(
     } else {
         "$origin$path"
     }
-    if max_body == 0 || max_body > 16777216 {
+    if max_body == 0 || max_body > 1073741824 {
         return .Err(.BadRequest)
     }
     if cookie.contains("\r") || cookie.contains("\n") {
@@ -133,7 +135,8 @@ pub fn http_send(
     let url_bytes = std.bytes.of_str(url)
     let header_bytes = std.bytes.of_str(headers)
     let resp_headers = Vec.filled<u8>(65536, 0)
-    let resp_body = Vec.filled<u8>(max_body, 0)
+    // Larger bodies are collected natively and taken in one piece.
+    let resp_body = Vec.filled<u8>(if max_body < 1048576 { max_body } else { 1048576 }, 0)
     let meta = Vec.filled<u64>(4, 0)
     let rc = lh.native.Native.http_request(
         method_bytes,
@@ -158,6 +161,22 @@ pub fn http_send(
                 status: meta[0],
                 headers: header_text,
                 body: resp_body.slice(0, body_len),
+            })
+        },
+        1 => {
+            let header_len = meta[1]
+            if header_len > resp_headers.len() || meta[2] > max_body {
+                return .Err(.RequestFailed)
+            }
+            let whole = Vec.filled<u8>(meta[2], 0)
+            if lh.native.Native.http_take_body(mut whole) != 0 {
+                return .Err(.RequestFailed)
+            }
+            let header_text = std.text.from_utf8_slice(resp_headers[..header_len]) ?? ""
+            .Ok(Response {
+                status: meta[0],
+                headers: header_text,
+                body: whole,
             })
         },
         -1 => .Err(.Tls),
@@ -203,7 +222,7 @@ pub fn http_send_file(
     } else {
         "$origin$path"
     }
-    if max_body == 0 || max_body > 16777216 {
+    if max_body == 0 || max_body > 1073741824 {
         return .Err(.BadRequest)
     }
     if cookie.contains("\r") || cookie.contains("\n") {
@@ -221,7 +240,8 @@ pub fn http_send_file(
     let path_bytes = std.bytes.of_str(file_path)
     let tail_bytes = std.bytes.of_str(tail)
     let resp_headers = Vec.filled<u8>(65536, 0)
-    let resp_body = Vec.filled<u8>(max_body, 0)
+    // Larger bodies are collected natively and taken in one piece.
+    let resp_body = Vec.filled<u8>(if max_body < 1048576 { max_body } else { 1048576 }, 0)
     let meta = Vec.filled<u64>(4, 0)
     let rc = lh.native.Native.http_request_file(
         method_bytes,
@@ -251,11 +271,28 @@ pub fn http_send_file(
                 body: resp_body.slice(0, body_len),
             })
         },
+        1 => {
+            let header_len = meta[1]
+            if header_len > resp_headers.len() || meta[2] > max_body {
+                return .Err(.RequestFailed)
+            }
+            let whole = Vec.filled<u8>(meta[2], 0)
+            if lh.native.Native.http_take_body(mut whole) != 0 {
+                return .Err(.RequestFailed)
+            }
+            let header_text = std.text.from_utf8_slice(resp_headers[..header_len]) ?? ""
+            .Ok(Response {
+                status: meta[0],
+                headers: header_text,
+                body: whole,
+            })
+        },
         -1 => .Err(.Tls),
         -2 => .Err(.Network),
         -3 => .Err(.BodyTooLarge),
         -4 => .Err(.HeadersTooLarge),
         -6 => .Err(.FileRead),
+        -7 => .Err(.SentNoReply),
         _ => .Err(.RequestFailed),
     }
 }
@@ -315,6 +352,7 @@ pub fn failure_message(err: HttpError) -> str {
         .MissingRoute => "Test transport route is not configured.",
         .FixtureConfig => "Test transport is not configured.",
         .FileRead => "Could not read file.",
+        .SentNoReply => "Network error. Check your connection and try again.",
         .RequestFailed => "Network error. Check your connection and try again.",
     }
 }

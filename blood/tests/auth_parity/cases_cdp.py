@@ -2,7 +2,7 @@
 
 These cases exercise the actual HTTP discovery server and WebSocket exchange
 inside the private namespace.  Both CLIs must complete a real
-``Network.getAllCookies`` request/reply against the local fixture; network
+``Storage.getCookies`` request/reply against the local fixture; network
 failures, malformed handshakes, invalid replies, and cookie policy edge cases
 must fail closed or succeed with the same semantic state.
 """
@@ -94,7 +94,7 @@ def _assert_real_ws_exchange(snapshot: dict[str, Any]) -> None:
     requests = snapshot["client_requests"]
     if len(requests) != 1 or not isinstance(requests[0], dict):
         raise AssertionError("CDP client did not send exactly one JSON request")
-    if requests[0].get("id") != 1 or requests[0].get("method") != "Network.getAllCookies":
+    if requests[0].get("id") != 1 or requests[0].get("method") != snapshot["expected_method"]:
         raise AssertionError("CDP client request payload mismatch")
     if snapshot["replies_sent"] != 1:
         raise AssertionError("CDP fixture did not send one reply")
@@ -128,7 +128,7 @@ def refresh_cdp_websocket_success_json(tc: TargetCase) -> dict[str, Any]:
     expected, entries = _host_only_entries("C16W")
     secrets = synthetic_secret_map(expected)
     tc.fixture.reset(whoami_scenario(expected))
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = tc.run(
             ["auth", "refresh", "--cdp-port", str(cdp.port), "--json"]
         )
@@ -161,7 +161,7 @@ def refresh_cdp_success_env_human_localhost(tc: TargetCase) -> dict[str, Any]:
     expected, entries = _host_only_entries("C16H")
     secrets = synthetic_secret_map({**old, **expected})
     tc.fixture.reset(whoami_scenario(expected))
-    with CdpFixture(
+    with CdpFixture(legacy=not tc.is_native,
         mode="success", cookies=entries, advertise_host="localhost"
     ) as cdp:
         result = tc.run(
@@ -204,7 +204,7 @@ def refresh_cdp_success_clears_pending(tc: TargetCase) -> dict[str, Any]:
         **synthetic_secret_map(expected),
     }
     tc.fixture.reset(whoami_scenario(expected))
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = tc.run(
             ["auth", "refresh", "--cdp-port", str(cdp.port), "--json"],
             extra_env=flow_env(tc, pending_flow),
@@ -242,7 +242,7 @@ def refresh_cdp_invalid_session_preserves_pending(tc: TargetCase) -> dict[str, A
         **synthetic_secret_map(expected),
     }
     tc.fixture.reset(whoami_scenario(expected, valid=False))
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = tc.run(
             ["auth", "refresh", "--cdp-port", str(cdp.port), "--json"],
             extra_env=flow_env(tc, pending_flow),
@@ -282,7 +282,7 @@ def refresh_cdp_missing_cookies_preserve_state(tc: TargetCase) -> dict[str, Any]
         _entry("d2lIgnored", "non-session-value"),
     ]
     tc.fixture.reset(whoami_scenario(old))
-    with CdpFixture(mode="missing_cookies", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="missing_cookies", cookies=entries) as cdp:
         result = tc.run(["auth", "refresh", "--cdp-port", str(cdp.port), "--json"])
         snapshot = cdp.snapshot()
     _assert_reference_error(
@@ -317,7 +317,7 @@ def refresh_cdp_no_usable_cookies(tc: TargetCase) -> dict[str, Any]:
         {"name": "d2lSessionVal", "value": 1, "domain": "lighthouse.manipal.edu"},
     ]
     tc.fixture.reset(whoami_scenario(old))
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = tc.run(["auth", "refresh", "--cdp-port", str(cdp.port), "--json"])
         snapshot = cdp.snapshot()
     _assert_reference_error(
@@ -371,7 +371,7 @@ def refresh_cdp_cookie_domain_precedence(tc: TargetCase) -> dict[str, Any]:
     expected["d2lSecureSessionVal"] = base["d2lSecureSessionVal"]
     secrets = synthetic_secret_map(expected)
     tc.fixture.reset(whoami_scenario(expected))
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = tc.run(["auth", "refresh", "--cdp-port", str(cdp.port), "--json"])
         snapshot = cdp.snapshot()
     _assert_success_payload(result, {"cookies": list(COOKIE_NAMES)})
@@ -397,7 +397,7 @@ def refresh_cdp_malformed_handshake(tc: TargetCase) -> dict[str, Any]:
     modes = ("malformed_handshake", "upgrade_403", "close_after_upgrade")
     for mode in modes:
         tc.fixture.reset(whoami_scenario(old))
-        with CdpFixture(mode=mode) as cdp:
+        with CdpFixture(legacy=not tc.is_native, mode=mode) as cdp:
             result = tc.run(
                 ["auth", "refresh", "--cdp-port", str(cdp.port), "--json"]
             )
@@ -444,7 +444,7 @@ def refresh_cdp_malformed_replies(tc: TargetCase) -> dict[str, Any]:
     modes = ("malformed_json", "non_object")
     for mode in modes:
         tc.fixture.reset(whoami_scenario(old))
-        with CdpFixture(mode=mode) as cdp:
+        with CdpFixture(legacy=not tc.is_native, mode=mode) as cdp:
             result = tc.run(
                 ["auth", "refresh", "--cdp-port", str(cdp.port), "--json"]
             )
@@ -468,7 +468,7 @@ def refresh_cdp_malformed_replies(tc: TargetCase) -> dict[str, Any]:
         if (
             len(requests) != 1
             or not isinstance(requests[0], dict)
-            or requests[0].get("method") != "Network.getAllCookies"
+            or requests[0].get("method") != snapshot["expected_method"]
         ):
             raise AssertionError(f"CDP request payload mismatch for {mode}")
         if snapshot["replies_sent"] != 1:
@@ -492,7 +492,7 @@ def refresh_cdp_cookie_shape_no_usable(tc: TargetCase) -> dict[str, Any]:
     _assert_import_ok(tc, old)
     cookies_before = tc.cookie_file.read_bytes()
     tc.fixture.reset(whoami_scenario(old))
-    with CdpFixture(mode="invalid_shape") as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="invalid_shape") as cdp:
         result = tc.run(["auth", "refresh", "--cdp-port", str(cdp.port), "--json"])
         snapshot = cdp.snapshot()
     _assert_reference_error(
@@ -521,7 +521,7 @@ def refresh_cdp_receive_timeout(tc: TargetCase) -> dict[str, Any]:
     _assert_import_ok(tc, old)
     cookies_before = tc.cookie_file.read_bytes()
     tc.fixture.reset(whoami_scenario(old))
-    with CdpFixture(mode="no_reply") as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="no_reply") as cdp:
         result = tc.run(
             ["auth", "refresh", "--cdp-port", str(cdp.port), "--json"],
             timeout=30.0,
@@ -543,7 +543,7 @@ def refresh_cdp_receive_timeout(tc: TargetCase) -> dict[str, Any]:
     if (
         len(requests) != 1
         or not isinstance(requests[0], dict)
-        or requests[0].get("method") != "Network.getAllCookies"
+        or requests[0].get("method") != snapshot["expected_method"]
     ):
         raise AssertionError("timeout CDP request payload mismatch")
     if tc.cookie_file.read_bytes() != cookies_before:

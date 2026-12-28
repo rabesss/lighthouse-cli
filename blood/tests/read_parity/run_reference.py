@@ -109,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(selected)} case(s)")
         return 0
     if not selected:
+        print("error: no case matches the selection", file=sys.stderr)
+        return 2
+    if not selected:
         print("error: no read-parity cases matched the selection", file=sys.stderr)
         return 2
 

@@ -1442,9 +1442,6 @@ priv fn math_children(html: str) -> Option<Vec<MathChild>> {
         let gt = tag_end(html.clone(), start) ?? return .None
         let attrs = parse_tag_attrs(html.clone(), i, gt)
         if opening_is_self_closing(html.clone(), gt) {
-            if gt + 1 >= html.len() {
-                return .None
-            }
             out.push(MathChild {
                 name: name.clone(),
                 attrs: attrs,

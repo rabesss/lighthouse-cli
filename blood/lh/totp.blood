@@ -129,7 +129,9 @@ priv fn secret_from_uri(text: str) -> ParseOutcome {
     if !lowered.starts_with("otpauth://") {
         return .Failed(INVALID_URI)
     }
-    let rest = text[10..]
+    // A fragment is never part of the query.
+    let uri_end = std.text.find(text.clone(), "#") ?? text.len()
+    let rest = text[10..uri_end]
     let rest_len = rest.len()
     let auth_end = 0
     while auth_end < rest_len && rest.byte(auth_end) != '/' && rest.byte(auth_end) != '?' &&
@@ -289,5 +291,14 @@ pub fn provide_stored_code(
         .IoError => return .Failed { message: "Local sign-in data could not be read or written.", category: "store" },
         .CryptoError => return .Failed { message: "Local sign-in data could not be read or written.", category: "store" },
     }
-    .Ok(code_for_step(parsed.key.clone(), use_step))
+    let code = code_for_step(parsed.key.clone(), use_step)
+    if code.is_empty() {
+        return .Failed { message: "Command failed.", category: "store" }
+    }
+    .Ok(code)
+}
+
+test "a secret in the fragment is not read" {
+    assert !(secret_from_uri("otpauth://totp/a#?secret=JBSWY3DPEHPK3PXP") is .Ok(_)) // pragma: allowlist secret
+    assert secret_from_uri("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP#x") is .Ok(_) // pragma: allowlist secret
 }

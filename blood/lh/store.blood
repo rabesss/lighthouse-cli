@@ -531,13 +531,12 @@ pub fn load_session_status(origin: str) -> SessionRead needs { lh.native.Native,
     let lock = acquire_sign_in_lock(120000)
     match lock {
         .Ok(fd) => {
-            let reread = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) ?? return .LegacyIgnored
-            let reread_text = reread.to_str() ?? return .LegacyIgnored
-            let reread_value = try {
-                std.json.Value.parse(reread_text)?
-            } catch {
-                std.json.Bad { .. } => return .LegacyIgnored,
+            let reread_opt = read_session_value(path)
+            if reread_opt is .None {
+                release_sign_in_lock(fd)
+                return .LegacyIgnored
             }
+            let reread_value = reread_opt ?? return .LegacyIgnored
             if reread_value.is_object() &&
                (reread_value.get_view("version") is .Some(_) || reread_value.get_view("purpose") is .Some(_)) {
                 release_sign_in_lock(fd)
@@ -552,6 +551,17 @@ pub fn load_session_status(origin: str) -> SessionRead needs { lh.native.Native,
         },
         _ => .LegacyIgnored,
     }
+}
+
+priv fn read_session_value(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) ?? return .None
+    let text = raw.to_str() ?? return .None
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(parsed)
 }
 
 priv fn keyring_get_key(create: bool) -> Option<Vec<u8>> needs { lh.native.Native } {

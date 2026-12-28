@@ -384,7 +384,7 @@ def _assert_cdp_exchange(snapshot: dict[str, Any], label: str) -> None:
         len(requests) != 1
         or not isinstance(requests[0], dict)
         or requests[0].get("id") != 1
-        or requests[0].get("method") != "Network.getAllCookies"
+        or requests[0].get("method") != snapshot["expected_method"]
     ):
         raise AssertionError(f"{label}: CDP client request payload mismatch")
     if snapshot["replies_sent"] != 1:
@@ -1343,7 +1343,7 @@ def read_missing_cookies_mismatch_no_browser(tc: TargetCase) -> dict[str, Any]:
         },
     )
     expected, entries = _mixed_scope_entries("S24M")
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = run_grade_list(
             tc,
             str(course),
@@ -1421,7 +1421,7 @@ def read_expiry_mismatch_cdp_mixed_scope(tc: TargetCase) -> dict[str, Any]:
             ("GET", values_path): values_route,
         },
     )
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = run_grade_list(
             tc,
             str(course),

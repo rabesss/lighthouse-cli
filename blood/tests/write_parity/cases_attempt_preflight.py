@@ -641,6 +641,8 @@ def att_01_attempt_start_not_open(tc: Any) -> dict[str, Any]:
     ]
     results: dict[str, Any] = {}
     for name, opens_at, expect_relative in scenarios:
+        if expect_relative:  # the clock starts with the scenario, not the test
+            opens_at += int(time.time()) - now_base
         label = f"not-open-{name}"
         countdown = f"\tStartCountdown({_countdown_ticks(opens_at)});"
         summary = _summary_page(
@@ -776,6 +778,8 @@ def att_01_attempt_start_not_open_human(tc: Any) -> dict[str, Any]:
     ]
     results: dict[str, Any] = {}
     for name, opens_at, expect_relative in scenarios:
+        if expect_relative:  # the clock starts with the scenario, not the test
+            opens_at += int(time.time()) - now_base
         label = f"not-open-human-{name}"
         countdown = f"\tStartCountdown({_countdown_ticks(opens_at)});"
         summary = _summary_page(

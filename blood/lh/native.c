@@ -43,17 +43,45 @@ int lh_cleanse(uint8_t *buf, size_t n) {
     return 1;
 }
 
+// Deriving a key takes about 0.2 s of CPU, and a command that reads many
+// courses opens the same sealed file once per request. The last few keys are
+// kept for the life of the process, found by a digest of their inputs.
 int lh_pbkdf2(const uint8_t *pass, size_t pass_len,
               const uint8_t *salt, size_t salt_len,
-              uint64_t iterations, uint8_t *out, size_t out_len) {
+              uint64_t iterations,
+              uint8_t *out, size_t out_len) {
+    static struct { uint8_t id[32]; uint8_t key[32]; int used; } kept[4];
+    static unsigned next;
     if (!pass || !salt || !out || pass_len > (size_t)INT32_MAX ||
-        salt_len > (size_t)INT32_MAX || out_len == 0 || out_len > 1024 ||
-        iterations < 100000 || iterations > 2000000) {
+        salt_len > (size_t)INT32_MAX || iterations < 100000 || iterations > 2000000 ||
+        out_len != sizeof kept[0].key) {
         return 0;
     }
-    return PKCS5_PBKDF2_HMAC((const char *)pass, (int)pass_len,
-                             salt, (int)salt_len, (int)iterations,
-                             EVP_sha256(), (int)out_len, out) == 1 ? 1 : 0;
+    uint64_t numbers[2] = { (uint64_t)pass_len, iterations };
+    uint8_t id[32];
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+             EVP_DigestUpdate(ctx, numbers, sizeof numbers) == 1 &&
+             EVP_DigestUpdate(ctx, pass, pass_len) == 1 &&
+             EVP_DigestUpdate(ctx, salt, salt_len) == 1 &&
+             EVP_DigestFinal_ex(ctx, id, NULL) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok) return 0;
+    for (unsigned i = 0; i < 4; i++) {
+        if (kept[i].used && memcmp(kept[i].id, id, sizeof id) == 0) {
+            memcpy(out, kept[i].key, out_len);
+            return 1;
+        }
+    }
+    if (PKCS5_PBKDF2_HMAC((const char *)pass, (int)pass_len, salt, (int)salt_len,
+                          (int)iterations, EVP_sha256(), (int)out_len, out) != 1) {
+        return 0;
+    }
+    memcpy(kept[next].id, id, sizeof id);
+    memcpy(kept[next].key, out, out_len);
+    kept[next].used = 1;
+    next = (next + 1) % 4;
+    return 1;
 }
 
 int lh_aes_gcm_seal(const uint8_t *key, size_t key_len,
@@ -320,6 +348,52 @@ static int method_is_post(const uint8_t *method, size_t n) {
 // 0 ok, -1 TLS/certificate failure, -2 network/transport failure,
 // -3 response body over limit, -4 response headers over limit,
 // -5 invalid request or TLS setup failure.
+// A response body larger than the caller's buffer waits here until
+// lh_http_take_body; the CLI makes one request at a time.
+static GByteArray *lh_spill;
+
+// Reads share one session, so its open connection and the loaded certificate
+// store are reused. A write always gets a new one: a kept connection that the
+// server has already closed would leave the write's outcome unknown.
+static SoupSession *lh_read_session;
+static guint lh_read_session_secs;
+
+static SoupSession *lh_session_new(guint secs) {
+    SoupSession *session = soup_session_new();
+    soup_session_set_proxy_resolver(session, NULL);
+    soup_session_set_timeout(session, secs);
+    if (lh_ca_path) {
+        GError *err = NULL;
+        GTlsDatabase *trust = g_tls_file_database_new(lh_ca_path, &err);
+        if (!trust) {
+            g_clear_error(&err);
+            g_object_unref(session);
+            return NULL;
+        }
+        soup_session_set_tls_database(session, trust);
+        g_object_unref(trust);
+    }
+    return session;
+}
+
+static SoupSession *lh_session_take(int is_read, guint secs) {
+    if (!is_read) return lh_session_new(secs);
+    if (lh_read_session && lh_read_session_secs == secs) {
+        SoupSession *session = lh_read_session;
+        lh_read_session = NULL;
+        return session;
+    }
+    g_clear_object(&lh_read_session);
+    return lh_session_new(secs);
+}
+
+// Only a read whose reply was received in full gives its session back.
+static void lh_session_keep(SoupSession *session, guint secs) {
+    g_clear_object(&lh_read_session);
+    lh_read_session = session;
+    lh_read_session_secs = secs;
+}
+
 static int lh_http_execute(const uint8_t *method, size_t method_len,
                            const uint8_t *url, size_t url_len,
                            const uint8_t *headers, size_t headers_len,
@@ -351,24 +425,15 @@ static int lh_http_execute(const uint8_t *method, size_t method_len,
             return -5;
         }
     }
-    SoupSession *session = soup_session_new();
-    soup_session_set_proxy_resolver(session, NULL);
     uint64_t secs = timeout_ms == 0 ? 30 : (timeout_ms + 999) / 1000;
     if (secs == 0) secs = 1;
     if (secs > 600) secs = 600;
-    soup_session_set_timeout(session, (guint)secs);
-    if (lh_ca_path) {
-        GError *err = NULL;
-        GTlsDatabase *trust = g_tls_file_database_new(lh_ca_path, &err);
-        if (!trust) {
-            g_clear_error(&err);
-            g_object_unref(session);
-            g_free(method_s);
-            g_free(url_s);
-            return -5;
-        }
-        soup_session_set_tls_database(session, trust);
-        g_object_unref(trust);
+    int is_read = !upload && strcmp(method_s, "GET") == 0;
+    SoupSession *session = lh_session_take(is_read, (guint)secs);
+    if (!session) {
+        g_free(method_s);
+        g_free(url_s);
+        return -5;
     }
     SoupMessage *msg = soup_message_new(method_s, url_s);
     g_free(method_s);
@@ -476,12 +541,21 @@ static int lh_http_execute(const uint8_t *method, size_t method_len,
     }
     size_t b_at = 0;
     int b_overflow = 0;
+    GByteArray *spill = NULL;
+    // A declared length over the limit is refused without reading the body.
+    SoupMessageHeaders *resp_h = soup_message_get_response_headers(msg);
+    if (status >= 200 && status < 300 &&
+        soup_message_headers_get_encoding(resp_h) == SOUP_ENCODING_CONTENT_LENGTH) {
+        goffset declared = soup_message_headers_get_content_length(resp_h);
+        if (declared > 0 && (uint64_t)declared > max_body) b_overflow = 1;
+    }
     uint8_t chunk[8192];
-    for (;;) {
+    while (!b_overflow) {
         gssize got = g_input_stream_read(stream, chunk, sizeof chunk, NULL, &err);
         if (got < 0) {
             int code = (err && err->domain == G_TLS_ERROR) ? -1 : -2;
             g_clear_error(&err);
+            if (spill) g_byte_array_unref(spill);
             g_input_stream_close(stream, NULL, NULL);
             g_object_unref(stream);
             g_object_unref(msg);
@@ -490,23 +564,44 @@ static int lh_http_execute(const uint8_t *method, size_t method_len,
         }
         if (got == 0) break;
         size_t add = (size_t)got;
-        if (add > max_body || add > resp_body_cap ||
-            b_at > max_body - add || b_at > resp_body_cap - add) {
+        if (add > max_body || b_at > max_body - add) {
             b_overflow = 1;
             break;
         }
-        memcpy(resp_body + b_at, chunk, add);
+        if (!spill && add > resp_body_cap - b_at) {
+            spill = g_byte_array_new();
+            g_byte_array_append(spill, resp_body, (guint)b_at);
+        }
+        if (spill) g_byte_array_append(spill, chunk, (guint)add);
+        else memcpy(resp_body + b_at, chunk, add);
         b_at += add;
     }
     g_input_stream_close(stream, NULL, NULL);
     g_object_unref(stream);
     g_object_unref(msg);
-    g_object_unref(session);
+    if (is_read && !b_overflow) lh_session_keep(session, (guint)secs);
+    else g_object_unref(session);
     meta[0] = status;
     meta[1] = (uint64_t)h_at;
     meta[2] = (uint64_t)b_at;
     meta[3] = 0;
-    return b_overflow ? -3 : 0;
+    if (b_overflow) {
+        if (spill) g_byte_array_unref(spill);
+        return -3;
+    }
+    lh_spill = spill;
+    return spill ? 1 : 0;
+}
+
+// Hands over the body of the last request that returned 1.
+int lh_http_take_body(uint8_t *out, size_t out_len) {
+    GByteArray *spill = lh_spill;
+    lh_spill = NULL;
+    if (!spill) return -1;
+    int ok = out && out_len == spill->len;
+    if (ok) memcpy(out, spill->data, out_len);
+    g_byte_array_unref(spill);
+    return ok ? 0 : -1;
 }
 
 int lh_http_request(const uint8_t *method, size_t method_len,
@@ -672,7 +767,7 @@ int lh_http_request_file(const uint8_t *method, size_t method_len,
     total += (uint64_t)tail_len;
     if (total == 0) return -5;
     char *path_s = g_strndup((const char *)file_path, file_path_len);
-    int fd = open(path_s, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path_s, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     g_free(path_s);
     if (fd < 0) return -6;
     struct stat st;
@@ -691,6 +786,12 @@ int lh_http_request_file(const uint8_t *method, size_t method_len,
                              NULL, 0, G_INPUT_STREAM(upload), (gssize)total,
                              timeout_ms, max_body, resp_headers, resp_headers_cap,
                              resp_body, resp_body_cap, meta, meta_count);
+    // Once the whole body was handed to the connection the server may have
+    // accepted it, so a lost reply is an unknown outcome, not a failed request.
+    if ((rc == -1 || rc == -2) && upload->head_at == upload->head_len &&
+        upload->file_at == upload->file_len && upload->tail_at == upload->tail_len) {
+        rc = -7;
+    }
     g_object_unref(upload);
     return rc;
 }
@@ -701,6 +802,7 @@ typedef struct {
     size_t reply_cap;
     size_t reply_len;
     gboolean done;
+    gboolean connect_finished;
     gboolean timed_out;
     gboolean overflow;
 } WsExchange;
@@ -708,6 +810,7 @@ typedef struct {
 static void ws_connected(GObject *source, GAsyncResult *res, gpointer data) {
     WsExchange *ex = data;
     ex->socket = soup_session_websocket_connect_finish(SOUP_SESSION(source), res, NULL);
+    ex->connect_finished = TRUE;
     ex->done = TRUE;
 }
 
@@ -752,7 +855,12 @@ uint64_t lh_ws_exchange(const uint8_t *url, size_t url_len,
         memchr(url, 0, url_len) != NULL || memchr(request, 0, request_len) != NULL)
         return 0;
     char *url_s = g_strndup((const char *)url, url_len);
-    if (!g_str_has_prefix(url_s, "ws://127.0.0.1:")) {
+    // The port must be digits followed by the path, so nothing after the
+    // prefix can turn the loopback address into user information.
+    static const char ws_prefix[] = "ws://127.0.0.1:";
+    const char *port = url_s + sizeof ws_prefix - 1;
+    if (!g_str_has_prefix(url_s, ws_prefix) ||
+        strspn(port, "0123456789") == 0 || port[strspn(port, "0123456789")] != '/') {
         g_free(url_s);
         return 0;
     }
@@ -764,19 +872,25 @@ uint64_t lh_ws_exchange(const uint8_t *url, size_t url_len,
         g_object_unref(session);
         return 0;
     }
+    soup_message_add_flags(msg, SOUP_MESSAGE_NO_REDIRECT);
     if (timeout_ms == 0) timeout_ms = 5000;
     if (timeout_ms > 60000) timeout_ms = 60000;
     WsExchange ex = {0};
     ex.reply = reply;
     ex.reply_cap = reply_cap;
+    GCancellable *cancel = g_cancellable_new();
     soup_session_websocket_connect_async(session, msg, NULL, NULL, G_PRIORITY_DEFAULT,
-                                         NULL, ws_connected, &ex);
+                                         cancel, ws_connected, &ex);
     guint timer = g_timeout_add((guint)timeout_ms, ws_timed_out, &ex);
     while (!ex.done) g_main_context_iteration(NULL, TRUE);
-    if (!ex.timed_out) g_source_remove(timer);
+    if (ex.timed_out) g_cancellable_cancel(cancel);
+    else g_source_remove(timer);
+    // ws_connected still points at ex, so it must have run before returning.
+    while (!ex.connect_finished) g_main_context_iteration(NULL, TRUE);
+    g_object_unref(cancel);
     g_object_unref(msg);
     g_object_unref(session);
-    if (!ex.socket || ex.overflow) {
+    if (!ex.socket || ex.timed_out) {
         if (ex.socket) g_object_unref(ex.socket);
         return 0;
     }

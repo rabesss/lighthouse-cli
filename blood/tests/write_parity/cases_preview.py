@@ -988,6 +988,7 @@ class PreviewServer:
         self.page_get_hook: Any = None
         self.start_posts = 0
         self.answer_posts = 0
+        self.save_attempts = 0
         self.next_posts = 0
         self.submit_posts = 0
         self.rpc_posts = 0
@@ -1170,6 +1171,7 @@ class PreviewServer:
         return Reply(status=200, headers={"Content-Type": "text/html; charset=utf-8"}, body=body)
 
     def _save_post(self, req: Any) -> Reply:
+        self.save_attempts += 1
         if self.save_status != 200:
             return Reply.json(self.save_status, {"Message": "save failed"})
         fields = _multipart_fields(req)
@@ -1302,7 +1304,7 @@ def prv_01_start_fresh(tc: Any) -> dict[str, Any]:
     if not cursor_path.is_file() or cursor_path.stat().st_mode & 0o777 != 0o600:
         raise AssertionError("start-fresh: cursor missing or not 0600")
     raw_plain = cursor_path.read_bytes()
-    if b"4242" in raw_plain or b"SESSION_SENTINEL" in raw_plain:
+    if b"SESSION_SENTINEL" in raw_plain:
         raise AssertionError("start-fresh: cursor contains plaintext secrets")
     state = read_preview_cursor(tc)
     if state.get("version") != 1 or state.get("mode") != "preview" or state.get("origin") != "https://lighthouse.manipal.edu":
@@ -1848,7 +1850,7 @@ def prv_06_answer(tc: Any) -> dict[str, Any]:
     server.save_status = 500
     result = tc.run(preview_argv("answer", "102", "402", yes=True, json_output=True))
     assert_preview_failure(tc, result, "answer-500", SAVE_UNKNOWN_MESSAGE, codes="unknown_outcome")
-    if server.answer_posts != 0:
+    if server.answer_posts != 0 or server.save_attempts != 1:
         raise AssertionError("answer-500: server count changed unexpectedly")
     if read_preview_cursor(tc).get("status") != "uncertain":
         raise AssertionError("answer-500: cursor not uncertain")

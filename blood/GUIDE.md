@@ -155,6 +155,18 @@ Diff parity suites compare the real Python reference CLI (tree at revision
 binary using synthetic local HTTPS fixtures only:
 
 ```bash
+# get the pinned compiler and build the test binary
+bash blood/tools/setup-toolchain.sh /path/to/toolchain
+bash blood/build.sh /path/to/toolchain fixture
+
+# install the Python CLI's pinned packages (Python 3.12)
+python3 -m pip install --target /tmp/lh-ref-deps -r blood/tests/requirements-reference.txt
+python3 -m pip install --target /tmp/lh-ref-ws-deps -r blood/tests/requirements-reference-ws.txt
+
+# run every suite, six cases at a time
+PYTHONPATH=/tmp/lh-ref-deps:/tmp/lh-ref-ws-deps:. \
+  python3 blood/tests/run_all.py --native-bin /path/to/toolchain/lh-fixture --jobs 6
+
 # run a focused differential suite or case filter
 PYTHONPATH=/tmp/lh-ref-deps:/tmp/lh-ref-ws-deps:. \
   python3 blood/tests/cli_parity/run_cli_differential.py \

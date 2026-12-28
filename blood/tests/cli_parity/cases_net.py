@@ -318,7 +318,13 @@ def _race_concurrent_pairs(
                     )
                     for _ in range(2)
                 ]
-                outputs = [proc.communicate(timeout=30) for proc in procs]
+                try:
+                    outputs = [proc.communicate(timeout=30) for proc in procs]
+                finally:
+                    for proc in procs:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
                 requests = tc.fixture.state.since(mark)
                 results = [
                     Result(

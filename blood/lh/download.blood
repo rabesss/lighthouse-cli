@@ -1781,7 +1781,7 @@ priv fn file_sha_matches(path: str, expected_size: u64, expected_sha: str) -> bo
     if !(st.kind is .File) || st.len != expected_size {
         return false
     }
-    let raw = read_file_bytes(path, 134217728) ?? return false
+    let raw = read_file_bytes(path, expected_size) ?? return false
     let digest = sha256_hex(raw)
     digest == expected_sha
 }
@@ -2078,7 +2078,7 @@ priv fn flatten_modules(value: std.json.Value, prefix: str, mut out: Vec<DlTopic
         let module_component = if !raw_title.is_empty() && safe_title.is_empty() {
             "Module".clone()
         } else {
-            lh.display.sanitize_filename(safe_title.clone())
+            lh.display.fit_filename(lh.display.sanitize_filename(safe_title.clone()), 255)
         }
         let next_prefix = if prefix.is_empty() { module_component.clone() } else { "${prefix}/${module_component}" }
         let children_opt = item.get_view("Modules")
@@ -4025,7 +4025,7 @@ priv fn run_multi_course(
             fatal_message: "".clone(),
         }
     }
-    if plans.len() == 0 && !(is_sync && include_assignments) {
+    if plans.len() == 0 && !include_assignments {
         if force && lstat_opt(manifest_path.clone()) is .Some(st) && st.kind is .File {
             let fresh = Manifest { entries: Vec.new<MEntry>() }
             if !save_manifest(fresh, manifest_path.clone()) {
@@ -4341,7 +4341,7 @@ priv fn run_multi_course(
     let a_updated = Vec.new<AssignmentEntryRec>()
     let a_errors = Vec.new<AssignmentErrRec>()
     let assignment_paths_before = assignment_paths_snapshot(manifest.clone())
-    if is_sync && include_assignments {
+    if include_assignments {
         sync_assignments_for_course(
             mut api,
             course_id,
@@ -4819,7 +4819,7 @@ priv fn render_multi_human(run: MultiCourseRun, dry_run: bool, include_assignmen
     let index: u64 = 0
     for entry in run.downloaded.clone() {
         index += 1
-        let kb = entry.size / 1024
+        let kb = std.f64.round_ties_even(entry.size.to_f64() / 1024.0).to_u64()
         emit_out("  [${index}/${run.topic_count}] ${entry.path} (${kb} KB)\n")
     }
     for err in run.errors.clone() {
@@ -5967,7 +5967,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             downloaded.push(record.clone())
         }
         if !opts.json_output && !is_sync {
-            let kb = content.len() / 1024
+            let kb = std.f64.round_ties_even(content.len().to_f64() / 1024.0).to_u64()
             emit_out("  [${index}/${total}] ${final_rel} (${kb} KB)\n")
         }
     }

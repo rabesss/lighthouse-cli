@@ -971,7 +971,7 @@ priv fn confirm_quiz_create(course_id: u64) -> ConfirmOutcome needs {
     let question = "Create a hidden quiz in course ${course_id}? [y/N]:"
     while true {
         emit_err_raw(question.clone())
-        emit_out(" ")
+        emit_err_raw(" ")
         let answer = lh.sso.prompt_line("".clone(), true)
         match answer {
             .Ok(value) => {
@@ -1278,7 +1278,7 @@ priv fn confirm_assignment_create(course_id: u64) -> ConfirmOutcome needs {
     let question = "Create a hidden assignment in course ${course_id}? [y/N]:"
     while true {
         emit_err_raw(question.clone())
-        emit_out(" ")
+        emit_err_raw(" ")
         let answer = lh.sso.prompt_line("".clone(), true)
         match answer {
             .Ok(value) => {

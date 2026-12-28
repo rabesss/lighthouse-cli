@@ -821,7 +821,7 @@ priv fn renew_internal(
                 .Ok(response) => {
                     if whitelisted_whoami(response.status, response.body) {
                         ""
-                    } else if response.status >= 500 {
+                    } else if response.status == 429 || response.status >= 500 {
                         "network"
                     } else {
                         "interrupt"

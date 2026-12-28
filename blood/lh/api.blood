@@ -548,14 +548,13 @@ pub fn get_raw(mut api: Api, raw_path: str, max_bytes: u64) -> RawResult needs {
     let recovered = false
     while attempts < 4 {
         let cookie = lh.store.cookie_header(api.cookies.clone())
-        let cap = if max_bytes < 16777216 { max_bytes } else { 16777216 }
         let response = lh.transport.http_get_binary(
             lh.transport.clone_config(api.cfg),
             origin,
             path.clone(),
             cookie,
             30000,
-            cap,
+            max_bytes,
         )
         match response {
             .Err(.BodyTooLarge) => {

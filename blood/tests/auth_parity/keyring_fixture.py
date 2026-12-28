@@ -341,7 +341,7 @@ class PrivateSecretService:
             if member == "SearchItems":
                 query = dict(body[0])
                 return new_method_return(
-                    msg, "aoao", ([], self._search(query))
+                    msg, "aoao", (self._search(query), [])
                 )
             if member == "Unlock":
                 paths = list(body[0]) if body else []
@@ -408,7 +408,7 @@ class PrivateSecretService:
             if name == "Label":
                 return item["label"]
             if name in {"Created", "Modified"}:
-                return item["created"]
+                return item[name.lower()]
         raise AssertionError(f"unknown property {path} {iface}.{name}")
 
     def _all_properties(self, path: str, iface: str) -> dict[str, tuple[str, Any]]:
@@ -488,7 +488,7 @@ class PrivateSecretService:
             from cryptography.hazmat.primitives import serialization  # noqa: F401
 
             client_public_bytes = bytes(input_value)
-            if len(client_public_bytes) != 128:
+            if not 0 < len(client_public_bytes) <= 128:  # unpadded big-endian integer
                 raise AssertionError("invalid DH client public key length")
             client_public = int.from_bytes(client_public_bytes, "big")
             private = int.from_bytes(os.urandom(0x80), "big")

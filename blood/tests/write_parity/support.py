@@ -81,7 +81,6 @@ class Case:
     title: str
     rows: tuple[str, ...]
     fn: Callable[[TargetCase], dict[str, Any]]
-    native_fixture_sha256: str | None = None
 
 
 def case_registry() -> tuple[
@@ -94,7 +93,6 @@ def case_registry() -> tuple[
         case_id: str,
         title: str,
         *rows: str,
-        native_fixture_sha256: str | None = None,
     ):
         def decorate(
             fn: Callable[[TargetCase], dict[str, Any]],
@@ -105,7 +103,6 @@ def case_registry() -> tuple[
                     title=title,
                     rows=tuple(rows),
                     fn=fn,
-                    native_fixture_sha256=native_fixture_sha256,
                 )
             )
             return fn

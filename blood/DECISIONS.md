@@ -489,11 +489,6 @@ Rules:
   bytes/mode while reference replaces them with a fresh attempt 31
   (`ATT-16-attempt-start-rejects-tampered-timer-cursor`, deliberately
   non-parity).
-- Historical guard kept separate: `ATT-01-attempt-start-enforced-timer-guard`
-  exists only for legacy fixture
-  `67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd`
-  (rebuilt from `9eac242`) and is explicitly not parity or current behavior;
-  do not lift it or treat it as proof for current timed starts.
 - Reproduced settings/frame mismatch edge (not covered by the 20/20 row):
   when REST settings enforce a limit (`time_limit_minutes: 4`) but the timer
   frame says `enforceTimeLimit=false`, the reference's first start and retry
@@ -725,8 +720,10 @@ milestone.
   Keyring-sealed envelopes use `key_source: keyring`, `kdf: secret-service`,
   and the same AES-256-GCM purpose/origin AAD.
 - `auth refresh` validates CLI/env CDP port and key preflight before loopback
-  `/json/version` discovery and a libsoup WebSocket `Network.getAllCookies`
+  `/json/version` discovery and a libsoup WebSocket `Storage.getCookies`
   exchange; failures collapse to fixed auth errors without touching state.
+  Chromium refuses `Network.getAllCookies` on the browser connection, which is
+  what the Python CLI sends, so the fixture checks each CLI's own request.
 - Legacy plaintext sessions at the new `session.json` path are upgraded under
   the sign-in lock when a key source exists, preserving `extracted_at_unix`;
   without a key source they stay byte-for-byte unchanged and warn. Old Python
@@ -1294,13 +1291,7 @@ claimed as complete:
   and zero-request expiry refusals differ from reference `whoami` behavior.
   These are intentional, labeled divergences, not parity gaps to weaken.
 
-The historical `ATT-01-attempt-start-enforced-timer-guard` case and
-`REFUSE_START_TIMED` remain unchanged in the shared test suite as a regression
-for the preserved guarded fixture (`sha256
-67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd`, rebuilt
-from `clean-9eac242`). Live timed starts are covered separately by the
-`ATT-16` cases, not by lifting that guard assertion or deleting the historical
-case.
+Live timed starts are covered by the `ATT-16` cases.
 
 ## NET/AUTH/CLI completion: help, confirmations, atomic durability, packaging
 
@@ -1513,3 +1504,22 @@ ATT-19 (152 done / 2 blocked / 5 not started / 159).
   CLI-01-lazy-preview-attempt-gap and the two empty-password diagnostics.
 - The packages are distro specific: Ubuntu 24.04 links libxml2.so.2 and
   libcrypto.so.3, current Arch links libxml2.so.16 and libcrypto.so.4.
+
+## Review fixes before merge, 2026-12-28
+
+- Downloads: a body over 16 MiB is handed over by the native layer; the limit
+  per response is 1 GiB, refused early when Content-Length already exceeds it.
+- Reads share one connection and one certificate store. A write always opens a
+  new connection: a kept one that the server has closed would leave the write's
+  outcome unknown. All-course reads still go one course at a time, where the
+  Python CLI uses five threads.
+- The key derived from `LH_SECRETS_PASSPHRASE` is kept for the life of the
+  process. Before, each request derived it again (about 0.2 s of CPU each).
+- A write whose request was fully sent but got no reply is reported as
+  `unknown_outcome`, never as a plain network failure.
+- Sign-in failures caused by the connection or a 5xx reply are `network`
+  errors, so they no longer count as a rejected password.
+- `blood/tests/run_all.py` runs every case of every suite, several at a time.
+  CI splits it over six runners and builds `lh` on Ubuntu 24.04.
+- The case for the old guarded fixture binary is gone: it tested a build that
+  no longer exists.

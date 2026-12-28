@@ -6,6 +6,7 @@ are relative paths; the harness' loopback mapping is handled below HTTP.
 """
 from __future__ import annotations
 
+import html
 import base64
 import json
 import threading
@@ -224,9 +225,9 @@ def ms_login_config(flow: SsoFlow) -> dict[str, Any]:
 def ms_form_page(flow: SsoFlow) -> Reply:
     body = (
         f"<form method='post' action='{MS}{flow.password_path}'>"
-        f"<input type='hidden' name='sFT' value='{flow.flow_token}'>"
-        f"<input type='hidden' name='sCtx' value='{flow.ctx}'>"
-        f"<input type='hidden' name='canary' value='{flow.canary}'>"
+        f"<input type='hidden' name='sFT' value='{_attr(flow.flow_token)}'>"
+        f"<input type='hidden' name='sCtx' value='{_attr(flow.ctx)}'>"
+        f"<input type='hidden' name='canary' value='{_attr(flow.canary)}'>"
         "<input type='hidden' name='sessionId' value='synthetic-form-session'>"
         "</form>"
     )
@@ -286,10 +287,10 @@ def mfa_page(flow: SsoFlow, *, legacy: bool = False) -> Reply:
     body = (
         "<div>ConvergedTFA legacy verification: Enter code</div>"
         f"<form method='post' action='{MS}/common/legacy-mfa'>"
-        f"<input type='hidden' name='sFT' value='{flow.mfa_flow_token}'>"
-        f"<input type='hidden' name='sCtx' value='{flow.mfa_ctx}'>"
-        f"<input type='hidden' name='canary' value='{flow.mfa_canary}'>"
-        f"<input type='hidden' name='hpgrequestid' value='{flow.session_id}'>"
+        f"<input type='hidden' name='sFT' value='{_attr(flow.mfa_flow_token)}'>"
+        f"<input type='hidden' name='sCtx' value='{_attr(flow.mfa_ctx)}'>"
+        f"<input type='hidden' name='canary' value='{_attr(flow.mfa_canary)}'>"
+        f"<input type='hidden' name='hpgrequestid' value='{_attr(flow.session_id)}'>"
         "<input type='text' name='otc' value=''>"
         "</form>"
     )
@@ -297,11 +298,17 @@ def mfa_page(flow: SsoFlow, *, legacy: bool = False) -> Reply:
     return _html_page(body + f"<script>var $Config = {json.dumps(config)};</script>")
 
 
+def _attr(value: str) -> str:
+    """An attribute value with every ``+``, ``=`` and ``&`` as a character reference."""
+    escaped = html.escape(value, quote=True)
+    return escaped.replace("+", "&#x2b;").replace("=", "&#61;")
+
+
 def saml_page(flow: SsoFlow) -> Reply:
     body = (
         "<form method='post' action='https://lighthouse.manipal.edu/d2l/lp/auth/saml/consume'>"
-        f"<input type='hidden' name='SAMLResponse' value='{flow.saml_response}'>"
-        f"<input type='hidden' name='RelayState' value='{flow.relay_state}'>"
+        f"<input type='hidden' name='SAMLResponse' value='{_attr(flow.saml_response)}'>"
+        f"<input type='hidden' name='RelayState' value='{_attr(flow.relay_state)}'>"
         "</form>"
     )
     return _html_page(body, title="SAML")
@@ -311,8 +318,8 @@ def hiddenform_page(flow: SsoFlow) -> Reply:
     body = (
         "<div>Working...</div>"
         f"<form name='hiddenform' method='post' action='{MS}/common/hiddenform'>"
-        f"<input type='hidden' name='flowToken' value='{flow.end_flow}'>"
-        f"<input type='hidden' name='request' value='{flow.end_ctx}'>"
+        f"<input type='hidden' name='flowToken' value='{_attr(flow.end_flow)}'>"
+        f"<input type='hidden' name='request' value='{_attr(flow.end_ctx)}'>"
         "</form>"
     )
     return _html_page(body)

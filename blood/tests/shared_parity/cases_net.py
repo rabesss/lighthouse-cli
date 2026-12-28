@@ -136,7 +136,7 @@ def _assert_cdp_exchange(snapshot: dict[str, Any], label: str) -> None:
         len(requests) != 1
         or not isinstance(requests[0], dict)
         or requests[0].get("id") != 1
-        or requests[0].get("method") != "Network.getAllCookies"
+        or requests[0].get("method") != snapshot["expected_method"]
     ):
         raise AssertionError(f"{label}: CDP client request payload mismatch")
     if snapshot["replies_sent"] != 1:
@@ -352,7 +352,7 @@ def grades_403_signed_out_recovers(tc: TargetCase) -> dict[str, Any]:
         },
     )
     entries = [_cdp_entry(name, value) for name, value in new_cookies.items()]
-    with CdpFixture(mode="success", cookies=entries) as cdp:
+    with CdpFixture(legacy=not tc.is_native, mode="success", cookies=entries) as cdp:
         result = run_grade_list(
             tc,
             str(course),
@@ -997,9 +997,10 @@ def grades_untrusted_cert_rejected(tc: TargetCase) -> dict[str, Any]:
         finally:
             tc.native_routes.clear()
             tc.native_routes.update(original_routes)
-        received = list(server.http_requests)
-        connections = server.connections
-        tls_failures = server.tls_failures
+    # Read after shutdown, when no handshake is still being counted.
+    received = list(server.http_requests)
+    connections = server.connections
+    tls_failures = server.tls_failures
     label = "NET-08 untrusted certificate"
     _assert_failure(tc, result, {"course_id": course, "grades": []}, NETWORK_ERROR, label)
     _assert_exact_text(

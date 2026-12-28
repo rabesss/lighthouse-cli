@@ -57,11 +57,11 @@ priv fn safe_value(text: str) -> bool {
     true
 }
 
-fn lookup_index(jar: Jar, name: str, domain: str, host_only: bool, path: str) -> Option<u64> {
+fn lookup_index(jar: Jar, name: str, domain: str, path: str) -> Option<u64> {
     let i = 0
     while i < jar.entries.len() {
         let e = jar.entries[i]
-        if e.name == name && e.domain == domain && e.host_only == host_only && e.path == path {
+        if e.name == name && e.domain == domain && e.path == path {
             return .Some(i)
         }
         i += 1
@@ -129,9 +129,10 @@ priv fn add_cookie(mut jar: Jar, host: str, raw: str) {
         }
         i += 1
     }
-    let existing = lookup_index(jar, name, domain, host_only, path)
+    let existing = lookup_index(jar, name, domain, path)
     if existing is .Some(idx) {
         jar.entries[idx].value = value
+        jar.entries[idx].host_only = host_only
         return
     }
     jar.entries.push(Entry {
@@ -143,45 +144,34 @@ priv fn add_cookie(mut jar: Jar, host: str, raw: str) {
     })
 }
 
-priv fn contains_name(names: Vec<str>, wanted: str) -> bool {
-    for name in names {
-        if name == wanted {
-            return true
-        }
-    }
-    false
-}
-
 pub fn header_for(jar: Jar, origin: str, path: str) -> str {
     let host = lh.url.host_of(origin)
     if host.is_empty() {
         return ""
     }
-    let chosen = Vec.new<str>()
-    let out = ""
-    let pass: u64 = 0
-    while pass < 2 {
-        for e in jar.entries {
-            let want_host_only = pass == 0
-            if e.host_only != want_host_only {
-                continue
+    // Every matching cookie is sent, longest path first (RFC 6265 5.4).
+    let matching = Vec.new<u64>()
+    let i: u64 = 0
+    while i < jar.entries.len() {
+        let e = jar.entries[i]
+        if host_matches(host, e.domain, e.host_only) && path_matches(path, e.path) {
+            let at = matching.len()
+            matching.push(i)
+            while at > 0 && jar.entries[matching[at - 1]].path.len() < e.path.len() {
+                matching[at] = matching[at - 1]
+                at -= 1
             }
-            if !host_matches(host, e.domain, e.host_only) {
-                continue
-            }
-            if !path_matches(path, e.path) {
-                continue
-            }
-            if contains_name(chosen, e.name) {
-                continue
-            }
-            chosen.push(e.name.clone())
-            if !out.is_empty() {
-                out.push("; ")
-            }
-            out.push("${e.name}=${e.value}")
+            matching[at] = i
         }
-        pass += 1
+        i += 1
+    }
+    let out = ""
+    for index in matching {
+        let e = jar.entries[index]
+        if !out.is_empty() {
+            out.push("; ")
+        }
+        out.push("${e.name}=${e.value}")
     }
     out
 }
@@ -246,4 +236,19 @@ pub fn d2l_cookies(jar: Jar) -> Option<lh.store.CookieSet> {
         return .None
     }
     .Some(lh.store.CookieSet { a: a, b: b, secure: secure, session: session })
+}
+
+test "path cookies are all sent, longest path first" {
+    let origin = "https://lighthouse.manipal.edu"
+    let jar = Jar { entries: Vec.new<Entry>() }
+    store_headers(mut jar, origin, "Set-Cookie: sid=root; Path=/\r\nSet-Cookie: sid=login; Path=/adfs\r\n")
+    assert header_for(jar, origin, "/adfs/ls") == "sid=login; sid=root"
+    assert header_for(jar, origin, "/d2l") == "sid=root"
+}
+
+test "a domain cookie replaces the host cookie of the same name" {
+    let origin = "https://lighthouse.manipal.edu"
+    let jar = Jar { entries: Vec.new<Entry>() }
+    store_headers(mut jar, origin, "Set-Cookie: sid=old; Path=/\r\nSet-Cookie: sid=new; Domain=lighthouse.manipal.edu; Path=/\r\n")
+    assert header_for(jar, origin, "/") == "sid=new"
 }

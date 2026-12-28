@@ -104,7 +104,42 @@ pub fn parse_absolute(text: str) -> Option<Url> {
     } else {
         text[at..].clone()
     }
-    .Some(Url { origin: origin, path: path })
+    .Some(Url { origin: origin, path: remove_dot_segments(path) })
+}
+
+// RFC 3986 5.2.4 on the path; the query is left as it is.
+priv fn remove_dot_segments(full: str) -> str {
+    let end = std.text.find(full.clone(), "?") ?? full.len()
+    let query = full[end..].clone()
+    let kept = Vec.new<str>()
+    let path_text = full[..end].clone()
+    let segments = path_text.split("/")
+    let i: u64 = 1
+    while i < segments.len() {
+        let segment = segments[i].clone()
+        let last = i + 1 == segments.len()
+        i += 1
+        if segment == "." || segment == ".." {
+            if segment == ".." {
+                let _ = kept.pop() ?? ""
+            }
+            if last {
+                kept.push("".clone())
+            }
+            continue
+        }
+        kept.push(segment)
+    }
+    let out = ""
+    for segment in kept {
+        out.push("/")
+        out.push(segment)
+    }
+    if out.is_empty() {
+        out.push("/")
+    }
+    out.push(query)
+    out
 }
 
 pub fn resolve(base: Url, candidate: str) -> Option<Url> {
@@ -148,7 +183,7 @@ pub fn resolve(base: Url, candidate: str) -> Option<Url> {
             return .None
         }
     }
-    .Some(Url { origin: base.origin.clone(), path: path })
+    .Some(Url { origin: base.origin.clone(), path: remove_dot_segments(path) })
 }
 
 pub fn resolve_ms(base: Url, candidate: str) -> Option<Url> {
@@ -240,4 +275,16 @@ priv fn last_slash(path: str) -> u64 {
         i += 1
     }
     if found == 0 { 1 } else { found }
+}
+
+test "resolve removes dot segments" {
+    let base = Url { origin: "https://lighthouse.manipal.edu", path: "/a/b/page?x=1" }
+    let up = resolve(base.clone(), "..") ?? Url { origin: "", path: "" }
+    assert up.path == "/a/"
+    let next = resolve(up, "next") ?? Url { origin: "", path: "" }
+    assert next.path == "/a/next"
+    let query = resolve(base.clone(), "./c?u=../d") ?? Url { origin: "", path: "" }
+    assert query.path == "/a/b/c?u=../d"
+    let above = resolve(base, "../../../../e") ?? Url { origin: "", path: "" }
+    assert above.path == "/e"
 }

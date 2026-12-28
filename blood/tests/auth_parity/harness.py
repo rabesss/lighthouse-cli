@@ -582,6 +582,7 @@ class NativeImpl(TargetImpl):
     is_native = True
 
     def __init__(self, fixture: Fixture, native_bin: Path) -> None:
+        native_bin = native_bin.resolve()  # cases run from their own directory
         super().__init__(fixture, native_bin)
         if not native_bin.is_file() or not os.access(native_bin, os.X_OK):
             raise ValueError(f"native fixture binary is not executable: {native_bin}")

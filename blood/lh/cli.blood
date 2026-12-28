@@ -1077,11 +1077,11 @@ priv fn deferred_success(json_output: bool, message: str, recovery: str) -> u8 n
 }
 
 priv fn print_command_guide() needs { std.sys.Stdio } {
-    emit_out("\nCommand guide:\n  Read only:      courses, semesters, content, grades, announcements,\n                  calendar, assignments, quizzes, quiz\n  Local files:    download, sync\n  Account/setup:  auth status, config courses\n  Remote change:  submit (uploads a file to Lighthouse)\n\nUse lh <command> --help for details.\n")
+    emit_out("\nCommand guide:\n  Read only:      course, semester, content show, grade, announcement,\n                  calendar, assignment list, quiz\n  Local files:    download, sync\n  Account/setup:  auth status, config course\n  Remote change:  submit (uploads a file to Lighthouse)\n\nUse lh <command> --help for details.\n")
 }
 
 priv fn print_login_next_steps() needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
-    emit_out("\nTry next:\n  lh course list\n  lh semester list\n  lh assignments <course>\n  lh download <course> --dry-run\n  lh --help\n")
+    emit_out("\nTry next:\n  lh course list\n  lh semester list\n  lh assignment list <course>\n  lh download <course> --dry-run\n  lh --help\n")
     match lh.sso.prompt_line("\nShow the full command guide? [Y/n]: ", true) {
         .Ok(value) => {
             let answer = std.text.lower(value.trim().clone())
@@ -1971,6 +1971,28 @@ priv fn safe_catalog_text(text: str, fallback: str) -> str {
     if value.is_empty() { fallback } else { value }
 }
 
+// With --json the dialogue goes to stderr and stdout holds one document.
+priv fn setup_say(json_output: bool, text: str) needs { std.sys.Stdio } {
+    if !json_output {
+        emit_out(text)
+        return
+    }
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn setup_result(json_output: bool) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native,
+} {
+    if json_output {
+        return emit_config_entries(true, lh.courseconf.load_entries())
+    }
+    0
+}
+
 priv fn emit_config_entries(json_output: bool, entries: Vec<lh.courseconf.Entry>) -> u8 needs { std.sys.Stdio } {
     let list = Vec.new<std.json.Value>()
     for e in entries {
@@ -2180,7 +2202,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
         let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let existing = lh.courseconf.load_entries()
         let reader = std.io.StdinLineReader.new(std.io.Options.default())
-        emit_out("Available courses (from API):\n")
+        setup_say(json_output, "Available courses (from API):\n")
         let rows = Vec.new<Vec<str>>()
         for c in courses.clone() {
             let safe_name = lh.courseconf.safe_label(c.name.clone(), 120)
@@ -2193,20 +2215,20 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             row.push("${c.id}"); row.push(shown_name.clone()); row.push(shown_code); row.push(tracked_text)
             rows.push(row)
         }
-        emit_out("\nEnrolled Courses (${rows.len()})\n")
-        emit_out(human_table(["ID", "Name", "Code", "Tracked"], rows))
-        emit_out("\nSelect courses to track (comma-separated IDs, or 'all'):\n")
+        setup_say(json_output, "\nEnrolled Courses (${rows.len()})\n")
+        setup_say(json_output, human_table(["ID", "Name", "Code", "Tracked"], rows))
+        setup_say(json_output, "\nSelect courses to track (comma-separated IDs, or 'all'):\n")
         let selection_opt = next_input(mut reader)
         let selection = match selection_opt {
             .Some(v) => v.trim().clone(),
             .None => {
-                emit_out("Cancelled.\n")
-                return 0
+                setup_say(json_output, "Cancelled.\n")
+                return setup_result(json_output)
             },
         }
         if selection.is_empty() {
-            emit_out("No changes made.\n")
-            return 0
+            setup_say(json_output, "No changes made.\n")
+            return setup_result(json_output)
         }
         let selected = Vec.new<u64>()
         if std.text.eq_ignore_ascii_case(selection.clone(), "all") {
@@ -2224,7 +2246,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
                     }
                 }
                 if match_id == 0 {
-                    emit_out("Warning: selected course was not found, skipping.\n")
+                    setup_say(json_output, "Warning: selected course was not found, skipping.\n")
                 } else {
                     let dup = false
                     for id in selected.clone() { if id == match_id { dup = true; break } }
@@ -2233,6 +2255,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             }
         }
         if selected.is_empty() {
+            if json_output { return read_failure(json_output, "No valid courses selected.", courses_details) }
             emit_out("No valid courses selected.\n")
             return 1
         }
@@ -2244,12 +2267,12 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             let safe_name = lh.courseconf.safe_label(c.name.clone(), 120)
             let old_sem = lh.courseconf.semester_for(existing.clone(), c.id)
             let prompt = if old_sem.is_empty() { "Semester for ${safe_name} (${c.id}): " } else { "Semester for ${safe_name} (${c.id}) [${old_sem}]: " }
-            emit_out(prompt)
+            setup_say(json_output, prompt)
             let answer_opt = next_input(mut reader)
             let answered = match answer_opt {
                 .Some(v) => v,
                 .None => {
-                    emit_out("\nSaving partial changes...\n")
+                    setup_say(json_output, "\nSaving partial changes...\n")
                     break
                 },
             }
@@ -2281,9 +2304,9 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
         }
         if lh.courseconf.config_path_unsafe() { return read_failure(json_output, "Command failed.", courses_details) }
         if !lh.courseconf.save_entries(updated) { return read_failure(json_output, "Command failed.", courses_details) }
-        emit_out("Updated tracking config: ${count} course(s) updated.\n")
-        emit_out("View tracked courses: lh config course list\n")
-        return 0
+        setup_say(json_output, "Updated tracking config: ${count} course(s) updated.\n")
+        setup_say(json_output, "View tracked courses: lh config course list\n")
+        return setup_result(json_output)
     }
     usage_error(args, 2, "lh config course [OPTIONS] COMMAND [ARGS]...", "lh config course", 2)
 }
@@ -3767,6 +3790,20 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                         details,
                     )
                 }
+            }
+            if response.status == 429 || response.status >= 500 {
+                let details = std.json.encode(StatusTransportDetails {
+                    valid: false,
+                    renewed: false,
+                    category: .None,
+                    unattended_login: current_unattended(),
+                })
+                let message = if response.status == 429 {
+                    "Rate limited (HTTP 429)."
+                } else {
+                    "Remote server error (HTTP ${response.status})."
+                }
+                return status_failure(json_output, "network", message, details)
             }
             if whoami_valid(response) {
                 let state_now = current_unattended()

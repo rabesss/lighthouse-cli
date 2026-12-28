@@ -138,6 +138,7 @@ struct Client {
 enum ConfigResult {
     Ok(MsConfig)
     Failed(str)
+    Unreachable(str)
 }
 
 struct SsoMessages {
@@ -357,7 +358,7 @@ priv fn hydrate_config(mut c: Client, cfg: MsConfig) -> ConfigResult needs { lh.
     let post_url = lh.url.resolve_ms(updated_cfg.ms_url.clone(), updated_cfg.url_post.clone()) ?? return .Failed(unsafe_endpoint_message())
     let fetched = get_page(mut c, post_url)
     let page = match fetched {
-        .Transport => return .Failed(generic_error()),
+        .Transport => return .Unreachable(generic_error()),
         .Ok(value) => value,
     }
     if page.status != 200 {
@@ -414,11 +415,11 @@ priv fn get_ms_config(mut c: Client, ms_url: lh.url.Url) -> ConfigResult needs {
     while hop < 3 {
         let fetched = get_page(mut c, current.clone())
         let page = match fetched {
-            .Transport => return .Failed(generic_error()),
+            .Transport => return .Unreachable(generic_error()),
             .Ok(value) => value,
         }
         if page.status >= 500 {
-            return .Failed(generic_error())
+            return .Unreachable(generic_error())
         }
         if is_redirect_status(page.status) && !page.location.is_empty() {
             let next = lh.url.resolve_ms(page.url, page.location) ?? return .Failed(unsafe_endpoint_message())
@@ -433,6 +434,7 @@ priv fn get_ms_config(mut c: Client, ms_url: lh.url.Url) -> ConfigResult needs {
     let cfg = match config_from_page(page) {
         .Ok(value) => value,
         .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Unreachable(msg),
     }
     hydrate_config(mut c, cfg)
 }
@@ -552,11 +554,11 @@ priv fn prepare_username_http(mut c: Client, config: MsConfig, username: str) ->
         let headers = "Content-Type: application/json\r\nAccept: application/json\r\ncanary: ${canary}\r\nclient-request-id: ${correlation}\r\nhpgact: 0\r\nhpgid: 0\r\nhpgrequestid: ${session}\r\nReferer: ${referer}\r\n"
         let fetched = post_json(mut c, gct_url, encoded, headers)
         let page = match fetched {
-            .Transport => return .Failed(generic_error()),
+            .Transport => return .Unreachable(generic_error()),
             .Ok(value) => value,
         }
         if page.status >= 500 {
-            return .Failed(generic_error())
+            return .Unreachable(generic_error())
         }
         if page.status == 200 {
             let maybe_value = std.json.decode_value_bytes(std.bytes.of_str(page.html), 32) ?? .Null
@@ -1042,7 +1044,7 @@ priv fn select_proof(proofs: Vec<Proof>, preference: str) -> ProofSelection {
         let i = 0
         while i < proofs.len() {
             let id = proofs[i].auth_method_id.clone()
-            if wanted == "call" {
+            if preference == "call" {
                 if id == "TwoWayVoiceMobile" || id == "TwoWayVoiceAlternateMobile" ||
                    id == "TwoWayVoiceOffice" {
                     return .Ok(proofs[i].clone())
@@ -1788,6 +1790,7 @@ priv fn run_after_begin(
                         let updated_doc = doc.clone()
                         updated_doc.end_auth_flow = end_flow.clone()
                         updated_doc.end_auth_ctx = end_ctx.clone()
+                        updated_doc.cookies = capture_cookies(c.jar)
                         let _ = save_pending_doc(updated_doc.clone())
                         pending_doc_opt = .Some(updated_doc)
                     },
@@ -1863,11 +1866,13 @@ priv fn run_after_begin(
 enum AcsResult {
     Ok(Page)
     Failed(str)
+    Unreachable(str)
 }
 
 enum CookieResult {
     Ok(lh.store.CookieSet)
     Failed(str)
+    Unreachable(str)
 }
 
 priv fn post_saml_and_home(mut c: Client, saml_page: Page) -> CookieResult needs { lh.native.Native } {
@@ -1900,15 +1905,19 @@ priv fn post_saml_and_home(mut c: Client, saml_page: Page) -> CookieResult needs
     let response = post_with_d2l_redirects(mut c, acs_url.clone(), fields.clone())
     let page = match response {
         .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Unreachable(msg),
         .Ok(value) => value,
     };
+    if page.status >= 500 {
+        return .Unreachable(generic_error())
+    }
     if lh.cookie.d2l_cookies(c.jar) is .Some(cookies) {
         return .Ok(cookies)
     }
     let home_url = lh.url.Url { origin: lh.transport.lighthouse_origin(), path: "/d2l/home" }
     let fetched_home = get_page(mut c, home_url.clone())
     let home = match fetched_home {
-        .Transport => return .Failed(generic_error()),
+        .Transport => return .Unreachable(generic_error()),
         .Ok(value) => value,
     }
     let hops: u64 = 0
@@ -1919,13 +1928,16 @@ priv fn post_saml_and_home(mut c: Client, saml_page: Page) -> CookieResult needs
         let next = lh.url.resolve_d2l(home.url.clone(), home.location.clone()) ?? return .Failed(unsafe_endpoint_message())
         let fetched = get_page(mut c, next)
         home = match fetched {
-            .Transport => return .Failed(generic_error()),
+            .Transport => return .Unreachable(generic_error()),
             .Ok(value) => value,
         }
         hops += 1
     }
     if home.status < 400 && lh.cookie.d2l_cookies(c.jar) is .Some(cookies) {
         return .Ok(cookies)
+    }
+    if home.status >= 500 {
+        return .Unreachable(generic_error())
     }
     .Failed(generic_error())
 }
@@ -1945,7 +1957,7 @@ priv fn post_with_d2l_redirects(
             get_page(mut c, current.clone())
         }
         let page = match fetched {
-            .Transport => return .Failed(generic_error()),
+            .Transport => return .Unreachable(generic_error()),
             .Ok(value) => value,
         }
         if !is_redirect_status(page.status) || page.location.is_empty() {
@@ -2009,11 +2021,13 @@ pub fn login(
     let config = match get_ms_config(mut c, ms_url) {
         .Ok(value) => value,
         .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Failed(msg),
     };
     if !config.url_get_credential_type.is_empty() {
         config = match prepare_username_http(mut c, config, username.clone()) {
             .Ok(value) => value,
             .Failed(msg) => return .Failed(msg),
+            .Unreachable(msg) => return .Failed(msg),
         }
     }
     let page_after_password = post_password(mut c, config.clone(), username.clone(), password.clone()) ?? return .Failed(generic_error())
@@ -2038,6 +2052,7 @@ pub fn login(
     let cookies = match post_saml_and_home(mut c, saml_page) {
         .Ok(value) => value,
         .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Failed(msg),
     }
     clear_pending_safe()
     .Success(cookies)
@@ -2099,6 +2114,7 @@ priv fn complete_pending(mut c: Client, doc: PendingDoc, code: str) -> PendingOu
             let cookies = match post_saml_and_home(mut c, page) {
                 .Ok(value) => value,
                 .Failed(msg) => return .Failed(msg),
+                .Unreachable(msg) => return .Failed(msg),
             }
             clear_pending_safe()
             .Success(cookies)
@@ -2147,11 +2163,13 @@ pub fn probe_methods(
     let config = match get_ms_config(mut c, ms_url) {
         .Ok(value) => value,
         .Failed(msg) => return .Failed(msg),
+        .Unreachable(msg) => return .Failed(msg),
     };
     if !config.url_get_credential_type.is_empty() {
         config = match prepare_username_http(mut c, config, username.clone()) {
             .Ok(value) => value,
             .Failed(msg) => return .Failed(msg),
+            .Unreachable(msg) => return .Failed(msg),
         }
     }
     let page_after_password = post_password(mut c, config.clone(), username.clone(), password.clone()) ?? return .Failed(generic_error())
@@ -2202,6 +2220,7 @@ priv fn finish_stored_success(mut c: Client, saml_page: Page) -> StoredLoginOutc
     let cookies = match post_saml_and_home(mut c, saml_page) {
         .Ok(value) => value,
         .Failed(msg) => return .Failed { message: msg, category: "interrupt" },
+        .Unreachable(msg) => return .Failed { message: msg, category: "network" },
     }
     .Success(cookies)
 }
@@ -2342,12 +2361,14 @@ pub fn login_stored(
     let config = match get_ms_config(mut client, ms_url) {
         .Ok(value) => value,
         .Failed(msg) => return .Failed { message: msg, category: "interrupt" },
+        .Unreachable(msg) => return .Failed { message: msg, category: "network" },
     };
     let config = config
     if !config.url_get_credential_type.is_empty() {
         config = match prepare_username_http(mut client, config, username.clone()) {
             .Ok(value) => value,
             .Failed(msg) => return .Failed { message: msg, category: "network" },
+            .Unreachable(msg) => return .Failed { message: msg, category: "network" },
         }
     }
     let page_opt = post_password(mut client, config.clone(), username.clone(), password.clone())

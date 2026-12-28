@@ -231,11 +231,18 @@ class _CdpHandler(socketserver.BaseRequestHandler):
             fixture.client_requests.append(request)
 
         if fixture.mode == "no_reply":
-            fixture._stop_event.wait(timeout=25.0)
+            # Silent until teardown, so only the client's own timeout ends it.
+            fixture._stop_event.wait(timeout=25.0 if fixture.legacy else None)
             return
 
         request_id = request.get("id") if isinstance(request, dict) else 1
-        if fixture.mode == "malformed_json":
+        method = request.get("method") if isinstance(request, dict) else None
+        if method != fixture.expected_method:
+            # Real Chromium: the browser target has no Network domain.
+            reply_text = json.dumps(
+                {"id": request_id, "error": {"code": -32601, "message": f"'{method}' wasn't found"}}
+            )
+        elif fixture.mode == "malformed_json":
             reply_text = "not-json"
         elif fixture.mode == "invalid_shape":
             reply_text = json.dumps(
@@ -255,12 +262,12 @@ class _CdpHandler(socketserver.BaseRequestHandler):
             reply_text = json.dumps({"id": request_id, "result": {"cookies": []}})
         else:
             raise AssertionError(f"unknown CDP fixture mode {fixture.mode}")
-        try:
-            sock.sendall(_server_text_frame(reply_text))
-            sock.shutdown(socket.SHUT_WR)
-        except OSError:
-            return
-        with fixture._lock:
+        with fixture._lock:  # counted before a snapshot can see the client finish
+            try:
+                sock.sendall(_server_text_frame(reply_text))
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                return
             fixture.replies_sent += 1
         # Let the client read the complete frame before the TCP close races it.
         try:
@@ -286,7 +293,12 @@ class CdpFixture:
         cookies: list[dict[str, Any]] | None = None,
         advertise_host: str = "127.0.0.1",
         ws_path: str = DEFAULT_WS_PATH,
+        legacy: bool = False,
     ) -> None:
+        # The Python CLI asks for Network.getAllCookies, which a real browser
+        # target refuses, and it gives up only when the connection closes.
+        self.legacy = legacy
+        self.expected_method = "Network.getAllCookies" if legacy else "Storage.getCookies"
         self.mode = mode
         self.cookies = [] if cookies is None else list(cookies)
         self.advertise_host = advertise_host
@@ -329,6 +341,7 @@ class CdpFixture:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
+                "expected_method": self.expected_method,
                 "http_hits": list(self.http_hits),
                 "ws_hits": list(self.ws_hits),
                 "ws_headers": [dict(item) for item in self.ws_headers],

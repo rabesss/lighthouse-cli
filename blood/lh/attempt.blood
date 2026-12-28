@@ -4494,6 +4494,20 @@ pub fn load_learner_cursor(course_id: u64, quiz_id: u64) -> CursorLoad needs {
     })
 }
 
+priv fn cursor_page_state_value(state: Option<CursorPageState>) -> std.json.Value {
+    let value = state ?? return .Null
+    let out = obj()
+    out.push("page", uintv(value.page))
+    out.push("scopes", strv(value.scopes.clone()))
+    out.push("page_id", uintv(value.page_id))
+    out.push("from_page", uintv(value.from_page))
+    match value.from_change.clone() {
+        .Some(change) => out.push("from_change", strv(change)),
+        .None => out.push("from_change", .Null),
+    }
+    out.finish()
+}
+
 priv fn cursor_kept_intent(
     actor_id: u64,
     course_id: u64,
@@ -4522,7 +4536,8 @@ priv fn cursor_kept_intent(
     }
     if kept.view_kind == 2 {
         doc.push("show_incorrect_only", strv(kept.show_incorrect_only.clone()))
-        doc.push("page_state", .Null)
+        // Without it a cursor whose page differs from its frame is unreadable.
+        doc.push("page_state", cursor_page_state_value(kept.page_state.clone()))
     }
     doc.finish()
 }
@@ -7103,14 +7118,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             parsed.json_output,
             .None,
         ),
-    }
-    match previous.clone() {
-        .Some(prev) => {
-            if prev.status != "submitted" && timer_is_up(prev.timer.clone()) {
-                return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
-            }
-        },
-        .None => (),
     }
     let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
         .Ok(value) => value,

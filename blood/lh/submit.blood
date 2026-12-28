@@ -1603,7 +1603,7 @@ priv fn post_submission(
     match response {
         .Err(err) => {
             match err {
-                .BodyTooLarge | .HeadersTooLarge => {
+                .BodyTooLarge | .HeadersTooLarge | .SentNoReply => {
                     return .Err(request_failure("unknown_outcome", outcome_unknown_message()))
                 },
                 .FileRead => return .Err(request_failure("validation", "Could not read file.")),

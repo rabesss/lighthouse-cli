@@ -528,7 +528,7 @@ def assert_downloaded_modes(root: Path, label: str) -> None:
         raise AssertionError(f"{label}: output root does not exist")
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
-            continue
+            raise AssertionError(f"{label}: {path.name} is a symlink, not a downloaded file")
         if path.is_file():
             mode = path.stat().st_mode & 0o777
             if mode != 0o600:
@@ -895,6 +895,8 @@ def parse_result_doc(tc: TargetCase, result: Result, label: str, *, exit_code: i
             if set(doc) != {"ok", "data"}:
                 raise AssertionError(f"{label}: native success envelope keys mismatch")
             return doc["data"]
+        if exit_code == 0:
+            raise AssertionError(f"{label}: native exit 0 with a failure envelope")
         if set(doc) - {"ok", "error", "details"} or not isinstance(doc.get("details"), dict):
             raise AssertionError(f"{label}: native failure envelope lacks details")
         err = doc.get("error")

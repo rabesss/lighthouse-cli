@@ -2126,15 +2126,15 @@ def sub_03_session_stores(tc: Any) -> dict[str, Any]:
         return result
 
     def _missing_dry_run() -> None:
-        before = tree_state(tc.config)
+        before = (tc.config.exists(), tree_state(tc.config))
         _session_failure("missing dry-run", dry_run=True, warning=None)
-        if tree_state(tc.config) != before:
+        if (tc.config.exists(), tree_state(tc.config)) != before:
             raise AssertionError("missing dry-run created config state")
 
     def _missing_real() -> None:
-        before = tree_state(tc.config)
+        before = (tc.config.exists(), tree_state(tc.config))
         _session_failure("missing real", dry_run=False, warning=None)
-        if tree_state(tc.config) != before:
+        if (tc.config.exists(), tree_state(tc.config)) != before:
             raise AssertionError("missing real created config state")
 
     _check(failures, "missing-dry-run", _missing_dry_run)

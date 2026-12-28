@@ -955,7 +955,7 @@ def login_prep_http_bootstrap(tc: TargetCase) -> dict[str, Any]:
     ssoprobe = _find_requests(result, "GET", "/common/winauth/ssoprobe", origin=AUTOLOGON)
     if len(ssoprobe) != 2 or not ssoprobe[1].query.startswith("client-request-id="):
         raise AssertionError("ssoprobe queries mismatch")
-    return {"requests": 19}
+    return {"requests": len(result.requests)}
 
 
 # ---------------------------------------------------------------------------

@@ -1005,6 +1005,9 @@ def cli_06_plain_tables_workers(tc: TargetCase) -> dict[str, Any]:
         blocks = all_human.stdout.split("\n📢 ")[1:]
         if len(blocks) != 2:
             raise AssertionError(f"CLI-06 expected two announcement blocks, got {len(blocks)}: {all_human.stdout[:400]!r}")
+        titles = sorted(block.splitlines()[0] for block in blocks)
+        if titles != ["First Course", "Second Course"]:
+            raise AssertionError(f"CLI-06 announcement blocks mismatch: {titles!r}")
         for block in blocks:
             first_line = block.splitlines()[0]
             if first_line == "First Course":

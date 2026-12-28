@@ -302,11 +302,17 @@ priv fn math_children(html: str) -> Option<Vec<MathChild>> {
         }
         let name = std.text.ascii_lower_str(html[start + 1..i].clone())
         let gt = tag_end(html.clone(), start) ?? return .None
-        if gt >= html.len() - 1 || opening_is_self_closing(html.clone(), gt) {
-            return .None
+        let attrs = parse_tag_attrs(html.clone(), i, gt)
+        if opening_is_self_closing(html.clone(), gt) {
+            out.push(MathChild {
+                name: name.clone(),
+                attrs: attrs,
+                inner: "".clone(),
+            })
+            scan = gt + 1
+            continue
         }
         let pair = matching_close(html.clone(), lower.clone(), name.clone(), gt) ?? return .None
-        let attrs = parse_tag_attrs(html.clone(), i, gt)
         out.push(MathChild {
             name: name.clone(),
             attrs: attrs,
@@ -518,22 +524,22 @@ priv fn math_fenced(attrs: Vec<lh.html.Field>, children: Vec<MathChild>, depth: 
     let opening = math_escape((attr_value_opt(attrs.clone(), "open".clone()) ?? "(").trim(), false)
     let closing = math_escape((attr_value_opt(attrs.clone(), "close".clone()) ?? ")").trim(), false)
     let separators_raw = attr_value_opt(attrs, "separators".clone()) ?? ","
-    let separators = ""
+    let separators = Vec.new<str>()
     for c in separators_raw.chars() {
         if std.text.is_whitespace(c) {
             continue
         }
-        std.text.push_char(mut separators, c)
+        separators.push(std.text.from_scalar(c))
     }
     let out = opening
     let idx: u64 = 0
     for child in children {
-        if idx > 0 && !separators.is_empty() {
+        if idx > 0 && separators.len() > 0 {
             let position = idx - 1
             let chosen = if position < separators.len() {
-                separators[position..position + 1].clone()
+                separators[position].clone()
             } else {
-                separators[separators.len() - 1..].clone()
+                separators[separators.len() - 1].clone()
             }
             out.push(math_escape(chosen, false))
         }
@@ -646,3 +652,12 @@ pub fn mathml_latex(inner: str, display: bool) -> Option<str> {
     }
 }
 
+
+test "self-closing elements and non-ASCII separators convert" {
+    let children = math_children("<mi>x</mi><mspace width='1em'/>") ?? Vec.new<MathChild>()
+    assert children.len() == 2 && children[1].name == "mspace"
+    let attrs = Vec.new<lh.html.Field>()
+    attrs.push(lh.html.Field { name: "separators", value: "∣" })
+    let pair = math_children("<mi>x</mi><mi>y</mi>") ?? Vec.new<MathChild>()
+    assert (math_fenced(attrs, pair, 0) ?? "") == "(x∣y)"
+}

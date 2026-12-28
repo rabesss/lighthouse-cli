@@ -124,7 +124,7 @@ priv fn parse_attrs(html: str, start: u64, end: u64) -> Vec<Field> {
                 value = html[val_start..i].clone()
             }
         }
-        attrs.push(Field { name: name, value: value })
+        attrs.push(Field { name: name, value: lh.display.html_unescape(value) })
     }
     attrs
 }
@@ -159,7 +159,7 @@ pub fn find_form(
     let lower = std.text.ascii_lower_str(html)
     let search_from: u64 = 0
     while search_from < html.len() {
-        let form_start = find_open_tag(lower, "form", search_from) ?? return .None
+        let form_start = find_open_tag(lower, "form", search_from) ?? break
         let open_end = tag_end(html, form_start) ?? return .None
         let attrs = parse_attrs(html, form_start + 5, open_end)
         let name = attr_value(attrs.clone(), "name") ?? ""
@@ -582,4 +582,12 @@ pub fn form_encode(fields: Vec<Field>) -> str {
         i += 1
     }
     out
+}
+
+test "form attributes decode character references" {
+    let page = "<form name='f' action='/go?a=1&amp;b=2'><input type=hidden name='SAMLResponse' value='ab&#43;cd&#x3d;'></form>"
+    let form = find_form(page, "hiddenform", true, true) ?? FormData { action: "", fields: Vec.new<Field>() }
+    assert form.action == "/go?a=1&b=2"
+    assert form.fields.len() == 1 && form.fields[0].value == "ab+cd="
+    assert (extract_saml_response(page) ?? "") == "ab+cd="
 }

@@ -43,6 +43,7 @@ pub extern service Native {
         mut resp_body: [u8],
         mut meta: [u64],
     ) -> i32 = "lh_http_request"
+    pub fn http_take_body(mut out: [u8]) -> i32 = "lh_http_take_body"
     pub fn http_request_file(
         method: [u8],
         url: [u8],

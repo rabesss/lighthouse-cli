@@ -580,9 +580,15 @@ def run_process_pair(
             time.monotonic(),
         ))
     outputs: list[tuple[bytes, bytes, int, list[str], float]] = []
-    for proc, args, started in procs:
-        stdout, stderr = proc.communicate(timeout=30)
-        outputs.append((stdout, stderr, proc.returncode, args, started))
+    try:
+        for proc, args, started in procs:
+            stdout, stderr = proc.communicate(timeout=30)
+            outputs.append((stdout, stderr, proc.returncode, args, started))
+    finally:
+        for proc, _args, _started in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     requests = tc.fixture.state.since(mark)
     results: list[Result] = []
     for index, (stdout, stderr, code, args, started) in enumerate(outputs):

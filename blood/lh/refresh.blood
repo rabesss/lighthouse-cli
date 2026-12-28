@@ -227,7 +227,8 @@ pub fn extract_cookies(port: u64) -> RefreshOutcome needs { lh.native.Native } {
     let raw_ws = ws_value.as_str() ?? return .Failed(generic_error_message())
     let ws_url = loopback_ws_url(raw_ws.clone(), port) ?? return .Failed(generic_error_message())
     let url_bytes = std.bytes.of_str(ws_url)
-    let request = "{\"id\":1,\"method\":\"Network.getAllCookies\"}"
+    // The browser target has no Network domain; Storage answers there.
+    let request = "{\"id\":1,\"method\":\"Storage.getCookies\"}"
     let request_bytes = std.bytes.of_str(request)
     let reply = Vec.filled<u8>(2097152, 0)
     let len = lh.native.Native.ws_exchange(url_bytes, request_bytes, mut reply, 10000)

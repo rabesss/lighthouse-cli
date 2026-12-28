@@ -13,6 +13,7 @@ cd "$root"
 test "$(df --output=avail -B1 . | tail -1)" -ge 6442450944
 usr=$root/deps/usr
 lib=$usr/lib/x86_64-linux-gnu
+test -d "$lib/glib-2.0" || lib=$usr/lib
 mkdir -p gio
 ln -sfn "$lib/gio/modules/libgiognutls.so" gio/libgiognutls.so
 stage=$root/project-lh
@@ -26,12 +27,16 @@ else
     cp "$src"/lh/package.blood "$stage"/
 fi
 
+xml=$usr/include/libxml2
+test -d "$xml" || xml=/usr/include/libxml2
 # Blood's loader requires package-relative regular files, not SDK symlinks.
-cp -RL "$usr"/include/{libsecret-1,libsoup-3.0,glib-2.0} /usr/include/libxml2 "$stage"/include/
+cp -RL "$usr"/include/{libsecret-1,libsoup-3.0,glib-2.0} "$xml" "$stage"/include/
 cp "$lib/glib-2.0/include/glibconfig.h" "$stage"/include/
 cp -L "$lib"/lib{secret-1,soup-3.0}.so "$stage"/lib/
 for name in gio-2.0 glib-2.0 gobject-2.0; do
-    cp -L "/usr/lib/x86_64-linux-gnu/lib$name.so.0" "$stage/lib/lib$name.so"
+    so=$lib/lib$name.so.0
+    test -e "$so" || so=/usr/lib/x86_64-linux-gnu/lib$name.so.0
+    cp -L "$so" "$stage/lib/lib$name.so"
 done
 
 cd "$stage"
