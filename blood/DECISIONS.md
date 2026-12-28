@@ -1,13 +1,20 @@
 # Blood rewrite decisions
 
-Status: map milestone recorded before implementation starts. This file records the
-approved scope, resolved design choices, and open items. It is checked against
-the actual CLI and guide before delivery (TASK-6).
+Status: current behavior and status record for the native `lh` rewrite, checked
+against actual CLI help/usage behavior at verified base
+`d3426c0b9cf44c52bfa59264d7f5538a3dd10b85` on 2026-12-28; the repository tip
+is test-only commit `1358b7f638e26b3d9e7e7206568d67992a570f13`, which adds
+registered CLI-08 comparisons without changing `lh` behavior. The shipped
+[`coverage.md`](coverage.md) is authoritative for final coverage totals; counts
+quoted for an earlier base are explicitly dated snapshots. [GUIDE.md](GUIDE.md)
+documents usage. The "Current state" section below describes shipped behavior;
+the dated checkpoints after it are historical records and are superseded where
+they disagree.
 
 Reference: local `lighthouse-cli` at `b0eccdf2ea84061781d15314956d44770803164d`.
 Target: Linux x86-64 (Ubuntu 24.04 build host). Toolchain: verified Blood 0.0.23
-(`#304e45c1`). Full rewrite steps 1, 3 and 4 are approved; TASK-3 independent
-review is assigned separately by the orchestrator.
+(`#304e45c1`). Full rewrite steps 1, 3 and 4 are approved; independent
+review/acceptance status is tracked by the orchestrator.
 
 ## Decisions
 
@@ -25,9 +32,8 @@ delivery. The old CLI stays usable alongside the new one.
 
 ### D-02 — Verified toolchain and isolated native build
 
-**Decision:** Use Blood 0.0.23 from the verified private toolchain tree
-(`/tmp/lh-blood-6d94a11b` during development; rebuildable from the official
-release and checksum). Build with Clang 18 using the staged-header/library
+**Decision:** Use Blood 0.0.23 from a verified private toolchain tree (verified
+during development and rebuildable from the official release and checksum). Build with Clang 18 using the staged-header/library
 approach proven in step 2: Blood rejects absolute/symlinked include and library
 paths, so `blood/build.sh` copies regular headers and `.so` files into a
 private package staging area and runs one worker
@@ -77,11 +83,13 @@ lh config course setup|list|add|remove|reset
 lh semester list
 lh course list|sections|group-categories|groups
 lh content show|download|sync
+lh download|sync                       (aliases for content download|sync)
 lh grade list
 lh announcement list
 lh calendar list
 lh quiz list|show
 lh assignment list|submit
+lh submit                              (alias for assignment submit)
 lh assessment quiz list|show COURSE [QUIZ]
 lh assessment assignment list|show COURSE [FOLDER]
 lh survey list|show
@@ -103,9 +111,11 @@ assessment projections for both instructor and student accounts. Other shared
 role-neutral reads (`course sections|group-categories|groups`, `survey`,
 `checklist`, `discussion`, `classlist`) replace duplicated
 `student`/`instructor` read spellings. Role groups do not grant permissions;
-Brightspace enforces the account's actual role. No aliases for old spellings
-are added; the usage guide maps every old workflow. Help marks each leaf as
-read, local write, or remote write, and documents guarded remote writes.
+Brightspace enforces the account's actual role. Aliases `lh download`,
+`lh sync` and `lh submit` are listed in root help for the corresponding new
+workflows. No aliases for old spellings are added; the usage guide maps every
+old workflow. Help marks each leaf as read, local write, or remote write, and
+documents guarded remote writes.
 
 **Reason:** The user asked for a discoverable redesigned interface without
 requiring old script compatibility. Objects stay together and risky actions
@@ -131,9 +141,9 @@ assessment reads role-neutral; verified by the RD-11..14 role differential.
   secrets, course config, attempts, previews and receipts stay untouched. If a
   legacy `.lighthouse.json` is detected in a target course directory, fail
   closed and tell the user to choose a new output directory.
-- New environment names use `LH_`: `LH_USERNAME`, `LH_PASSWORD`,
-  `LH_MFA_METHOD`, `LH_SECRETS_PASSPHRASE`, `LH_CONFIG_DIR`, `LH_CDP_PORT`,
-  `LH_MAX_DOWNLOAD_BYTES`, `LH_DEBUG_FLOW`. Old `LIGHTHOUSE_*` variables are
+- The only production `LH_` environment names are `LH_CONFIG_DIR`,
+  `LH_USERNAME`, `LH_PASSWORD`, `LH_MFA_METHOD`, `LH_SECRETS_PASSPHRASE`,
+  `LH_CDP_PORT` and `LH_MAX_DOWNLOAD_BYTES`. Old `LIGHTHOUSE_*` variables are
   ignored so a user's old environment cannot silently point the new CLI at old
   state. `LH_PASSWORD` is an environment option only; passwords are never
   accepted on the command line.
@@ -300,6 +310,315 @@ push, open a PR or contact upstream. TASK-3 independent review is assigned by
 the orchestrator after packaging.
 
 **Reason:** Shared task requirements TASK-4/TASK-8/TASK-9.
+
+## Current state (verified behavior base `d3426c0`; tip `1358b7f`, 2026-12-28)
+
+This section is the current behavior and status summary, checked against actual
+`lh` help/usage behavior at `d3426c0b9cf44c52bfa59264d7f5538a3dd10b85` (parent
+`460984c9793476c26f7e5c0ef1fc63a8f556afa6`; test-only tip
+`1358b7f638e26b3d9e7e7206568d67992a570f13` adds registered CLI-08 comparisons
+without changing runtime behavior; `main` remains
+`b0eccdf2ea84061781d15314956d44770803164d`). It supersedes older status,
+recovery and opt-in statements in the dated historical checkpoints below;
+D-01..D-11 remain in force. The shipped [`coverage.md`](coverage.md) is
+authoritative for final totals; the `5bc2078` counts quoted below are a dated
+snapshot.
+
+### Boundaries, output and state
+
+- `lh` is the native Linux x86-64 executable. Application decisions, command
+  and help handling, workflow state, projections, validation, JSON and errors
+  live in Blood (`blood/lh/`); C (`blood/native.c`) is limited to narrow
+  bindings for libsoup/GIO/GLib, OpenSSL libcrypto, libsecret, libxml2, file
+  modes, locks and image writes. No Python, Node or old `lighthouse` process
+  runs at runtime; the shipped executable starts and serves help/version with
+  `PATH=/nonexistent-bin`.
+- State and defaults are separate from the old CLI: `LH_CONFIG_DIR` (default
+  `~/.config/lh`, mode 0700; files 0600), new `~/Downloads/lh` download root and
+  `.lh-manifest.json` manifests, and `LH_*` environment names. Old
+  `~/.config/lighthouse-cli`, `~/Downloads/lighthouse`, `.lighthouse.json`
+  manifests and `LIGHTHOUSE_*` settings are ignored and left untouched.
+  Sealed state includes `session.json`, `credentials.json`,
+  `mfa_pending.json`, optional `authenticator.json`,
+  `learner-<course>-<quiz>.json` and `preview-<course>-<quiz>.json`;
+  `course-config.json` and `renewal.json` hold non-secret config/breaker
+  state; per-artifact locks are owner-only. Sealed envelopes are
+  purpose/origin-bound (learner cursors also account- and schema-bound);
+  writes reject symlink/unsafe paths and use durable atomic replace. Missing
+  config/download parent directories tolerate concurrent creation by accepting
+  only a real `.Dir` after a non-following stat; symlinks and non-directories
+  stay rejected, and image downloads keep equivalent EEXIST retry and private
+  symlink/FIFO guards.
+- The built-in origin is fixed to `https://lighthouse.manipal.edu`. Production
+  sources expose no base-URL, redirect or TLS-verification override and no
+  environment/config bypass of safety gates. Synthetic comparisons compile the
+  same sources with a fixture-only origin/transport entry point that is absent
+  from the production executable.
+- `--json` prints exactly one JSON document on stdout: success
+  `{"ok":true,"data":...}`; runtime failure
+  `{"ok":false,"error":{"code":"...","message":"..."},"details":...}` with
+  `details` optional. JSON usage errors exit 1 with a fixed generic error that
+  never echoes the rejected value; human usage errors exit 2 on stderr. Runtime
+  success exits 0 and failure exits 1. Prompts, confirmations, warnings,
+  progress, diagnostics and errors go to stderr; secrets never appear in
+  output, logs, JSON or filenames; JSON is strict finite JSON.
+- Version/help and command groups follow D-04; summary reads stay under
+  `lh quiz` and `lh assignment`, detailed role-neutral records under
+  `lh assessment quiz` and `lh assessment assignment`, and role groups do not
+  grant permissions. `lh student attempt` exposes start/page/answer/next/
+  previous/images/submit/verify/forget/status; `lh instructor preview` exposes
+  start/page/reconcile/status/answer/next/submit/abandon; `--help` is available
+  on every catalog leaf and documents the guarded flags on their leaves.
+
+### Opt-in gates and confirmations
+
+Three high-risk write families require a named flag, default OFF; the flags are
+native-only (the Python reference has no equivalent):
+
+- `lh assignment submit` real upload: `--allow-real-submission`.
+- `lh instructor quiz create` and `lh instructor assignment create`:
+  `--allow-real-assessment-create`.
+- `lh student attempt start|answer|next|previous|submit` real graded attempt
+  writes: `--allow-real-graded-attempt`.
+
+Rules:
+
+- A real write without the named flag fails closed with a fixed safe error
+  before opening credentials/session, touching cursor/state or sending any
+  network request. Ordinary argument/path parsing may run first (`--file`
+  path/stat without reading contents for submission; `--answers` parse for
+  answer; option validation for creation). Non-TTY runs without `--yes` are
+  refused/cancelled before the opt-in refusal; on a TTY a missing opt-in refuses
+  before any confirmation prompt. `--yes` alone does not satisfy the opt-in.
+- `--dry-run` works without the opt-in and never performs a remote write or
+  local state mutation. Attempt and assessment-create dry-runs stay local
+  without credentials or network; `assignment submit --dry-run` resolves the
+  destination with read-only lookups without reading/uploading the file or
+  writing state. Dry-runs need no `--yes`.
+- Read-only `student attempt page`, `verify`, `status`, `images` and local-only
+  `forget` are not gated by `--allow-real-graded-attempt`; `forget` keeps its
+  own confirmation/`--yes` requirement.
+- Experimental `instructor preview` actions and draft-only assignment feedback
+  keep their existing confirmation, `--yes`, dry-run, role, preflight,
+  readback and no-replay guards; they do not require the three opt-in flags.
+  `preview abandon` has no `--dry-run` in the reference, so both CLIs return
+  the same sanitized usage error for it.
+- There is no environment-variable, config-file or URL bypass; lookalike
+  `LIGHTHOUSE_*`/foreign config files are ignored and left unchanged.
+  Confirmations remain on real runs: non-TTY requires `--yes`, TTY prompts on
+  stderr identify the operation and its graded/final effect where applicable,
+  and decline/EOF cancellation makes no remote write.
+- Native TTY stream framing intentionally differs from the reference Click
+  quirk: native writes all prompt bytes, including the trailing space after
+  `[y/N]:`, to stderr only and emits JSON stdout starting directly with `{`;
+  reference Click writes one prompt space to stdout (and one space to human
+  cancel stdout). For learner cancellations native emits the failure envelope
+  with `details.cancelled=true` and a space before `Operation cancelled...` on
+  stderr, while the reference emits `{"cancelled":true}`, no inserted space and
+  one stdout space on human decline. Tests assert each target's exact framing;
+  these are documented differences, not parity gaps to weaken.
+
+### Recovery and uncertain writes
+
+- Each learner attempt cursor is sealed, origin/account/quiz-bound and written
+  0600 atomically under an exclusive nonblocking per-quiz lock. One operation
+  runs at a time. Before a write dispatch the CLI seals intent/uncertain state
+  (start/answer/next/previous/submit) and keeps known attempt/page/tab identity.
+- There is no automatic replay of any uncertain write. Ambiguous or unverified
+  outcomes leave `uncertain/<operation>` (for example `uncertain/start`,
+  `uncertain/answer`, `uncertain/submit`) and refuse dependent writes until
+  settled explicitly by page/verify/start recovery. Page/verify reads settle
+  supported states without replaying writes; session expiry is not masked as
+  unknown; account mismatch/forbidden checks preserve cursor bytes, mode, mtime
+  and state. Refusals before dispatch preserve the active cursor, and the
+  unanswered-submit refusal restores it.
+- ATT-17 is `blocked` (not credited) for the corrupt/tampered cursor
+  replacement conflict, not for missing recovery coverage. Commit `460984c`
+  integrated 17 new recovery comparisons plus 2 existing shared cases;
+  reference and native pass 19/19 on fixture
+  `3b7ba4bb0016651d8508af0e97c780da0a90c7b4172f54d02bb69a1a47281696`
+  (`rewrite/att-17-evidence/att-17-integrated-460984c.md`). Cases cover intent
+  before dispatch, partial-save settlement/resend, unknown next/previous and
+  start recovery, verify settlement, timer expiry after saved answers,
+  operation lock, direct SIGINT during the confirmation GET before the final
+  submit RPC, local cursor persistence failure after one and two verified
+  saves, and second answer readback mismatch preserving the first answer, with
+  no automatic replay. Interrupted submit keeps `uncertain/submit`, releases
+  the lock and refuses resubmit; persistence/readback failures preserve saved
+  answers and settle without replay. The four corrupt/tampered cases pass both
+  targets as labeled non-parity contrasts
+  (`ATT-01-attempt-start-corrupt-cursor-replaced`,
+  `ATT-11-attempt-status-local-validation-before-auth`,
+  `ATT-16-attempt-start-rejects-tampered-timer-cursor`,
+  `ATT-21-attempt-binding-schema-read-only`): native refuses unreadable
+  ciphertext or decryptable-invalid cursors locally with zero requests and
+  preserves bytes/mode, while reference start replaces them. No mapped corrupt
+  or tampered state has both targets replacing the cursor, so replacement
+  parity is not proven. Owner direction: keep native refusal/preservation as
+  an intentional difference pending owner decision; do not normalize
+  reference replace-on-start behavior; the row stays blocked.
+- Integrated learner fixes in this base: blank answers use the shared
+  `page_char_printable` check; `answer --next` validates next/answer/unanswered
+  before the protection check and sends no POST on refusal; verify uses
+  Python-compatible whitespace splitting (including U+001C..U+001F) and Unicode
+  casefold for listing/receipt statuses, and submit reuses those helpers.
+  ATT-04 and ATT-22 credits include these matrices.
+
+### Timed attempts and owner timer follow-ups
+
+- Independent review found PASS for the integrated ATT-16 timed group:
+  reference and native pass 20/20 on fixture
+  `966e53f8c07fb1700d20819a7ec678aaf47e9ab8a9335fb662f9aebe47f2a396`.
+  REST-enforced and special-access timers persist the server deadline with
+  server-clock offset; page replies/status report timer fields or null;
+  countdown may end slightly early and never late; time-up gates refuse
+  page/answer/next/previous/submit/images/start locally; late non-auto-submit
+  actions remain allowed; verify refreshes extra time and start continues once;
+  timed submit preserves the timer; unsettled timed writes point to verify; a
+  cursor from before timed quizzes reads as untimed. The validated timer is
+  saved into the uncertain identity cursor before learner-page readback
+  (`ATT-16-attempt-start-timer-preserved-across-failed-refresh` passes parity);
+  the earlier timer-loss finding is closed.
+- Intentional divergences in the timed group, not parity failures to weaken:
+  native refuses a stored expired-timer start with zero requests while the
+  reference sends whoami first
+  (`ATT-16-attempt-start-timer-expiry-blocks-network` and
+  `ATT-16-attempt-start-enforced-timer-expiry`, both `parity:false`); native
+  locally refuses six malformed timer-cursor variants with
+  `validation`/`CHECKPOINT_INVALID_MESSAGE`, zero requests and preserved
+  bytes/mode while reference replaces them with a fresh attempt 31
+  (`ATT-16-attempt-start-rejects-tampered-timer-cursor`, deliberately
+  non-parity).
+- Historical guard kept separate: `ATT-01-attempt-start-enforced-timer-guard`
+  exists only for legacy fixture
+  `67543612d72957428cf241d7958bf0b17ade70b2987fcb7e3f33085a9547cbcd`
+  (rebuilt from `9eac242`) and is explicitly not parity or current behavior;
+  do not lift it or treat it as proof for current timed starts.
+- Reproduced settings/frame mismatch edge (not covered by the 20/20 row):
+  when REST settings enforce a limit (`time_limit_minutes: 4`) but the timer
+  frame says `enforceTimeLimit=false`, the reference's first start and retry
+  both exit 0 untimed with 10 requests including POST and learner-page GET,
+  returning `timer:null` and an active cursor. Native first start exits 1 with
+  validation `TIMER_MESSAGE` after 9 requests, stops before learner-page GET,
+  and leaves `uncertain/start` on attempt 30 page 1 with `timer:null`,
+  preserved tab ID and no `timer_unknown` marker. An explicit native retry
+  sends one `inProgress=true` continuation POST to the same attempt 30,
+  reaches the same refusal, and keeps the cursor uncertain; reference retry
+  succeeds untimed. This is a stricter native refusal preserving attempt
+  identity, not a read-only retry and not a reliable missing-timer marker.
+- Post-cutoff owner timer follow-ups (not parity requirements; preserved from
+  the historical timed-start section below):
+  - Sealed `timer_unknown` intent: `LearnerCursor` parses `timer_unknown` and
+    `status` reports `timer_unknown` (plus `timer_last_known` when a timer is
+    stored), but `run_start` never writes the marker. Persist uncertainty in
+    the sealed intent
+    before dispatch so untimed REST settings cannot be treated as proof special
+    access will not enforce a timer; preserve prior bytes on local refusal;
+    never report an unresolved timed attempt as untimed.
+  - No-ID unknown-limit refusal: `TIMER_UNKNOWN_NO_ID_MESSAGE` is defined but
+    unused; refuse an unresolved timer/attempt-ID combination that cannot be
+    identified safely without a Brightspace read or a new graded start.
+  - Read-only recovery: a timer GET only for the same validated account,
+    origin, quiz and attempt with an expiry veto, no process GET, no automatic
+    replay and no fresh start. Not implemented; `start` uses the ordinary
+    in-progress path.
+  - Durable mismatch veto/recovery marker: only the immediate refusal path
+    exists; no persistent veto or recovery marker is written.
+  - Interrupted-start target updates beyond the current identity-cursor path
+    remain to be designed and tested.
+  - Preserved review probe wording: the independent probe expects
+    `storage`/`STORE_ERROR_MESSAGE` for both raw corrupt ciphertext and six
+    malformed timer records. The agreed runtime split is
+    `storage`/`CHECKPOINT_UNREADABLE_MESSAGE` for unreadable ciphertext and
+    `validation`/`CHECKPOINT_INVALID_MESSAGE` for decryptable invalid
+    JSON/schema/timer records, both with zero requests and preserved bytes/mode.
+    Do not edit the probe to force agreement.
+
+### Coverage, residuals and known differences
+
+- Coverage snapshot at `5bc2078` (2026-12-27): 159 rows, 156 `done`, 2
+  `blocked` (CLI-01, CLI-08), 1 `not started` (ATT-17); `check_coverage.py`
+  passed and every registered leaf and option was represented. That count is a
+  dated snapshot, not the final total; the shipped `coverage.md` is
+  authoritative.
+- Current map at `d3426c0` (2026-12-28): 159 rows, 156 `done`, 3 `blocked`
+  (CLI-01, CLI-08, ATT-17), 0 `not started`; `check_coverage.py` passes (159
+  rows, 80/80 leaves mapped). ATT-18 is independently cleared
+  (`rewrite/att-18-evidence/independent-att-18-retest-051e123.md`; 156
+  accepted), including the account/status correction, with the residual
+  boundaries below deliberately left unchanged. ATT-04 and ATT-22 are
+  integrated/credited; submit/verify status normalization is integrated. The
+  NET-05 config-directory race fix at `d3426c0` adds the registered
+  `NET-05-config-concurrent-fresh-homes` regression and evidence
+  (`rewrite/net05-race-evidence.md`), with the read-only parent wording
+  difference preserved.
+- Blocked rows:
+  - CLI-01: blocked only by the reference baseline lazy-import case
+    (`CLI-01-lazy-preview-attempt-gap`); native help/version and PATH-less
+    starts pass, and the red reference case remains visible as
+    `reference-baseline-contrast-not-parity`.
+  - CLI-08: the `d3426c0` map keeps the row blocked/uncredited because at that
+    revision `run_cli_differential.py` reported `"cli08": "deferred"` and no
+    registered comparison accepted it. Test-only commit `1358b7f` adds the
+    registered `CLI-08-production-runtime-package-independence` comparison
+    (`--production-package`/`--production-sha256`) without changing `lh`
+    behavior; final CLI-08 credit depends on the packaging owner's registered
+    run evidence and is intentionally not edited in the coverage patch from
+    this handoff. Interim manual production checks (PATH-less execution, single
+    `execve`, 0700/0600 state, package checksum restore) are retained but not
+    counted as acceptance.
+  - ATT-17: blocked for the corrupt/tampered cursor replacement conflict above;
+    the 19/19 focused recovery comparisons pass both targets, but no two-sided
+    replacement proof exists.
+- ATT-18 residual status/parser scope, independently retested PASS on fixture
+  `3b7ba4bb0016651d8508af0e97c780da0a90c7b4172f54d02bb69a1a47281696`
+  (`rewrite/att-18-evidence/independent-att-18-retest-051e123.md`), deliberately
+  not hardened beyond the basic status correction: start/page HTTP 405 and 418
+  still return generic
+  `validation` / `HTTP error (HTTP 405|418).` instead of reference
+  `Method Not Allowed (HTTP 405).` / `I'm a Teapot (HTTP 418).`; non-redirect
+  300/304 edges still return generic HTTP error instead of reference
+  parse/JSONDecodeError/Command failed behavior. Supported start/page
+  400/409/410/422 match reference messages; 404 is `not_found`; 429/5xx are
+  `network`; 401/403 preserve `session_expired`/`permission` semantics with
+  only `lh auth login` vs `lighthouse auth login` wording. Ordinary positive
+  decimal IDs (including u64 max, leading zeros, spaces/tabs), UTF-8 and
+  `text/plain` JSON bodies, empty 200/204, trailing garbage, BOM, null/string
+  JSON and invalid-UTF-8 requests match; residual deviations are Python
+  coercion of `+4242`, `1_000`, Arabic/fullwidth Unicode digits and int/str
+  values above u64 (native rejects with `storage`/`Command failed.`) and
+  UTF-16 JSON bodies (reference accepts, native returns
+  `network`/`Network error (JSONDecodeError)...`).
+- Other recorded parity choices/contrasts:
+  - D-06 envelope and TTY framing differences described above; reference
+    cancellation object vs native failure envelope.
+  - Native-only opt-in flags and graded-write help labels; reference lacks
+    them.
+  - NET-05 concurrent config/download parent creation accepts only a real
+    directory after a non-following stat; symlinks/files fail closed. A
+    read-only parent 0500 writes nothing with known wording difference: native
+    `Command failed.`, reference `Permission denied.`.
+  - Reference baseline contrasts kept visible in their suites, not weakened:
+    CLI-01 lazy import, AUTH-04/AUTH-11 empty-password safe-error fallback
+    exact-diagnostic cases, and reference cursor replacement where native
+    refuses protectively.
+  - Native stricter safety refusals are intentional: corrupt/unreadable or
+    malformed cursors preserve bytes with zero requests; locked/wrong-key and
+    unsafe symlink paths refuse; expired start sends zero requests; settings/
+    frame mismatch refuses with `TIMER_MESSAGE`.
+  - Live tenant/Brightspace/Microsoft/browser/keyring behavior remains
+    unvalidated by synthetic fixtures, as recorded under "Open items and
+    limits"; the guide documents the required native runtime packages and
+    private isolated toolchain build.
+- Reading the historical checkpoints after this section: they are dated
+  snapshots and are superseded where they differ. Older claims such as rows or
+  TASK-3 not started, module support pending, download/sync or read parity
+  pending, no coverage credit, earlier fixture hashes, temporary guards,
+  missing TTY confirmation and old coverage counts or suite sizes describe
+  earlier checkpoints only. D-01..D-11 and the still-open follow-ups above
+  remain the applicable parts; the historical "Learner attempt timed start,
+  status and cursor safety follow-ups" section is retained for the owner
+  follow-ups summarized above.
 
 ## Role reads and assessment-split checkpoint
 
@@ -503,9 +822,8 @@ require their broader workflows, and downloads/sync remain `not started`.
 
 Integrated the submission worker's `lh.submit` module (`blood/lh/submit.blood`),
 the 7-line `lh assignment submit` dispatch and `lh assignment` help path in
-`blood/lh/cli.blood`, and `blood/tests/write_parity/`. Rebuilt fixture
-`/tmp/lh-blood-6d94a11b/lh-fixture` has sha256
-`ad883dfe2e19a58c177a32ace3284c6f9db204afe93027bcaf5f9ba2dabf3493`; the
+`blood/lh/cli.blood`, and `blood/tests/write_parity/`. The rebuilt fixture has
+sha256 `ad883dfe2e19a58c177a32ace3284c6f9db204afe93027bcaf5f9ba2dabf3493`; the
 re-run differential passes reference 16/16 (144 assertions) and native fixture
 16/16 (152 assertions) with no assertion changes. SUB-01..SUB-08 are credited
 in `coverage.md` (67 done / 92 not started / 159). The D-07 gate is
@@ -702,8 +1020,8 @@ input`, and do not replay. FB-05 now has 42 scenarios;
 `FB-04-assignment-feedback-confirmation-repreflight` and
 `FB-06-assignment-feedback-safety-help-contract` were rechecked pass on
 fixture sha256
-`f08a7e4053697cae3336dd2866b02733341094054994de088cc6796ea2ecef98`, JSON
-`/tmp/lh-fb-05-control-tty.json`. Coverage remains 100 done / 59 not started /
+`f08a7e4053697cae3336dd2866b02733341094054994de088cc6796ea2ecef98`, with a
+private local evidence file. Coverage remains 100 done / 59 not started /
 159.
 
 Added `blood/THIRD_PARTY_NOTICES.md` with the PSF License Version 2 text
@@ -734,9 +1052,8 @@ renewal remain out of scope without new auth tests.
 
 ## Learner attempt dry-run partial recovery checkpoint
 
-Recovered the inactive learner worker's ATT-01 dry-run slice from the frozen
-private snapshot `/tmp/lh-attempt-guard2/snapshot/blood` based on `7d4e70e`,
-without modifying that tree. Integrated only `blood/lh/attempt.blood`
+Recovered the inactive learner worker's ATT-01 dry-run slice from a frozen
+private snapshot of `blood` based on `7d4e70e`, without modifying that tree. Integrated only `blood/lh/attempt.blood`
 (sha256 `8e7672c57c411f9368a9d009371f0a9a685f6c2f10c2dbca8ef6ec6526b69f4f`),
 `blood/tests/write_parity/cases_attempt.py` (sha256
 `0aa141935a17575ef5b12471ce39a8d35b5c98223a7c34480fbde68fb4bde6fa`), the
@@ -749,8 +1066,8 @@ be read" validation failure, never calling `lh.transport`. The private guard2
 recheck and the integrated rerun of `ATT-01-attempt-start-dry-run` both pass
 two-sided with 13 reference checks and 14 native checks (the native-only
 no-opt-in refusal gate); integrated fixture sha256
-`22f1df9fc97f0c13334a33500dede197ed6dc423a2a52d943c4de2e90efc86e9`, JSON
-`/tmp/lh-att-01-integrated.json`. `ATT-01` remains not started in coverage
+`22f1df9fc97f0c13334a33500dede197ed6dc423a2a52d943c4de2e90efc86e9`, with a
+private local evidence file. `ATT-01` remains not started in coverage
 (100 done / 59 not started / 159); this is partial evidence only pending
 eligibility work, and no other ATT rows, auth tests or shared CLI edge tests
 were opened. Source backup `rewrite/att-01-partial.zip`; evidence
@@ -777,10 +1094,8 @@ including control-whitespace TTY confirmations; FB-06 assertions are
 unchanged. Ran only the affected feedback comparisons: FB-04 (17 scenarios),
 FB-05 (42 scenarios) and FB-06 (13 scenarios) all pass both targets on
 fixture sha256
-`33169daecb9ec11901ada29e0d10f7a83fb66a90e5a8f791c189c108cb593639`; JSONs
-`/tmp/lh-fb-04-native-stdout-clean.json`,
-`/tmp/lh-fb-05-native-stdout-clean.json`,
-`/tmp/lh-fb-06-native-stdout-clean.json`. No auth, CLI/shared edge tests or
+`33169daecb9ec11901ada29e0d10f7a83fb66a90e5a8f791c189c108cb593639`; private
+local evidence files are retained. No auth, CLI/shared edge tests or
 non-feedback prompt paths changed; coverage remains 100 done / 59 not started /
 159.
 
@@ -805,8 +1120,8 @@ files. Integrated fixture sha256
 `b470e64dcd4be4fac0b9bad6c244bff8eae680135fe0c3fa8b54c981877f5119` passed
 `--filter ATT-01` two-sided: 2 reference / 2 native cases, covering the new
 `ATT-01-attempt-start-limit-reached` exact `GET whoami`, `GET quiz detail`,
-`GET summary`, refusal message, zero writes and prior dry-run scenario; JSON
-`/tmp/lh-att-01-slice2-integrated.json` (sha256
+`GET summary`, refusal message, zero writes and prior dry-run scenario; with a
+private local evidence file (sha256
 `b1621faa343c26534c4728910d4ae525f75b1306f8fa44e25993ce59f47314c7`).
 Positive Start/Continue form POST, protection bootstrap, `opens_at` details
 and cursor writes remain intentionally unimplemented; a valid startable
@@ -858,11 +1173,11 @@ Python reference two-sided:
 
 The case passed both targets on fixture sha256
 `b470e64dcd4be4fac0b9bad6c244bff8eae680135fe0c3fa8b54c981877f5119`:
-`--filter ATT-19` 1/1 case (8 reference / 12 native checks), JSON
-`/tmp/lh-att-19-start-guard.json` (sha256
+`--filter ATT-19` 1/1 case (8 reference / 12 native checks), with a private
+local evidence file (sha256
 `3a980f936f24c746efc6e98f7840cbdadfb5992f09758a4857552e70cbdcb7d3`);
-regression `--filter ATT-01` 2/2 both targets, JSON
-`/tmp/lh-att-01-regression.json` (sha256
+regression `--filter ATT-01` 2/2 both targets, with a private local evidence
+file (sha256
 `725eeec89ca357502d2f8265ed8cd1c82d0df75bcc9b3a7f123594715934ed7a`).
 
 Gap surfaced for worker handoff (not covered as passing): the current
