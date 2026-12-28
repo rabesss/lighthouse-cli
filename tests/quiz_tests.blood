@@ -277,3 +277,78 @@ test "quiz: a lost final submit reply is never sent again" {
         assert final_submits() == 1
     }
 }
+
+test "quiz: an ended session signs in again before submit, which is sent once" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        assert seed_automatic_sign_in()
+        script_whoami()
+        script_start("o1", "o3")
+        assert attempt("start 10 20") == 0
+        lh.test.Script.clear_requests()
+
+        script_ended_session()
+        script_confirm("o1", "o3")
+        script_receipt()
+        assert attempt("submit 10 20") == 0
+        assert lh.test.Script.unexpected() == 0
+        assert final_submits() == 1
+        let count = lh.test.Script.request_count()
+        assert count == 16
+        assert lh.test.Script.request(9).headers.contains("d2lSessionVal=NEW-SESSION")
+        let i: u64 = 9
+        while i < count {
+            assert !lh.test.Script.request(i).headers.contains("SYNTH-")
+            i += 1
+        }
+    }
+}
+
+test "quiz: if signing in again fails, nothing is sent to the quiz" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        assert seed_automatic_sign_in()
+        script_whoami()
+        script_start("o1", "o3")
+        assert attempt("start 10 20") == 0
+        lh.test.Script.clear_requests()
+
+        lh.test.Script.reply(401, "", "")
+        lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
+        lh.test.Script.reply(200, "", sign_in_page())
+        lh.test.Script.reply(200, "", ms_page("{\"pgid\":\"ConvergedSignIn\",\"sErrorCode\":\"50126\",\"urlPost\":\"/common/login\",\"sFT\":\"flow-2\",\"sCtx\":\"ctx-2\"}"))
+        assert attempt("submit 10 20") == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"session_expired\"")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("automatic sign-in failed (credentials_rejected)")
+        assert lh.test.Script.unexpected() == 0
+        assert lh.test.Script.request_count() == 4
+    }
+}

@@ -163,7 +163,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
         ),
         .Ok(value) => value,
     }
-    let api = match lh.attempt.open_readonly_api() {
+    let api = match lh.attempt.open_attempt_api() {
         .Ok(value) => value,
         .Err(_) => return lh.attempt.attempt_failure(
             "session_expired",

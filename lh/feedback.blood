@@ -1641,6 +1641,9 @@ priv fn load_session_for_feedback(dry_run: bool) -> SessionLoad needs {
             .Locked | .Corrupt | .Unsafe => .Failed,
         }
     } else {
+        if !lh.api.renew_before_write() {
+            return .Failed
+        }
         match lh.store.load_session_status(origin) {
             .Ok(secret) => .Ok(secret.cookies),
             .LegacyIgnored => {

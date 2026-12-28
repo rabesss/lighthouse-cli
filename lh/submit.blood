@@ -468,6 +468,9 @@ priv fn load_session_for_real() -> SessionOutcome needs {
     std.sys.Clock,
     std.sys.Stdio,
 } {
+    if !lh.api.renew_before_write() {
+        return .Failed
+    }
     let origin = lh.transport.lighthouse_origin()
     let result = lh.store.load_session_status(origin)
     match result {

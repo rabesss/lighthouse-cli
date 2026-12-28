@@ -36,69 +36,36 @@ factor.
 - One sign-in runs at a time. Other `lh` processes wait for it (up to
   2 minutes) and then use the new session instead of signing in again.
 
-**What never signs in automatically:**
-
-- write requests: uploads, quiz answers, any POST/PUT/DELETE;
-- reads marked unsafe to repeat, and the quiz-attempt flows;
-- connections other than the built-in Lighthouse one.
-
-These fail with "Session expired" as before, and a write is never sent twice.
-Run `lh auth login`, or any read command, to sign in. The reads a write
-command makes first, such as `assignment submit` looking up the course and folder, are
-ordinary reads: they can sign in, and the write then runs once with the new
-session.
+**Commands that change something** (quiz attempts, uploads, instructor writes)
+check the session with `whoami` before their first request and sign in again if
+it has ended. If that fails, they stop with "Session expired" and send nothing.
+Once a command has started sending, it never signs in again or repeats a write.
+Dry runs do not sign in.
 
 ## Setup
 
-You need an encryption key source (`LH_SECRETS_PASSPHRASE` or the OS
-keyring).
+Run `lh auth login` in a terminal and answer `y` when it offers automatic
+sign-in. It shows each step on the Microsoft page, takes the secret key at a
+hidden prompt, and then signs in once to prove it works. The password and the
+secret are saved only if you say yes.
 
-1. Sign in once and save your username and password:
+Scan the QR code with an authenticator app on your phone too. It is your
+backup, and it gives you the code Microsoft asks for; `lh` never shows a code.
 
-   ```bash
-   lh auth login --save-credentials
-   ```
+For scripts, the same in separate commands:
 
-2. Open <https://mysignins.microsoft.com/security-info> and choose **Add
-   sign-in method** → **Authenticator app** → **Set up a different
-   authentication app**. When the QR code appears, choose **Can't scan
-   image?** to see the secret key. Keep this page open.
-3. Store the secret. Paste it at the hidden prompt:
+```bash
+lh auth login --save-credentials
+pass show mahe/authenticator | lh auth totp setup --json
+lh auth login --json
+```
 
-   ```bash
-   lh auth totp setup
-   ```
+`totp setup` accepts the base32 key or an `otpauth://totp/...` URI with SHA1,
+6 digits and a 30-second period. There is no command-line argument for it,
+because process listings show arguments. The first sign-in after setup can wait
+up to 30 seconds: `lh` never reuses a time step.
 
-   Or pipe it on stdin, for example from a password manager:
-
-   ```bash
-   pass show mahe/authenticator | lh auth totp setup --json
-   ```
-
-   It accepts the bare base32 key or an `otpauth://totp/...` URI with SHA1,
-   6 digits and a 30-second period. There is no command-line argument for it,
-   because process listings show arguments.
-4. Scan the same QR code with an authenticator app on your phone. That app is
-   your backup, and it gives you the code Microsoft asks for to finish
-   registration. The CLI never shows a code.
-5. Finish registration on the Microsoft page with the phone app's code.
-6. Wait until the phone app shows a new code, then sign in with the stored
-   authenticator:
-
-   ```bash
-   lh auth login
-   ```
-
-   The first sign-in after setup can wait up to 30 seconds. The CLI never
-   reuses a time step, and setup reserves the current one.
-7. Check that it is configured:
-
-   ```bash
-   lh auth status --json
-   # {"ok": true, "data": {"valid": true, ..., "unattended_login": {"configured": true, "blocked": false}}}
-   ```
-
-If step 6 fails with `code_rejected` while the phone app accepts the same
+If the check fails with `code_rejected` while the phone app accepts the same
 secret, stop and report it. Do not retry in a loop. The account may have more
 than one authenticator-app method, and the CLI cannot choose between them.
 
@@ -158,14 +125,8 @@ steps were used.
 
 ## Password change
 
-A plain `auth login` keeps using the saved password. After changing it, save
-the new one without typing it into the command line:
-
-```bash
-read -rsp 'New password: ' LH_PASSWORD; echo
-LH_PASSWORD="$LH_PASSWORD" lh auth login --save-credentials
-unset LH_PASSWORD
-```
+Run `lh auth login` in a terminal. When Microsoft rejects the saved password,
+it asks for the new one and saves it.
 
 ## Security trade-off
 

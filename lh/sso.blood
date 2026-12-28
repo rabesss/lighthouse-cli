@@ -157,7 +157,7 @@ priv fn unsafe_endpoint_message() -> str {
 }
 
 pub fn no_key_message() -> str {
-    "No encryption key source is available. Set LH_SECRETS_PASSPHRASE or configure a system keyring backend."
+    "lh found no system keyring to keep your sign-in encrypted. Install and unlock one, such as gnome-keyring, or set LH_SECRETS_PASSPHRASE to a long passphrase."
 }
 
 pub fn missing_credentials_message() -> str {
@@ -708,7 +708,7 @@ priv fn proof_label(auth_id: str) -> str {
         return "Text code (SMS or WhatsApp)"
     }
     if auth_id == "PhoneAppOTP" {
-        return "Microsoft Authenticator code"
+        return "Authenticator app code"
     }
     if auth_id == "PhoneAppNotification" {
         return "Microsoft Authenticator approval"
@@ -897,7 +897,7 @@ priv fn proof_hint(auth_id: str) -> str {
         return "Check the SMS text message on your registered phone."
     }
     if auth_id == "PhoneAppOTP" {
-        return "Open Microsoft Authenticator and enter the 6-digit code."
+        return "Open your authenticator app and enter the 6-digit code."
     }
     if auth_id == "PhoneAppNotification" {
         return "Approve the sign-in request in Microsoft Authenticator."
@@ -922,13 +922,7 @@ priv fn mfa_err_line(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
-priv fn print_mfa_banner(proofs: Vec<Proof>, selected: Proof) needs { std.sys.Stdio } {
-    mfa_err_line("\n--- Second factor required ---")
-    mfa_err_line("Registered verification methods on your account:")
-    for proof in proofs {
-        let marker = if proof.auth_method_id == selected.auth_method_id { " (selected)" } else { "" }
-        mfa_err_line("  • ${format_proof(proof.clone())}$marker")
-    }
+priv fn print_mfa_banner(selected: Proof) needs { std.sys.Stdio } {
     let hint = proof_hint(selected.auth_method_id.clone())
     if is_server_sent(selected.auth_method_id.clone()) {
         mfa_err_line("\nA verification code was just sent to ${proof_destination(selected.clone())}.")
@@ -937,6 +931,32 @@ priv fn print_mfa_banner(proofs: Vec<Proof>, selected: Proof) needs { std.sys.St
         }
     }
     mfa_err_line("\n$hint")
+}
+
+// The methods lh can complete, Microsoft's default first. Passkeys and other
+// methods that need a browser are left out.
+priv fn usable_proofs(proofs: Vec<Proof>) -> Vec<Proof> {
+    let out = Vec.new<Proof>()
+    for first in [true, false] {
+        for proof in proofs.clone() {
+            if proof.is_default == first && !cli_method_for_auth_id(proof.auth_method_id.clone()).is_empty() {
+                out.push(proof.clone())
+            }
+        }
+    }
+    out
+}
+
+test "sign-in choices leave out methods that need a browser" {
+    let page = "<script>$$Config={\"arrUserProofs\":[{\"authMethodId\":\"FidoKey\",\"isDefault\":true},{\"authMethodId\":\"OneWaySMS\"},{\"authMethodId\":\"PhoneAppOTP\",\"isDefault\":true}]};</script>"
+    let usable = usable_proofs(parse_proofs(page))
+    assert usable.len() == 2
+    assert usable[0].auth_method_id == "PhoneAppOTP"
+    assert usable[1].auth_method_id == "OneWaySMS"
+    match select_proof(parse_proofs(page.replace(",\"isDefault\":true}]", "}]")), "auto") {
+        .Ok(proof) => { assert proof.auth_method_id == "OneWaySMS" },
+        .Failed(_) => { assert false },
+    }
 }
 
 enum ChoiceOutcome {
@@ -951,7 +971,7 @@ priv fn prompt_proof_choice(proofs: Vec<Proof>) -> ChoiceOutcome needs {
     std.sys.Poll,
     std.sys.Signals,
 } {
-    mfa_err_line("\nChoose a verification method:")
+    mfa_err_line("\nHow do you want to confirm it is you?")
     let index: u64 = 1
     for proof in proofs.clone() {
         let default = if proof.is_default { " (Microsoft default)" } else { "" }
@@ -959,7 +979,7 @@ priv fn prompt_proof_choice(proofs: Vec<Proof>) -> ChoiceOutcome needs {
         index += 1
     }
     loop {
-        match prompt_line("Enter 1–${proofs.len()} [1]: ", true) {
+        match prompt_line("Choose 1-${proofs.len()} [1]: ", true) {
             .Ok(value) => {
                 let trimmed = value.trim()
                 let selected_text = if trimmed.is_empty() { "1" } else { trimmed }
@@ -1051,6 +1071,10 @@ priv fn select_proof(proofs: Vec<Proof>, preference: str) -> ProofSelection {
             i += 1
         }
         return .Failed("Requested MFA method is not available. Use --mfa-method auto or choose.")
+    }
+    let usable = usable_proofs(proofs.clone())
+    if !usable.is_empty() {
+        return .Ok(usable[0].clone())
     }
     let i = 0
     while i < proofs.len() {
@@ -1535,7 +1559,11 @@ priv fn handle_mfa(
     }
     let tty = lh.native.Native.isatty(0) != 0
     let selected = if method == "choose" && proofs.len() > 1 && tty {
-        match prompt_proof_choice(proofs.clone()) {
+        let usable = usable_proofs(proofs.clone())
+        if usable.is_empty() {
+            return .Failed("Your account has no sign-in method lh can use. Add a phone number or an authenticator app at https://mysignins.microsoft.com/security-info, then run: lh auth login")
+        }
+        match prompt_proof_choice(usable) {
             .Ok(value) => value,
             .Interrupted => return .Interrupted,
             .Eof => return .Failed(generic_error()),
@@ -1587,7 +1615,7 @@ priv fn handle_mfa(
     let begin_flow = j_str(begin_value, "FlowToken")
     let begin_ctx = j_str(begin_value, "Ctx")
     if tty {
-        print_mfa_banner(proofs.clone(), selected.clone())
+        print_mfa_banner(selected.clone())
     }
     if defer {
         let doc = pending_doc(
@@ -1662,7 +1690,6 @@ priv fn handle_mfa(
             }
             trimmed
         } else if tty {
-            mfa_err_line("A verification code was just sent. Enter the code from this message (not an older one):")
             let entered = match prompt_line("Enter verification code: ", true) {
                 .Ok(value) => value.trim().clone(),
                 .Interrupted => return .Interrupted,
@@ -2031,7 +2058,7 @@ pub fn login(
         .Saml(page, _) => page,
         .Mfa(mfa_page) => {
             if human_progress {
-                prompt_write("Password accepted. Completing second factor...\n", false)
+                prompt_write("Password accepted.\n", false)
             }
             match handle_mfa(mut c, mfa_page, config.clone(), mfa_method, totp_code, totp_stdin, defer) {
                 .Page(page) => page,

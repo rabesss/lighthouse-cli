@@ -21,8 +21,8 @@ test "auth: status without a session reports session_expired" {
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert out.contains("\"ok\":false")
         assert out.contains("session_expired")
-        assert out.contains("No cookies found")
-        assert err == "Error: No cookies found. Run: lh auth login\n"
+        assert out.contains("You are not signed in")
+        assert err == "Error: You are not signed in. Run: lh auth login\n"
         assert lh.test.Script.request_count() == 0
     }
 }

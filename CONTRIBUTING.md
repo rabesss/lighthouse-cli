@@ -9,7 +9,7 @@
 
 ## Build and test
 
-Install the libraries from the [README](README.md#install) first.
+`bash scripts/install.sh` names any missing system package.
 
 ```sh
 T=~/.cache/lh-toolchain

@@ -501,8 +501,8 @@ priv fn user_error(raw: str) -> str {
     if lower.starts_with("session expired") {
         return "Session expired. Run: lh auth login"
     }
-    if lower.starts_with("no cookies found") {
-        return "No cookies found. Run: lh auth login"
+    if lower.starts_with("you are not signed in") {
+        return lh.api.not_signed_in_message()
     }
     if lower.starts_with("no trustworthy local semester configuration") {
         return "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lh config course setup"
@@ -681,7 +681,7 @@ priv fn error_code(message: str) -> str {
     if message.starts_with("Invalid command arguments.") {
         return "usage"
     }
-    if message.starts_with("Session expired.") || message.starts_with("No cookies found.") {
+    if message.starts_with("Session expired.") || message.starts_with("You are not signed in.") {
         return "session_expired"
     }
     if message.starts_with("Permission denied (HTTP 403)") {

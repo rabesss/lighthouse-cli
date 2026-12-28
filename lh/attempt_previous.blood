@@ -276,7 +276,7 @@ pub fn run_previous(args: Vec<str>) -> u8 needs {
     if cursor.status != "submitted" && lh.attempt.timer_is_up(cursor.timer.clone()) {
         return lh.attempt.attempt_failure("validation", lh.attempt.TIME_UP_MESSAGE, parsed.json_output, .None)
     }
-    let api = match lh.attempt.open_readonly_api() {
+    let api = match lh.attempt.open_attempt_api() {
         .Ok(value) => value,
         .Err(message) => return lh.attempt.attempt_failure(
             lh.attempt.attempt_error_code(message.clone()),

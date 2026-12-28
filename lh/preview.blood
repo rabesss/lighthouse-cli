@@ -3222,12 +3222,18 @@ pub fn p_client_open() -> PClient needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
 } {
+    let signed_in = lh.api.renew_before_write()
     let empty = lh.store.CookieSet {
         a: "".clone(),
         b: "".clone(),
         secure: "".clone(),
         session: "".clone(),
+    }
+    if !signed_in {
+        return PClient { cookies: empty, has_cookies: false }
     }
     match lh.store.read_session(lh.transport.lighthouse_origin()) {
         .Ok(secret) => PClient {

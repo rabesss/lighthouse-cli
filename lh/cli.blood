@@ -1018,7 +1018,7 @@ priv fn resolve_credentials(
         return .Ok(CredentialPair { username: username, password: password })
     }
     if username.is_empty() {
-        match lh.sso.prompt_line("Username (email): ", json_output) {
+        match lh.sso.prompt_line("University email: ", json_output) {
             .Ok(value) => { username = value.trim().clone() },
             .Interrupted => return .Interrupted,
             .Eof => { username = "" },
@@ -1026,7 +1026,7 @@ priv fn resolve_credentials(
         }
     }
     if password.is_empty() {
-        match read_hidden("Password: ") {
+        match read_hidden("Password (hidden): ") {
             .Ok(value) => { password = value },
             .Interrupted => return .Interrupted,
             .Eof => { password = "" },
@@ -1076,22 +1076,84 @@ priv fn deferred_success(json_output: bool, message: str, recovery: str) -> u8 n
     0
 }
 
-priv fn print_command_guide() needs { std.sys.Stdio } {
-    emit_out("\nCommand guide:\n  Read only:      course, semester, content show, grade, announcement,\n                  calendar, assignment list, quiz\n  Local files:    download, sync\n  Account/setup:  auth status, config course\n  Remote change:  submit (uploads a file to Lighthouse)\n\nUse lh <command> --help for details.\n")
+const SECURITY_INFO_URL: str = "https://mysignins.microsoft.com/security-info"
+
+priv fn print_login_next_steps() needs { std.sys.Stdio } {
+    emit_out("\nTry:\n  lh course list\n  lh assignment list <course>\n  lh content download <course>\n  lh --help\n")
 }
 
-priv fn print_login_next_steps() needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
-    emit_out("\nTry next:\n  lh course list\n  lh semester list\n  lh assignment list <course>\n  lh download <course> --dry-run\n  lh --help\n")
-    match lh.sso.prompt_line("\nShow the full command guide? [Y/n]: ", true) {
-        .Ok(value) => {
-            let answer = std.text.lower(value.trim().clone())
-            if answer.is_empty() || answer == "y" || answer == "yes" {
-                print_command_guide()
+priv fn enter_new_password(username: str) -> HiddenRead needs {
+    std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Signals,
+} {
+    emit_err_line("Microsoft did not accept the saved password for $username. If you changed it, enter the new one.")
+    read_hidden("Password (hidden): ")
+}
+
+// After a sign-in by hand, offers to make it the last one. The password and the
+// authenticator secret are saved only here, and only after a yes.
+priv fn offer_automatic_sign_in(username: str, password: str) needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    lh.native.Native,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Tty,
+} {
+    if lh.renewal.unattended_configured() {
+        return
+    }
+    emit_out("\nLighthouse signs you out about every 5 days. lh can sign in again by itself, without asking for a code.\n")
+    emit_out("It keeps your password and an authenticator secret encrypted on this computer. Anyone who can use\nyour account on this computer could then sign in to your university Microsoft account.\n")
+    let answer = match lh.sso.prompt_line("Set that up now? It takes about 2 minutes. [y/N]: ", true) {
+        .Ok(value) => std.text.lower(value.trim().clone()),
+        _ => "",
+    }
+    if answer != "y" && answer != "yes" {
+        emit_out("Skipped. lh asks again the next time you sign in.\n")
+        return
+    }
+    emit_out("\n1. Open $SECURITY_INFO_URL\n2. Choose \"Add sign-in method\", then \"Microsoft Authenticator\".\n3. Choose \"Set up a different authentication app\", then Next.\n4. Scan the QR code with an authenticator app on your phone. It is your backup.\n5. Choose \"Can't scan image?\" and copy the secret key.\n\n")
+    let secret = ""
+    while secret.is_empty() {
+        let raw = match read_hidden("Paste the secret key (hidden), or press Enter to stop: ") {
+            .Ok(value) => value.trim().clone(),
+            _ => "",
+        }
+        if raw.is_empty() {
+            emit_out("Stopped. Automatic sign-in is off; you are still signed in.\n")
+            return
+        }
+        match lh.totp.parse_secret(raw) {
+            .Ok(value) => { secret = value.canonical },
+            .Failed(_) => emit_err_line("That is not a complete secret key. Copy it again from the Microsoft page."),
+        }
+    }
+    emit_out("\n6. Choose Next on the Microsoft page and enter the code your phone shows.\n")
+    match lh.sso.prompt_line("Press Enter when Microsoft says the app was added: ", true) {
+        .Ok(_) => (),
+        _ => {
+            emit_out("Stopped. Automatic sign-in is off; you are still signed in.\n")
+            return
+        },
+    }
+    if !(lh.renewal.store_authenticator(username.clone(), secret) is .Ok) {
+        emit_err_line("Error: ${lh.renewal.storage_error_message()}")
+        return
+    }
+    emit_out("Checking that it works. This can take 30 seconds...\n")
+    match lh.renewal.renew(false, username, password, true) {
+        .Ok(_) => emit_out("Done. lh signs in by itself from now on. To turn it off: lh auth totp remove\n"),
+        .Unavailable => emit_err_line("Error: ${lh.renewal.storage_error_message()}"),
+        .Failed(category) => {
+            if category == "code_rejected" || category == "method_unavailable" {
+                let _ = lh.renewal.remove_authenticator()
+                emit_err_line("Microsoft did not accept lh's code, so automatic sign-in is off. Check that the app was added, then run: lh auth login")
+            } else {
+                emit_err_line(lh.renewal.stored_login_failure_message(category))
             }
         },
-        .Eof => emit_err_line(""),
-        .Interrupted => emit_err_line(""),
-        .Failed => emit_err_line(""),
     }
 }
 
@@ -1107,8 +1169,10 @@ priv fn persist_session(
     std.sys.Stdio,
     std.sys.Fs,
     lh.native.Native,
+    std.sys.Clock,
     std.sys.Poll,
     std.sys.Signals,
+    std.sys.Tty,
 } {
     let lock = lh.store.acquire_sign_in_lock(120000)
     let fd = match lock {
@@ -1158,8 +1222,9 @@ priv fn persist_session(
         let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
         emit_out("${ok_envelope(data)}\n")
     } else {
-        emit_out("Login complete. Session saved and verified.\n")
+        emit_out("You are signed in to Lighthouse.\n")
         if show_next_steps {
+            offer_automatic_sign_in(username, password)
             print_login_next_steps()
         }
     }
@@ -1188,7 +1253,7 @@ priv fn emit_login_success(json_output: bool, show_next_steps: bool) -> u8 needs
         let data = std.json.encode(AuthSuccessData { cookies: lh.store.cookie_names() })
         emit_out("${ok_envelope(data)}\n")
     } else {
-        emit_out("Login complete. Session saved and verified.\n")
+        emit_out("You are signed in to Lighthouse.\n")
         if show_next_steps {
             print_login_next_steps()
         }
@@ -1219,6 +1284,13 @@ fn run_login(args: Vec<str>) -> u8 needs {
     }
     let interactive = lh.native.Native.isatty(0) != 0
     let human_progress = interactive && !parsed.json_output
+    if human_progress {
+        // Before asking for anything, make sure the answers can be kept safely.
+        match require_key_source(false, true) {
+            .Ok => (),
+            .Failed(code) => return code,
+        }
+    }
     let creds = match resolve_credentials(
         parsed.user_given,
         parsed.user_value.clone(),
@@ -1285,8 +1357,19 @@ fn run_login(args: Vec<str>) -> u8 needs {
                     false,
                     creds.username.clone(),
                     creds.password.clone(),
-                    parsed.save_credentials,
+                    parsed.save_credentials || human_progress,
                 )
+                if human_progress && outcome is .Failed(category) && category == "credentials_rejected" {
+                    match enter_new_password(creds.username.clone()) {
+                        .Ok(password) => {
+                            if !password.is_empty() {
+                                outcome = lh.renewal.renew(false, creds.username.clone(), password, true)
+                            }
+                        },
+                        .Interrupted => return auth_interrupted(false),
+                        _ => (),
+                    }
+                }
                 match outcome {
                     .Ok(_) => {
                         lh.store.clear_pending()
@@ -1316,12 +1399,7 @@ fn run_login(args: Vec<str>) -> u8 needs {
     }
     let defer = !interactive && !parsed.totp_given && !totp_stdin
     if human_progress && code is .None {
-        emit_out("Two-step sign-in: enter email and password first; then complete the verification method Microsoft selects.\n")
-        if method == "sms" {
-            emit_out("MFA preference: text message (--mfa-method sms).\n")
-        } else if method == "choose" {
-            emit_out("You will be asked to pick a verification method.\n")
-        }
+        emit_out("Signing in...\n")
     }
     let outcome = lh.sso.login(
         creds.username.clone(),
@@ -1355,6 +1433,7 @@ fn run_verify(args: Vec<str>) -> u8 needs {
     std.sys.Clock,
     std.sys.Poll,
     std.sys.Signals,
+    std.sys.Tty,
 } {
     if has_help_flag(args, 2) {
         emit_out(verify_help())
@@ -1810,7 +1889,7 @@ fn run_totp_remove(args: Vec<str>) -> u8 needs {
 
 priv fn read_error_code(message: str) -> str {
     let lowered = std.text.lower(message.clone())
-    if lowered.starts_with("session expired.") || lowered.starts_with("no cookies found.") {
+    if lowered.starts_with("session expired.") || lowered.starts_with("you are not signed in.") {
         return "session_expired"
     }
     if lowered.starts_with("permission denied (http 403)") {
@@ -3734,7 +3813,7 @@ fn run_status(args: Vec<str>) -> u8 needs {
         return status_failure(
             json_output,
             "session_expired",
-            "No cookies found. Run: lh auth login",
+            lh.api.not_signed_in_message(),
             details,
         )
     }
