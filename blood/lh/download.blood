@@ -499,13 +499,13 @@ priv fn user_error(raw: str) -> str {
         return "Command failed."
     }
     if lower.starts_with("session expired") {
-        return "Session expired. Run: lighthouse auth login"
+        return "Session expired. Run: lh auth login"
     }
     if lower.starts_with("no cookies found") {
-        return "No cookies found. Run: lighthouse auth login"
+        return "No cookies found. Run: lh auth login"
     }
     if lower.starts_with("no trustworthy local semester configuration") {
-        return "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lighthouse config courses"
+        return "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lh config course setup"
     }
     if lower.starts_with("output directory contains a symlinked path") {
         return "Output directory contains a symlinked path. Choose a real directory."
@@ -553,40 +553,40 @@ priv fn user_error(raw: str) -> str {
         return "File or resource not found."
     }
     if lower.starts_with("no course config found") {
-        return "No course config found. Run: lighthouse config courses"
+        return "No course config found. Run: lh config course setup"
     }
     if lower.starts_with("no semester matching") {
-        return "No matching semester. Run: lighthouse semesters"
+        return "No matching semester. Run: lh semester list"
     }
     if lower.starts_with("no semesters found") {
-        return "No semesters found. Run: lighthouse semesters"
+        return "No semesters found. Run: lh semester list"
     }
     if lower.starts_with("no courses to ") {
         return "No courses available for this operation."
     }
     if lower.starts_with("course not found in your enrollments") {
-        return "Course not found in your enrollments. Run: lighthouse courses"
+        return "Course not found in your enrollments. Run: lh course list"
     }
     if lower.starts_with("course ") && lower.contains(" not found") {
-        return "Course not found. Run: lighthouse courses"
+        return "Course not found. Run: lh course list"
     }
     if lower.starts_with("course not found") {
-        return "Course not found. Run: lighthouse courses"
+        return "Course not found. Run: lh course list"
     }
     if lower.starts_with("command failed. run: lh course list") {
-        return "Command failed. Run: lighthouse courses"
+        return "Command failed. Run: lh course list"
     }
     if lower.starts_with("ambiguous") {
         return "Ambiguous course match. Use a numeric OrgUnitId for an exact match."
     }
     if lower.starts_with("requested assignment folder was not found") {
-        return "Assignment folder not found. Run: lighthouse assignments"
+        return "Assignment folder not found. Run: lh assignment list"
     }
     if lower.starts_with("dropbox folder") && lower.contains("not found") {
-        return "Dropbox folder not found. Run: lighthouse assignments"
+        return "Dropbox folder not found. Run: lh assignment list"
     }
     if lower.starts_with("folder ") && lower.contains(" not found") {
-        return "Dropbox folder not found. Run: lighthouse assignments"
+        return "Dropbox folder not found. Run: lh assignment list"
     }
     if lower.starts_with("failed attachment") {
         return "Assignment attachment download failed."
@@ -656,23 +656,23 @@ priv fn user_error(raw: str) -> str {
     if lower.starts_with("course is not in your tracked courses") {
         return "Course is not in your tracked courses."
     }
-    if lower.contains("run: lighthouse config courses") {
-        return "Command failed. Run: lighthouse config courses"
+    if lower.contains("run: lh config course setup") {
+        return "Command failed. Run: lh config course setup"
     }
-    if lower.contains("run: lighthouse auth login") {
-        return "Command failed. Run: lighthouse auth login"
+    if lower.contains("run: lh auth login") {
+        return "Command failed. Run: lh auth login"
     }
-    if lower.contains("run: lighthouse auth verify") {
-        return "Command failed. Run: lighthouse auth verify"
+    if lower.contains("run: lh auth verify") {
+        return "Command failed. Run: lh auth verify"
     }
-    if lower.contains("run: lighthouse courses") {
-        return "Command failed. Run: lighthouse courses"
+    if lower.contains("run: lh course list") {
+        return "Command failed. Run: lh course list"
     }
-    if lower.contains("run: lighthouse semesters") {
-        return "Command failed. Run: lighthouse semesters"
+    if lower.contains("run: lh semester list") {
+        return "Command failed. Run: lh semester list"
     }
-    if lower.contains("run: lighthouse assignments") {
-        return "Command failed. Run: lighthouse assignments"
+    if lower.contains("run: lh assignment list") {
+        return "Command failed. Run: lh assignment list"
     }
     "Command failed."
 }
@@ -4883,7 +4883,7 @@ priv fn run_multi_scope(
     if trusted.len() == 0 {
         return scope_error(
             json_output,
-            "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lighthouse config courses",
+            "No trustworthy local semester configuration found. Use an explicit COURSE_ID or run: lh config course setup",
         )
     }
     let sem_value = match lh.api.get_value(mut api, lh.api.SEMESTERS_PATH) {

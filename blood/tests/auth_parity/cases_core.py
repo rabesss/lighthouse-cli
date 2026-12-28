@@ -715,7 +715,7 @@ def status_stale_human(tc: TargetCase) -> dict[str, Any]:
         raise AssertionError("stale human status did not report session valid")
     if not re.search(r"stored cookies are 5\.\d days old", result.stderr):
         raise AssertionError("stale human status did not warn with cookie age")
-    if "lighthouse auth login" not in result.stderr:
+    if "lh auth login" not in canonical_message(result.stderr):
         raise AssertionError("stale warning lacks login hint")
     return {"warning": True}
 

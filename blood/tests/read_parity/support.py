@@ -436,6 +436,7 @@ def canonical_message(message: str) -> str:
         ("lh config courses", "lh config course setup"),
         ("lh courses", "lh course list"),
         ("lh semesters", "lh semester list"),
+        ("lh assignments", "lh assignment list"),
     ):
         text = text.replace(old, new)
     return text

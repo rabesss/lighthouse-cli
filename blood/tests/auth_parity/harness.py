@@ -17,6 +17,7 @@ import fcntl
 import http.server
 import json
 import os
+import re
 import pty
 import shutil
 import socket
@@ -468,6 +469,11 @@ def fixed_status_scenario(status: int, *, headers: dict[str, str] | None = None)
 # CLI adapters
 # ---------------------------------------------------------------------------
 
+OLD_COMMAND_RE = re.compile(
+    r"\blighthouse (?:auth|config|courses|semesters|assignments)\b"
+)
+
+
 @dataclass
 class Result:
     target: str
@@ -477,6 +483,14 @@ class Result:
     duration: float
     requests: list[RecordedRequest]
     argv: list[str] = field(default_factory=list, repr=False)
+
+    def __post_init__(self) -> None:
+        # canonical_message() treats old and new command names as equal, so the
+        # native side must be checked separately for leftover old names.
+        if self.target == "native":
+            match = OLD_COMMAND_RE.search(self.stdout) or OLD_COMMAND_RE.search(self.stderr)
+            if match:
+                raise AssertionError(f"native output names the old command: {match.group(0)}")
 
     def __repr__(self) -> str:
         # Never include stdout/stderr by default: tests deal with secrets.

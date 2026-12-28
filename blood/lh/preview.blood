@@ -27,7 +27,7 @@ pub const PREVIEW_LISTING_INVALID: str = "The quiz attempt listing could not be 
 pub const PREVIEW_TOO_MANY_ATTEMPTS: str = "Too many attempts to reconcile safely."
 pub const PREVIEW_TOO_MANY_PAGES: str = "Too many attempt pages to reconcile safely."
 pub const PREVIEW_LISTING_FAILED: str = "Existing quiz attempts could not be listed, so nothing was started."
-pub const PREVIEW_ACCOUNT_FORBIDDEN: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lighthouse auth login. If that does not help, the account may not have API access."
+pub const PREVIEW_ACCOUNT_FORBIDDEN: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
 pub const PREVIEW_RECONCILE_SCOPE: str = "Preview reconciliation applies only to an unresolved start."
 pub const PREVIEW_CANDIDATES_EXIST: str = "Candidate attempts exist; bind one with --attempt-id instead."
 pub const PREVIEW_RECONCILE_CHOICE: str = "Choose either --attempt-id or --confirm-no-remote-attempt."
@@ -56,7 +56,7 @@ pub const PREVIEW_LISTING_PAGES: u64 = 50
 pub const PREVIEW_PAGE_TIMEOUT_MS: u64 = 30000
 pub const PREVIEW_NO_KEY_NATIVE: str = "No encryption key source is available. Set LH_SECRETS_PASSPHRASE or configure a system keyring backend."
 pub const PREVIEW_STORE_ERROR: str = "Local sign-in data could not be read or written."
-pub const PREVIEW_ACCOUNT_FORBIDDEN_FIXED: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lighthouse auth login. If that does not help, the account may not have API access."
+pub const PREVIEW_ACCOUNT_FORBIDDEN_FIXED: str = "Brightspace could not verify the signed-in account (HTTP 403). The session may have ended. Run: lh auth login. If that does not help, the account may not have API access."
 
 pub fn preview_group_help() -> str {
     "Usage: lh instructor preview [OPTIONS] COMMAND [ARGS]...\n\n  Experimental checkpointed instructor quiz previews.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  abandon    Forget the local active cursor; does not delete the remote...\n  answer     Save a current-page radio choice once and verify persisted...\n  next       Advance after all current answers are saved.\n  page       Read the current page; verify answer saves and completed...\n  reconcile  Resolve an uncertain start with read-only checks; never...\n  start      Create one preview and seal its cursor.\n  status     Read the local cursor status without contacting Brightspace.\n  submit     Submit a fully answered preview and verify its completion...\n"

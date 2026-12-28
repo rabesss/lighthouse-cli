@@ -1606,15 +1606,15 @@ priv fn handle_mfa(
             return .Failed(store_error_message())
         }
         if auth_id == "PhoneAppNotification" {
-            return .Deferred { message: "Authenticator approval requested.", recovery: "lighthouse auth verify ok" }
+            return .Deferred { message: "Authenticator approval requested.", recovery: "lh auth verify ok" }
         }
         if codeless {
-            return .Deferred { message: "Voice approval call started.", recovery: "lighthouse auth verify ok" }
+            return .Deferred { message: "Voice approval call started.", recovery: "lh auth verify ok" }
         }
         if auth_id == "PhoneAppOTP" {
-            return .Deferred { message: "Authenticator code required.", recovery: "lighthouse auth verify <current-app-code>" }
+            return .Deferred { message: "Authenticator code required.", recovery: "lh auth verify <current-app-code>" }
         }
-        return .Deferred { message: "Verification code sent.", recovery: "lighthouse auth verify <code>" }
+        return .Deferred { message: "Verification code sent.", recovery: "lh auth verify <code>" }
     }
     let code = if codeless {
         ""
@@ -1990,7 +1990,7 @@ pub fn login(
         if lh.store.pending_exists() {
             let raw_result = lh.store.read_pending(origin)
             if raw_result is .Ok(raw) {
-                let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lighthouse auth login --mfa-method sms.")
+                let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms.")
                 if cli_method_for_auth_id(doc.auth_method_id.clone()) == mfa_method {
                     let c = new_client(lh.transport.clone_config(cfg))
                     restore_cookies(mut c.jar, doc.cookies.clone())
@@ -2054,7 +2054,7 @@ priv fn complete_pending(mut c: Client, doc: PendingDoc, code: str) -> PendingOu
     std.sys.Env,
     std.sys.Fs,
 } {
-    let page_url = lh.url.parse_absolute(doc.page_url.clone()) ?? return .Failed("Pending MFA session is corrupted. Run: lighthouse auth login --mfa-method sms.")
+    let page_url = lh.url.parse_absolute(doc.page_url.clone()) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms.")
     let end_url = lh.url.parse_absolute(doc.end_url.clone()) ?? return .Failed(generic_error())
     let process_url = lh.url.parse_absolute(doc.process_url.clone()) ?? return .Failed(generic_error())
     let skip_end = !doc.end_auth_flow.is_empty() && !doc.end_auth_ctx.is_empty()
@@ -2123,12 +2123,12 @@ pub fn verify_pending(cfg: lh.transport.Config, code: str) -> VerifyOutcome need
     let raw_result = lh.store.read_pending(origin)
     let raw = match raw_result {
         .Ok(value) => value,
-        .Missing => return .Failed("No pending MFA session. Run: lighthouse auth login --mfa-method sms"),
+        .Missing => return .Failed("No pending MFA session. Run: lh auth login --mfa-method sms"),
         .Locked => return .Failed(no_key_message()),
-        .Corrupt => return .Failed("Pending MFA session is corrupted. Run: lighthouse auth login --mfa-method sms"),
+        .Corrupt => return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms"),
         .Unsafe => return .Failed(store_error_message()),
     }
-    let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lighthouse auth login --mfa-method sms")
+    let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms")
     let c = new_client(cfg)
     restore_cookies(mut c.jar, doc.cookies.clone())
     match complete_pending(mut c, doc, code) {

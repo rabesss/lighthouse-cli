@@ -1145,7 +1145,7 @@ priv fn persist_session(
     }
     if !valid {
         lh.store.release_sign_in_lock(fd)
-        return auth_failure(json_output, "auth_failed", "Login completed but session verification failed. Try: lighthouse auth login")
+        return auth_failure(json_output, "auth_failed", "Login completed but session verification failed. Try: lh auth login")
     }
     if save_credentials {
         let saved = lh.store.seal_credentials(username.clone(), password.clone(), origin)
@@ -1377,7 +1377,7 @@ fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return auth_failure(parsed.json_output, "validation", "2FA code cannot be empty.")
     }
     if !lh.store.pending_exists() {
-        return auth_failure(parsed.json_output, "auth_failed", "No pending MFA session. Run: lighthouse auth login --mfa-method sms")
+        return auth_failure(parsed.json_output, "auth_failed", "No pending MFA session. Run: lh auth login --mfa-method sms")
     }
     match require_key_source(parsed.json_output, true) {
         .Ok => (),
@@ -1435,7 +1435,7 @@ fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             if page == "no_mfa" {
                 emit_out("This account signed in without a second factor.\n")
             } else if methods.is_empty() {
-                emit_out("A second factor is required, but this tenant serves a legacy form page without a method list. Use: lighthouse auth login\n")
+                emit_out("A second factor is required, but this tenant serves a legacy form page without a method list. Use: lh auth login\n")
             } else {
                 emit_out("MFA methods registered on this account:\n")
                 for m in methods {
@@ -1492,7 +1492,7 @@ priv fn status_success_output(
                         let tenths = elapsed * 10 / 86400
                         let whole = tenths / 10
                         let frac = tenths % 10
-                        emit_err_line("Warning: stored cookies are ${whole}.${frac} days old. Consider running: lighthouse auth login")
+                        emit_err_line("Warning: stored cookies are ${whole}.${frac} days old. Consider running: lh auth login")
                     }
                 }
             }
@@ -1525,7 +1525,7 @@ priv fn run_status_renewal(
             status_failure(
                 json_output,
                 "session_expired",
-                "Session expired. Run: lighthouse auth login",
+                "Session expired. Run: lh auth login",
                 details,
             )
         },
@@ -1581,7 +1581,7 @@ priv fn run_status_renewal(
                 status_failure(
                     json_output,
                     "session_expired",
-                    "Session expired. Run: lighthouse auth login",
+                    "Session expired. Run: lh auth login",
                     details,
                 )
             }
@@ -3722,7 +3722,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return status_failure(
             json_output,
             "session_expired",
-            "No cookies found. Run: lighthouse auth login",
+            "No cookies found. Run: lh auth login",
             details,
         )
     }
@@ -3786,7 +3786,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 status_failure(
                     json_output,
                     "session_expired",
-                    "Session expired. Run: lighthouse auth login",
+                    "Session expired. Run: lh auth login",
                     details,
                 )
             }
