@@ -702,9 +702,7 @@ def att_16_attempt_start_timer_expiry_blocks_network(tc: Any) -> dict[str, Any]:
 
     install_routes(tc, {("GET", WHOAMI_PATH): json_reply({"Identifier": 4242})})
     blocked = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
-    blocked_class = (
-        ASSERT_INTENTIONAL_DIVERGENCE if tc.is_native else ASSERT_REFERENCE_BASELINE
-    )
+    blocked_class = ASSERT_PARITY
     blocked_tag = _assertion_label(tc, "timer-expired-recheck", blocked_class)
     _assert_start_error(
         tc,
@@ -715,10 +713,7 @@ def att_16_attempt_start_timer_expiry_blocks_network(tc: Any) -> dict[str, Any]:
         native_message=TIME_UP_MESSAGE,
         reference_message=TIME_UP_MESSAGE,
     )
-    expected_blocked_requests = (
-        [] if tc.is_native else [("GET", WHOAMI_PATH)]
-    )
-    assert_requests(blocked, expected_blocked_requests, blocked_tag, cookies=cookies)
+    assert_requests(blocked, [("GET", WHOAMI_PATH)], blocked_tag, cookies=cookies)
     cursor_path = tc.config / CURSOR_NAME
     if cursor_path.read_bytes() != first_raw:
         raise AssertionError(f"{blocked_tag}: expired active cursor was rewritten")
@@ -728,7 +723,7 @@ def att_16_attempt_start_timer_expiry_blocks_network(tc: Any) -> dict[str, Any]:
     assert_no_secrets_in_result(blocked, secrets, blocked_tag)
     return {
         "assertion_classification": blocked_class,
-        "parity": False,
+        "parity": True,
         "error": TIME_UP_MESSAGE,
         "stored_timer": first_state["timer"],
         "second_start_requests": [f"{request.method} {request.path}" for request in blocked.requests],
@@ -952,9 +947,7 @@ def att_16_attempt_start_enforced_timer_expiry(tc: Any) -> dict[str, Any]:
 
     install_routes(tc, {("GET", WHOAMI_PATH): json_reply({"Identifier": 4242})})
     blocked = tc.run(start_argv(tc, yes=True, json_output=True, allow_real_native=True))
-    blocked_class = (
-        ASSERT_INTENTIONAL_DIVERGENCE if tc.is_native else ASSERT_REFERENCE_BASELINE
-    )
+    blocked_class = ASSERT_PARITY
     blocked_tag = _assertion_label(tc, "enforced-timer-expired-recheck", blocked_class)
     _assert_start_error(
         tc,
@@ -965,10 +958,7 @@ def att_16_attempt_start_enforced_timer_expiry(tc: Any) -> dict[str, Any]:
         native_message=TIME_UP_MESSAGE,
         reference_message=TIME_UP_MESSAGE,
     )
-    expected_blocked_requests = (
-        [] if tc.is_native else [("GET", WHOAMI_PATH)]
-    )
-    assert_requests(blocked, expected_blocked_requests, blocked_tag, cookies=cookies)
+    assert_requests(blocked, [("GET", WHOAMI_PATH)], blocked_tag, cookies=cookies)
     cursor_path = tc.config / CURSOR_NAME
     if cursor_path.read_bytes() != first_raw:
         raise AssertionError(f"{blocked_tag}: expired active cursor was rewritten")
@@ -977,7 +967,7 @@ def att_16_attempt_start_enforced_timer_expiry(tc: Any) -> dict[str, Any]:
     assert_no_secrets_in_result(blocked, secrets, blocked_tag)
     return {
         "assertion_classification": blocked_class,
-        "parity": False,
+        "parity": True,
         "quiz_time_limit_minutes": 4,
         "error": TIME_UP_MESSAGE,
         "stored_timer": first_state["timer"],

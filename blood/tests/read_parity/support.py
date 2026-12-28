@@ -258,9 +258,8 @@ def config_argv(
 ) -> tuple[list[str], list[str]]:
     """Return (reference_argv, native_argv) for the config course commands."""
     if action == "setup":
-        if json_output:
-            raise ValueError("interactive setup has no --json invocation")
-        return ["config", "courses"], ["config", "course", "setup"]
+        # The Python CLI has no --json for the interactive setup.
+        return ["config", "courses"], ["config", "course", "setup"] + (["--json"] if json_output else [])
     if action == "list":
         if json_output:
             ref = ["config", "courses"] + (["--list"] if reference_list_flag else []) + ["--json"]

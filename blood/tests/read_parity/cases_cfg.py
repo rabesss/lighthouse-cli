@@ -163,7 +163,21 @@ def cfg_01_setup(tc: TargetCase) -> dict[str, Any]:
     if config_path(tc).read_bytes() != before:
         raise AssertionError("CFG-01 unmatched selection modified the config file")
 
-    return {"scenarios": 4}
+    # The Python CLI has no --json here. lh puts the dialogue on stderr and one
+    # JSON document on stdout.
+    if tc.is_native:
+        install_routes(tc, routes)
+        json_run = run_config(tc, "setup", json_output=True, stdin="1002\nSem X\n")
+        expect_exit(json_run, 0, "CFG-01 json")
+        if json.loads(json_run.stdout).get("ok") is not True:
+            raise AssertionError(f"CFG-01 json is not a success document: {json_run.stdout[:300]!r}")
+        if "Select courses to track" not in json_run.stderr:
+            raise AssertionError("CFG-01 json did not ask on stderr")
+        saved = json.loads(config_path(tc).read_text(encoding="utf-8"))
+        if "Sem X" not in json.dumps(saved):
+            raise AssertionError("CFG-01 json did not save the selection")
+
+    return {"scenarios": 5 if tc.is_native else 4}
 
 
 @case("CFG-06", "interactive display hardening and deterministic name selection", "CFG-06")

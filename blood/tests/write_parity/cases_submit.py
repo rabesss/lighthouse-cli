@@ -79,6 +79,10 @@ FILE_NOT_FOUND = "File not found."
 COULD_NOT_READ = "Could not read file."
 COMMAND_FAILED = "Command failed."
 NETWORK_ERROR = "Network error. Check your connection and try again."
+NO_REPLY = (
+    "Submission outcome is unknown because the connection ended before Lighthouse answered. "
+    "Verify the assignment status before trying again."
+)
 OUTCOME_UNKNOWN = (
     "Submission outcome is unknown because the API returned an unsupported result shape. "
     "Verify the assignment status before trying again."
@@ -2008,7 +2012,7 @@ def sub_05_post_statuses(tc: Any) -> dict[str, Any]:
 
 @case(
     "SUB-05-post-transport-drop-no-retry",
-    "dropped POST connection surfaces network error after exactly one POST attempt",
+    "a dropped POST is sent once; lh reports an unknown outcome where the Python CLI reports a network error",
     "SUB-05",
 )
 def sub_05_post_drop(tc: Any) -> dict[str, Any]:
@@ -2032,7 +2036,10 @@ def sub_05_post_drop(tc: Any) -> dict[str, Any]:
             native_opt_in=True,
             timeout=60.0,
         )
-    assert_failure_json(tc, result, label, NETWORK_ERROR, expected_code="network")
+    if tc.is_native:
+        assert_failure_json(tc, result, label, NO_REPLY, expected_code="unknown_outcome")
+    else:
+        assert_failure_json(tc, result, label, NETWORK_ERROR, expected_code="network")
     _assert_upload_requests(result, cookies, label)
     assert_no_markers(
         result, ["DROP_POST_BODY_SECRET", str(answer), "synthetic dropped"], label

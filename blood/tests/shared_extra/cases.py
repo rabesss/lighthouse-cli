@@ -170,7 +170,7 @@ def login_tty_empty_username_rejected(tc: Any) -> dict[str, Any]:
 
 @case(
     "AUTH04-login-tty-empty-password-rejected",
-    "blank TTY password fails with the exact empty-password error before any request",
+    "blank TTY password fails before any request, each CLI with its own message",
     "AUTH-04",
     "AUTH-11",
 )
@@ -178,7 +178,10 @@ def login_tty_empty_password_rejected(tc: Any) -> dict[str, Any]:
     return _run_empty_credential_case(
         tc,
         tag="S04EP",
-        expected_message="Password cannot be empty.",
+        # The Python CLI gives its general sign-in error here.
+        expected_message="Password cannot be empty."
+        if tc.is_native
+        else "Authentication failed. Check your credentials and try again.",
         blank_username=False,
     )
 

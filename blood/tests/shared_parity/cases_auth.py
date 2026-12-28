@@ -127,6 +127,23 @@ COMMAND_GUIDE = (
     "  Remote change:  submit (uploads a file to Lighthouse)\n"
     "\nUse lighthouse <command> --help for details.\n"
 )
+NATIVE_NEXT_STEPS = (
+    "\nTry next:\n"
+    "  lh course list\n"
+    "  lh semester list\n"
+    "  lh assignment list <course>\n"
+    "  lh download <course> --dry-run\n"
+    "  lh --help\n"
+)
+NATIVE_COMMAND_GUIDE = (
+    "\nCommand guide:\n"
+    "  Read only:      course, semester, content show, grade, announcement,\n"
+    "                  calendar, assignment list, quiz\n"
+    "  Local files:    download, sync\n"
+    "  Account/setup:  auth status, config course\n"
+    "  Remote change:  submit (uploads a file to Lighthouse)\n"
+    "\nUse lh <command> --help for details.\n"
+)
 SECRET_BANNER = (
     "Paste the authenticator secret key or otpauth:// URI (input is hidden).\n"
 )
@@ -471,7 +488,7 @@ def login_human_tty_guide_responses(tc: TargetCase) -> dict[str, Any]:
     expected_prefix = (
         "Username (email): Password accepted. Completing second factor...\n"
         "Login complete. Session saved and verified.\n"
-        + NEXT_STEPS
+        + (NATIVE_NEXT_STEPS if tc.is_native else NEXT_STEPS)
     )
     scenarios: list[tuple[str, bytes, bool]] = [
         ("S11Y", b"\n", True),
@@ -495,7 +512,9 @@ def login_human_tty_guide_responses(tc: TargetCase) -> dict[str, Any]:
         )
         label = f"AUTH-11 human TTY guide {tag}"
         expect_exit(result, 0, label)
-        expected_stdout = expected_prefix + (COMMAND_GUIDE if expect_guide else "")
+        expected_stdout = expected_prefix + (
+            "" if not expect_guide else NATIVE_COMMAND_GUIDE if tc.is_native else COMMAND_GUIDE
+        )
         _assert_exact_text(result.stdout, expected_stdout, f"{label} stdout")
         expected_stderr = (
             "Password: \n"
@@ -551,7 +570,7 @@ def login_human_tty_chooser_invalid_then_push(tc: TargetCase) -> dict[str, Any]:
         "You will be asked to pick a verification method.\n"
         "Password accepted. Completing second factor...\n"
         "Login complete. Session saved and verified.\n"
-        + NEXT_STEPS
+        + (NATIVE_NEXT_STEPS if tc.is_native else NEXT_STEPS)
     )
     _assert_exact_text(result.stdout, expected_stdout, f"{label} stdout")
     expected_stderr = (
@@ -609,7 +628,7 @@ def login_human_tty_chooser_default_sms(tc: TargetCase) -> dict[str, Any]:
         "You will be asked to pick a verification method.\n"
         "Password accepted. Completing second factor...\n"
         "Login complete. Session saved and verified.\n"
-        + NEXT_STEPS
+        + (NATIVE_NEXT_STEPS if tc.is_native else NEXT_STEPS)
     )
     _assert_exact_text(result.stdout, expected_stdout, f"{label} stdout")
     expected_stderr = (
@@ -704,7 +723,7 @@ def login_human_tty_explicit_totp_stays_auto(tc: TargetCase) -> dict[str, Any]:
     expected_stdout = (
         "Password accepted. Completing second factor...\n"
         "Login complete. Session saved and verified.\n"
-        + NEXT_STEPS
+        + (NATIVE_NEXT_STEPS if tc.is_native else NEXT_STEPS)
     )
     _assert_exact_text(result.stdout, expected_stdout, f"{label} stdout")
     expected_stderr = (

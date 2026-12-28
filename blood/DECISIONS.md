@@ -479,11 +479,7 @@ Rules:
   saved into the uncertain identity cursor before learner-page readback
   (`ATT-16-attempt-start-timer-preserved-across-failed-refresh` passes parity);
   the earlier timer-loss finding is closed.
-- Intentional divergences in the timed group, not parity failures to weaken:
-  native refuses a stored expired-timer start with zero requests while the
-  reference sends whoami first
-  (`ATT-16-attempt-start-timer-expiry-blocks-network` and
-  `ATT-16-attempt-start-enforced-timer-expiry`, both `parity:false`); native
+- Intentional divergence in the timed group, not a parity failure to weaken: native
   locally refuses six malformed timer-cursor variants with
   `validation`/`CHECKPOINT_INVALID_MESSAGE`, zero requests and preserved
   bytes/mode while reference replaces them with a fresh attempt 31
@@ -599,7 +595,7 @@ Rules:
     refuses protectively.
   - Native stricter safety refusals are intentional: corrupt/unreadable or
     malformed cursors preserve bytes with zero requests; locked/wrong-key and
-    unsafe symlink paths refuse; expired start sends zero requests; settings/
+    unsafe symlink paths refuse; expired start sends only whoami; settings/
     frame mismatch refuses with `TIMER_MESSAGE`.
   - Live tenant/Brightspace/Microsoft/browser/keyring behavior remains
     unvalidated by synthetic fixtures, as recorded under "Open items and
@@ -1287,8 +1283,8 @@ claimed as complete:
   bytes and modes in both cases. Do not edit the probe to force agreement.
 - **Reference baseline contrasts:** native refuses corrupt/malformed cursors
   instead of replacing them (reference starts/continues and replaces),
-  locked/wrong-key and unsafe cursor paths remain stricter-native divergences,
-  and zero-request expiry refusals differ from reference `whoami` behavior.
+  and locked/wrong-key and unsafe cursor paths remain stricter-native
+  divergences.
   These are intentional, labeled divergences, not parity gaps to weaken.
 
 Live timed starts are covered by the `ATT-16` cases.
@@ -1521,5 +1517,10 @@ ATT-19 (152 done / 2 blocked / 5 not started / 159).
   errors, so they no longer count as a rejected password.
 - `blood/tests/run_all.py` runs every case of every suite, several at a time.
   CI splits it over six runners and builds `lh` on Ubuntu 24.04.
+- An expired timer is checked after the account, as in the Python CLI: the
+  refusal is preceded by one `whoami`.
+- Known flaws of the Python CLI are now written into its side of the cases
+  (HTTP modules loaded for preview and attempt help, a general error for an
+  empty password), so every case passes on both sides.
 - The case for the old guarded fixture binary is gone: it tested a build that
   no longer exists.

@@ -180,6 +180,10 @@ priv fn outcome_unknown_message() -> str {
     "Submission outcome is unknown because the API returned an unsupported result shape. Verify the assignment status before trying again."
 }
 
+priv fn no_reply_message() -> str {
+    "Submission outcome is unknown because the connection ended before Lighthouse answered. Verify the assignment status before trying again."
+}
+
 priv fn course_not_found_message() -> str {
     "Course not found. Run: lh course list"
 }
@@ -1603,9 +1607,10 @@ priv fn post_submission(
     match response {
         .Err(err) => {
             match err {
-                .BodyTooLarge | .HeadersTooLarge | .SentNoReply => {
+                .BodyTooLarge | .HeadersTooLarge => {
                     return .Err(request_failure("unknown_outcome", outcome_unknown_message()))
                 },
+                .SentNoReply => return .Err(request_failure("unknown_outcome", no_reply_message())),
                 .FileRead => return .Err(request_failure("validation", "Could not read file.")),
                 _ => {
                     return .Err(request_failure("network", network_message()))

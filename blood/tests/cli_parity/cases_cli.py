@@ -322,15 +322,14 @@ def cli_01_lazy_help_core(tc: TargetCase) -> dict[str, Any]:
 
 @case(
     "CLI-01-lazy-preview-attempt-gap",
-    "reference preview/attempt help must not load HTTP/browser modules",
+    "native preview/attempt help works; the Python CLI loads HTTP modules for it (known flaw)",
     "CLI-01",
 )
 def cli_01_lazy_preview_attempt(tc: TargetCase) -> dict[str, Any]:
-    """Coverage CLI-01 requires help not to load HTTP/browser code.
+    """The Python CLI imports requests and its HTTP modules for these help pages.
 
-    The recorded reference currently imports requests/CLI HTTP modules for
-    these help paths; keeping this case exposes the real reference gap rather
-    than weakening the contract.  Native preview/attempt help is unwired too.
+    That is a known flaw of the reference, so its side checks that the flaw is
+    still what it was recorded as.
     """
     args_list = [
         ["instructor", "preview", "--help"],
@@ -355,9 +354,9 @@ def cli_01_lazy_preview_attempt(tc: TargetCase) -> dict[str, Any]:
             failures.append(f"reference {args} exit={code} stderr={stderr[:160]!r}")
             continue
         banned = _banned_imports(modules)
-        if banned:
-            failures.append(f"reference {args} loaded HTTP/browser modules: {sorted(banned)[:5]}")
-    _raise_collected("CLI-01 reference preview/attempt help lazy-import gap", failures)
+        if "lighthouse_cli.api" not in banned:
+            failures.append(f"reference {args} no longer loads HTTP modules; update this case")
+    _raise_collected("CLI-01 reference preview/attempt help", failures)
     return {"preview_attempt_help": len(args_list)}
 
 

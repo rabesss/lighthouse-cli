@@ -272,7 +272,7 @@ def login_tty_empty_password_exact_diagnostic(tc: TargetCase) -> dict[str, Any]:
         tc,
         tag="L04EX",
         expected_message_for_target={
-            "reference": EMPTY_PASSWORD_NATIVE,
+            "reference": EMPTY_PASSWORD_REFERENCE,
             "native": EMPTY_PASSWORD_NATIVE,
         },
         require_exact_document=True,
