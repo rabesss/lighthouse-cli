@@ -2306,6 +2306,7 @@ def dl_08_assignment_selector(tc: TargetCase) -> dict[str, Any]:
         missing,
         missing_doc,
         label="DL-08 missing folder",
+        canonicalize_errors=True,
         exit_code=1,
         cookies=cookies,
         secrets=secrets,
