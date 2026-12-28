@@ -181,6 +181,8 @@ test "login: the setup code matches an authenticator app" {
         lh.native.Native.Live,
         lh.test.Native.Scripted,
     } {
-        assert lh.totp.setup_code("JBSWY3DPEHPK3PXP") == "324550" // pragma: allowlist secret
+        let shown = lh.totp.setup_code("JBSWY3DPEHPK3PXP", -1) // pragma: allowlist secret
+        assert shown.0 == "324550" // pragma: allowlist secret
+        assert shown.1 == 56666666
     }
 }

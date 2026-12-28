@@ -1133,13 +1133,17 @@ priv fn offer_automatic_sign_in(username: str, password: str) needs {
     // The only place lh shows a code: the person is at the terminal and has to
     // type it into Microsoft's page to register the app.
     emit_out("\n5. Choose Next on the Microsoft page. It asks for a 6-digit code.\n")
+    let shown_step: i64 = -1
     loop {
-        emit_err_line("   Enter this code there: ${lh.totp.setup_code(secret.clone())}")
+        let shown = lh.totp.setup_code(secret.clone(), shown_step)
+        shown_step = shown.1
+        emit_err_line("   Enter this code there: ${shown.0}")
         match lh.sso.prompt_line("Press Enter when the app was added, or type n for a new code: ", true) {
             .Ok(value) => {
                 if std.text.lower(value.trim().clone()) != "n" {
                     break
                 }
+                emit_err_line("   Waiting for the next code, up to 30 seconds...")
             },
             _ => {
                 emit_out("Stopped. Automatic sign-in is off; you are still signed in.\n")
