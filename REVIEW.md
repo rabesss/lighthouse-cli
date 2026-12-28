@@ -32,6 +32,9 @@ Severity: **P0 / Critical** = block merge; **P1 / High** = must address;
   `LH_SECRETS_PASSPHRASE` or the OS keyring), never in plain text.
 - No credential files (`.env*`, `credentials*.env`) may be committed.
 
+- One exception: the guided setup in `lh auth login` shows the code Microsoft asks
+  for while the authenticator is registered, on stderr and only in a terminal.
+
 ## P0 — `--json` stdout contract
 
 - With `--json`, **stdout is exactly one JSON document**. Prompts, banners,

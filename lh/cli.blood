@@ -1114,7 +1114,7 @@ priv fn offer_automatic_sign_in(username: str, password: str) needs {
         emit_out("Skipped. lh asks again the next time you sign in.\n")
         return
     }
-    emit_out("\n1. Open $SECURITY_INFO_URL\n2. Choose \"Add sign-in method\", then \"Microsoft Authenticator\".\n3. Choose \"Set up a different authentication app\", then Next.\n4. Scan the QR code with an authenticator app on your phone. It is your backup.\n5. Choose \"Can't scan image?\" and copy the secret key.\n\n")
+    emit_out("\n1. Open $SECURITY_INFO_URL\n2. Choose \"Add sign-in method\", then \"Microsoft Authenticator\".\n3. Choose \"Set up a different authentication app\", then Next.\n4. When the QR code shows, choose \"Can't scan image?\" and copy the secret key.\n\n")
     let secret = ""
     while secret.is_empty() {
         let raw = match read_hidden("Paste the secret key (hidden), or press Enter to stop: ") {
@@ -1130,13 +1130,22 @@ priv fn offer_automatic_sign_in(username: str, password: str) needs {
             .Failed(_) => emit_err_line("That is not a complete secret key. Copy it again from the Microsoft page."),
         }
     }
-    emit_out("\n6. Choose Next on the Microsoft page and enter the code your phone shows.\n")
-    match lh.sso.prompt_line("Press Enter when Microsoft says the app was added: ", true) {
-        .Ok(_) => (),
-        _ => {
-            emit_out("Stopped. Automatic sign-in is off; you are still signed in.\n")
-            return
-        },
+    // The only place lh shows a code: the person is at the terminal and has to
+    // type it into Microsoft's page to register the app.
+    emit_out("\n5. Choose Next on the Microsoft page. It asks for a 6-digit code.\n")
+    loop {
+        emit_err_line("   Enter this code there: ${lh.totp.setup_code(secret.clone())}")
+        match lh.sso.prompt_line("Press Enter when the app was added, or type n for a new code: ", true) {
+            .Ok(value) => {
+                if std.text.lower(value.trim().clone()) != "n" {
+                    break
+                }
+            },
+            _ => {
+                emit_out("Stopped. Automatic sign-in is off; you are still signed in.\n")
+                return
+            },
+        }
     }
     if !(lh.renewal.store_authenticator(username.clone(), secret) is .Ok) {
         emit_err_line("Error: ${lh.renewal.storage_error_message()}")
@@ -1144,7 +1153,7 @@ priv fn offer_automatic_sign_in(username: str, password: str) needs {
     }
     emit_out("Checking that it works. This can take 30 seconds...\n")
     match lh.renewal.renew(false, username, password, true) {
-        .Ok(_) => emit_out("Done. lh signs in by itself from now on. To turn it off: lh auth totp remove\n"),
+        .Ok(_) => emit_out("Done. lh signs in by itself from now on. To turn it off: lh auth totp remove\nKeep your phone number on that Microsoft page: it is your way in without this computer.\n"),
         .Unavailable => emit_err_line("Error: ${lh.renewal.storage_error_message()}"),
         .Failed(category) => {
             if category == "code_rejected" || category == "method_unavailable" {

@@ -49,8 +49,10 @@ sign-in. It shows each step on the Microsoft page, takes the secret key at a
 hidden prompt, and then signs in once to prove it works. The password and the
 secret are saved only if you say yes.
 
-Scan the QR code with an authenticator app on your phone too. It is your
-backup, and it gives you the code Microsoft asks for; `lh` never shows a code.
+You do not need an authenticator app on your phone. Microsoft asks for one code
+while the app is being added, and `lh` shows it in the terminal. That is the only
+code `lh` ever shows. Keep another method, such as your phone number, on the
+account: it is your way in without this computer.
 
 For scripts, the same in separate commands:
 
@@ -65,9 +67,8 @@ lh auth login --json
 because process listings show arguments. The first sign-in after setup can wait
 up to 30 seconds: `lh` never reuses a time step.
 
-If the check fails with `code_rejected` while the phone app accepts the same
-secret, stop and report it. Do not retry in a loop. The account may have more
-than one authenticator-app method, and the CLI cannot choose between them.
+If the check fails with `code_rejected` although Microsoft added the app, stop and
+report it. Do not retry in a loop. The account may have more than one authenticator-app method, and the CLI cannot choose between them.
 
 ## Commands
 
@@ -136,8 +137,8 @@ Lighthouse. That means anyone with your OS keyring session, or with
 `LH_SECRETS_PASSPHRASE`. Use this only on a machine you control, and
 keep the passphrase out of shell history and shared files.
 
-The CLI never prints, logs or stores in plain text the secret, a generated
-code, the password, the cookies or the username. Each code is submitted once,
+The CLI never prints, logs or stores in plain text the secret, the password, the
+cookies or the username, nor any code except the one in the guided setup. Each code is submitted once,
 and time steps only move forward.
 
 ## Revoking

@@ -28,6 +28,8 @@ is Microsoft Entra SSO over direct HTTPS requests; no browser is needed.
 - **Secrets:** never print, log or put into an error a password, session cookie
   (`d2lSecureSessionVal`, `d2lSessionVal`, `d2lSameSiteCanaryA/B`), TOTP code or
   `SAMLResponse`. Secrets reach disk only through `lh/store.blood`.
+  The one code that may be shown is in the guided setup, where the user types it
+  into Microsoft's page to register the authenticator.
 - **`--json`:** stdout is exactly one JSON document,
   `{"ok":true,"data":...}` or `{"ok":false,"error":{...}}`. Prompts, progress and
   diagnostics go to stderr. Exit 0 on success, 1 on failure.

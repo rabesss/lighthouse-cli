@@ -174,3 +174,13 @@ test "login: other hosts never receive the password or the sign-in answer" {
         assert !saved_session()
     }
 }
+
+test "login: the setup code matches an authenticator app" {
+    provide {
+        std.sys.Clock.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        assert lh.totp.setup_code("JBSWY3DPEHPK3PXP") == "324550" // pragma: allowlist secret
+    }
+}
