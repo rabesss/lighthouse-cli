@@ -1,0 +1,281 @@
+namespace lh.test
+
+pub struct Record {
+    pub kind: str
+    pub method: str
+    pub url: str
+    pub headers: str
+    pub body: str
+    pub file_path: str
+    pub file_size: u64
+    pub prefix: str
+    pub tail: str
+}
+
+priv struct Reply {
+    status: u64
+    headers: str
+    body: str
+    rc: i32
+}
+
+priv struct State {
+    replies: Vec<Reply>
+    records: Vec<Record>
+    ws_reply: str
+    ws_ok: bool
+    ws_url: str
+    ws_request: str
+    ws_count: u64
+    key: Vec<u8>
+    keyring_broken: bool
+    tty: bool
+    unexpected: u64
+    counter: u64
+}
+
+pub service Script {
+    pub fn reply(status: u64, headers: str, body: str)
+    pub fn fail(rc: i32)
+    pub fn ws_reply(reply: str, ok: bool)
+    pub fn tty(on: bool)
+    pub fn break_keyring(on: bool)
+    pub fn request_count() -> u64
+    pub fn request(i: u64) -> Record
+    pub fn unexpected() -> u64
+    pub fn ws_count() -> u64
+    pub fn ws_url() -> str
+    pub fn ws_request() -> str
+    pub fn clear_requests()
+    pub fn clear_replies()
+}
+
+priv fn empty_record() -> Record {
+    Record { kind: "", method: "", url: "", headers: "", body: "", file_path: "", file_size: 0, prefix: "", tail: "" }
+}
+
+priv fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn write_response(reply: Reply, mut resp_headers: [u8], mut resp_body: [u8], mut meta: [u64]) -> i32 {
+    if reply.rc != 0 {
+        return reply.rc
+    }
+    let hlen = reply.headers.len()
+    let blen = reply.body.len()
+    if hlen > resp_headers.len() || blen > resp_body.len() {
+        return -3
+    }
+    let i: u64 = 0
+    while i < hlen {
+        resp_headers[i] = reply.headers.byte(i)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < blen {
+        resp_body[j] = reply.body.byte(j)
+        j += 1
+    }
+    meta[0] = reply.status
+    meta[1] = hlen
+    meta[2] = blen
+    0
+}
+
+pub layer Native.Scripted: lh.native.Native, Script needs { lh.native.Native } {
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new(State {
+        replies: Vec.new<Reply>(),
+        records: Vec.new<Record>(),
+        ws_reply: "",
+        ws_ok: false,
+        ws_url: "",
+        ws_request: "",
+        ws_count: 0,
+        key: Vec.new<u8>(),
+        keyring_broken: false,
+        tty: false,
+        unexpected: 0,
+        counter: 1,
+    })
+
+    pub fn umask(mode: u32) -> i32 { lh.native.Native.umask(mode) }
+    pub fn isatty(fd: i32) -> i32 { state.with() { s => if s.tty { 1 } else { 0 } } }
+    pub fn now_unix() -> i64 { 1700000000 }
+    pub fn random(mut out: [u8]) -> i32 {
+        let start = state.with() { mut s => {
+            let value = s.counter
+            s.counter += out.len()
+            value
+        } }
+        let i: u64 = 0
+        while i < out.len() {
+            out[i] = ((start + i * 17 + 3) % 251 + 1).to_u8()
+            i += 1
+        }
+        1
+    }
+    pub fn cleanse(mut buf: [u8]) -> i32 { lh.native.Native.cleanse(mut buf) }
+    pub fn pbkdf2(pass: [u8], salt: [u8], iterations: u64, mut out: [u8]) -> i32 { lh.native.Native.pbkdf2(pass, salt, iterations, mut out) }
+    pub fn aes_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8], mut out_len: [u64]) -> i32 { lh.native.Native.aes_gcm_seal(key, nonce, aad, plain, mut out, mut out_len) }
+    pub fn aes_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8], mut out_len: [u64]) -> i32 { lh.native.Native.aes_gcm_open(key, nonce, aad, sealed, mut out, mut out_len) }
+    pub fn hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) -> i32 { lh.native.Native.hmac_sha1(key, msg, mut out) }
+    pub fn sha256(data: [u8], mut out: [u8]) -> i32 { lh.native.Native.sha256(data, mut out) }
+    pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 { lh.native.Native.chmod_nofollow(path, mode) }
+    pub fn write_image_file(path: [u8], data: [u8]) -> i32 { lh.native.Native.write_image_file(path, data) }
+    pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 { lh.native.Native.file_lock(path, timeout_ms) }
+    pub fn file_unlock(fd: i32) -> i32 { lh.native.Native.file_unlock(fd) }
+    pub fn keyring_get(mut out: [u8], mut out_len: [u64]) -> i32 {
+        let broken = state.with() { s => s.keyring_broken }
+        if broken { return -1 }
+        let key: Option<Vec<u8>> = state.with() { s => {
+            if s.key.len() == 0 { .None } else { .Some(s.key.clone()) }
+        } }
+        let data = match key {
+            .None => return 0,
+            .Some(value) => value,
+        }
+        if data.len() > out.len() { return -1 }
+        let i: u64 = 0
+        while i < data.len() {
+            out[i] = data[i]
+            i += 1
+        }
+        out_len[0] = data.len()
+        1
+    }
+    pub fn keyring_set(value: [u8]) -> i32 {
+        if value.len() == 0 || value.len() > 4096 { return 0 }
+        let broken = state.with() { s => s.keyring_broken }
+        if broken { return 0 }
+        state.with() { mut s => {
+            let stored = Vec.with_capacity(value.len())
+            stored.push_bytes(value)
+            s.key = stored
+        } }
+        1
+    }
+    pub fn http_request(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_ms: u64, max_body: u64, mut resp_headers: [u8], mut resp_body: [u8], mut meta: [u64]) -> i32 {
+        let record = Record { kind: "http", method: text_of(method), url: text_of(url), headers: text_of(headers), body: text_of(body), file_path: "", file_size: 0, prefix: "", tail: "" }
+        let picked = state.with() { mut s => {
+            s.records.push(record)
+            let found = s.replies.try_remove(0)
+            if found is .None { s.unexpected += 1 }
+            found
+        } }
+        let reply = match picked {
+            .None => return -2,
+            .Some(value) => value,
+        }
+        write_response(reply, mut resp_headers, mut resp_body, mut meta)
+    }
+    pub fn http_take_body(mut out: [u8]) -> i32 { -1 }
+    pub fn http_request_file(method: [u8], url: [u8], headers: [u8], prefix: [u8], file_path: [u8], file_size: u64, tail: [u8], timeout_ms: u64, max_body: u64, mut resp_headers: [u8], mut resp_body: [u8], mut meta: [u64]) -> i32 {
+        let record = Record { kind: "upload", method: text_of(method), url: text_of(url), headers: text_of(headers), body: "", file_path: text_of(file_path), file_size: file_size, prefix: text_of(prefix), tail: text_of(tail) }
+        let picked = state.with() { mut s => {
+            s.records.push(record)
+            let found = s.replies.try_remove(0)
+            if found is .None { s.unexpected += 1 }
+            found
+        } }
+        let reply = match picked {
+            .None => return -2,
+            .Some(value) => value,
+        }
+        write_response(reply, mut resp_headers, mut resp_body, mut meta)
+    }
+    pub fn ws_exchange(url: [u8], request: [u8], mut reply: [u8], timeout_ms: u64) -> u64 {
+        let url_text = text_of(url)
+        let request_text = text_of(request)
+        let record = Record { kind: "ws", method: "", url: url_text.clone(), headers: "", body: request_text.clone(), file_path: "", file_size: 0, prefix: "", tail: "" }
+        let picked: Option<str> = state.with() { mut s => {
+            s.ws_url = url_text.clone()
+            s.ws_request = request_text.clone()
+            s.ws_count += 1
+            s.records.push(record)
+            if s.ws_ok { .Some(s.ws_reply.clone()) } else { .None }
+        } }
+        let text = match picked {
+            .None => return 0,
+            .Some(value) => value,
+        }
+        if text.len() > reply.len() { return 0 }
+        let i: u64 = 0
+        while i < text.len() {
+            reply[i] = text.byte(i)
+            i += 1
+        }
+        text.len()
+    }
+    pub fn reply(status: u64, headers: str, body: str) {
+        state.with() { mut s => {
+            s.replies.push(Reply { status: status, headers: headers.clone(), body: body.clone(), rc: 0 })
+        } }
+    }
+    pub fn fail(rc: i32) {
+        state.with() { mut s => {
+            s.replies.push(Reply { status: 0, headers: "", body: "", rc: rc })
+        } }
+    }
+    pub fn ws_reply(reply: str, ok: bool) {
+        state.with() { mut s => {
+            s.ws_reply = reply.clone()
+            s.ws_ok = ok
+        } }
+    }
+    pub fn tty(on: bool) { state.with() { mut s => s.tty = on } }
+    pub fn break_keyring(on: bool) { state.with() { mut s => s.keyring_broken = on } }
+    pub fn request_count() -> u64 { state.with() { s => s.records.len() } }
+    pub fn request(i: u64) -> Record { state.with() { s => s.records.get_cloned(i) ?? empty_record() } }
+    pub fn unexpected() -> u64 { state.with() { s => s.unexpected } }
+    pub fn ws_count() -> u64 { state.with() { s => s.ws_count } }
+    pub fn ws_url() -> str { state.with() { s => s.ws_url.clone() } }
+    pub fn ws_request() -> str { state.with() { s => s.ws_request.clone() } }
+    pub fn clear_requests() {
+        state.with() { mut s => {
+            s.records.clear()
+            s.unexpected = 0
+        } }
+    }
+    pub fn clear_replies() { state.with() { mut s => s.replies.clear() } }
+}
+
+pub fn fake_cookies() -> lh.store.CookieSet {
+    lh.store.CookieSet { a: "SYNTH-A".clone(), b: "SYNTH-B".clone(), secure: "SYNTH-SECURE".clone(), session: "SYNTH-SESSION".clone() }
+}
+
+pub fn args(line: str) -> Vec<str> {
+    std.text.split_whitespace(line.clone())
+}
+
+pub fn leaks_cookie(text: str) -> bool {
+    text.contains("SYNTH-A") || text.contains("SYNTH-B") ||
+        text.contains("SYNTH-SECURE") || text.contains("SYNTH-SESSION")
+}
+
+pub fn seed_session() -> bool needs { std.sys.Env, std.sys.Fs, lh.native.Native } {
+    lh.store.seal_session(fake_cookies(), lh.transport.lighthouse_origin()) is .Ok
+}
+
+pub fn begin(dir: str) needs {
+    std.sys.Env,
+    std.sys.Env.TestControl,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    lh.test.Script,
+} {
+    std.sys.Env.Test.set("LH_CONFIG_DIR", dir.clone())
+    std.sys.Env.Test.set("HOME", dir.clone())
+    std.sys.Env.Test.unset("LH_SECRETS_PASSPHRASE")
+    std.sys.Env.Test.unset("LH_CDP_PORT")
+    std.sys.Env.Test.unset("LH_USERNAME")
+    std.sys.Env.Test.unset("LH_PASSWORD")
+    std.sys.Stdio.Capture.set_tty(false)
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    lh.test.Script.clear_requests()
+    lh.test.Script.clear_replies()
+    lh.test.Script.tty(false)
+    lh.test.Script.break_keyring(false)
+    lh.test.Script.ws_reply("", false)
+}

@@ -361,7 +361,7 @@ priv fn emit_result(
     }
 }
 
-pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run_answer(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -512,7 +512,7 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         )
     }
-    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.attempt.open_readonly_api() {
         .Ok(value) => value,
         .Err(message) => return lh.attempt.attempt_failure(
             "session_expired",
@@ -521,7 +521,7 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let actor = match lh.attempt.page_whoami(cfg.clone(), api.clone()) {
+    let actor = match lh.attempt.page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => return lh.attempt.attempt_failure(
             code,
@@ -589,7 +589,6 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let fetched = if parsed.advance {
         match lh.attempt.fetch_write_page_without_protection(
-            lh.transport.clone_config(cfg.clone()),
             api.clone(),
             parsed.course_id,
             parsed.quiz_id,
@@ -605,7 +604,6 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
     } else {
         match lh.attempt.fetch_write_page(
-            lh.transport.clone_config(cfg.clone()),
             api.clone(),
             parsed.course_id,
             parsed.quiz_id,
@@ -860,7 +858,6 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         let autosave_path = "/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?d2l_body_type=3&ou=${parsed.course_id}&fromQB=0"
         let reply = match lh.attempt.post_page_reply(
-            lh.transport.clone_config(cfg.clone()),
             api.clone(),
             autosave_path,
             fields,
@@ -902,7 +899,6 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         sent.push(qid)
         let body = match lh.attempt.readback_body_for_view(
-            lh.transport.clone_config(cfg.clone()),
             api.clone(),
             parsed.course_id,
             parsed.quiz_id,
@@ -982,7 +978,6 @@ pub fn run_answer(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     let target_page = match lh.attempt_next.execute_page_change(
-        lh.transport.clone_config(cfg.clone()),
         api,
         parsed.course_id,
         parsed.quiz_id,

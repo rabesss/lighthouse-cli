@@ -963,12 +963,10 @@ priv fn check_saved_comment(feedback: std.json.Value, text: str) -> DraftCheck {
 }
 
 priv fn readback_json(
-    cfg: lh.transport.Config,
     cookie: str,
     path: str,
 ) -> Option<std.json.Value> needs { lh.native.Native } {
     let response = lh.transport.http_get(
-        lh.transport.clone_config(cfg),
         lh.transport.lighthouse_origin(),
         path.clone(),
         cookie.clone(),
@@ -987,7 +985,6 @@ priv fn readback_json(
 }
 
 priv fn verify_saved(
-    cfg: lh.transport.Config,
     cookie: str,
     course_id: u64,
     folder_id: u64,
@@ -996,7 +993,6 @@ priv fn verify_saved(
 ) -> DraftCheck needs { lh.native.Native } {
     let folder_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
     let feedback_value = match readback_json(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         "${folder_path}/feedback/user/${user_id}",
     ) {
@@ -1009,7 +1005,6 @@ priv fn verify_saved(
         .Unverified => return .Unverified,
     }
     let submissions_value = match readback_json(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         "${folder_path}/submissions/user/${user_id}",
     ) {
@@ -1078,7 +1073,6 @@ priv fn verify_saved(
 }
 
 priv fn send_post_once(
-    cfg: lh.transport.Config,
     cookie: str,
     csrf_token: str,
     course_id: u64,
@@ -1093,7 +1087,6 @@ priv fn send_post_once(
     let body = std.bytes.of_str(body_text)
     let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "POST",
         origin,
         path,
@@ -1140,7 +1133,6 @@ priv fn guard_interrupted(guard: Option<std.sys.SignalWatcher>) -> bool needs { 
 }
 
 priv fn save_steps(
-    cfg: lh.transport.Config,
     cookie: str,
     csrf_token: str,
     course_id: u64,
@@ -1153,7 +1145,6 @@ priv fn save_steps(
         return .Unknown(UNVERIFIED_MESSAGE.clone())
     }
     let sent = send_post_once(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         csrf_token,
         course_id,
@@ -1166,7 +1157,6 @@ priv fn save_steps(
     }
     let result = match sent {
         .Sent => match verify_saved(
-            lh.transport.clone_config(cfg),
             cookie,
             course_id,
             folder_id,
@@ -1187,7 +1177,6 @@ priv fn save_steps(
 }
 
 priv fn save_feedback(
-    cfg: lh.transport.Config,
     cookie: str,
     csrf_token: str,
     course_id: u64,
@@ -1197,7 +1186,6 @@ priv fn save_feedback(
 ) -> SaveResult needs { lh.native.Native, std.sys.Signals } {
     let guard = interrupt_guard()
     let result = save_steps(
-        lh.transport.clone_config(cfg),
         cookie,
         csrf_token,
         course_id,
@@ -1214,12 +1202,10 @@ priv fn save_feedback(
 }
 
 priv fn preflight_read(
-    cfg: lh.transport.Config,
     cookie: str,
     path: str,
 ) -> PreflightRead needs { lh.native.Native } {
     let response = lh.transport.http_get(
-        lh.transport.clone_config(cfg.clone()),
         lh.transport.lighthouse_origin(),
         path.clone(),
         cookie.clone(),
@@ -1479,7 +1465,6 @@ priv fn interrupt_guard() -> Option<std.sys.SignalWatcher> needs { std.sys.Signa
 }
 
 priv fn prepare_target(
-    cfg: lh.transport.Config,
     cookie: str,
     course_id: u64,
     folder_id: u64,
@@ -1493,7 +1478,6 @@ priv fn prepare_target(
     let csrf_token = ""
     if !dry_run {
         match lh.assess.bootstrap_csrf(
-            lh.transport.clone_config(cfg.clone()),
             cookie.clone(),
         ) {
             .Ok(token) => csrf_token = token.clone(),
@@ -1507,7 +1491,6 @@ priv fn prepare_target(
         }
     }
     let outcome = preflight(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         course_id,
         folder_id,
@@ -1528,7 +1511,6 @@ priv fn prepare_target(
 }
 
 priv fn preflight(
-    cfg: lh.transport.Config,
     cookie: str,
     course_id: u64,
     folder_id: u64,
@@ -1537,7 +1519,6 @@ priv fn preflight(
 ) -> PreflightResult needs { lh.native.Native } {
     let folder_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
     let folder = match preflight_read(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         folder_path.clone(),
     ) {
@@ -1553,7 +1534,6 @@ priv fn preflight(
         }
     }
     let submissions = match preflight_read(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         "${folder_path}/submissions/user/${user_id}",
     ) {
@@ -1676,7 +1656,7 @@ priv fn load_session_for_feedback(dry_run: bool) -> SessionLoad needs {
     }
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Env,
@@ -1718,7 +1698,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let cookie = lh.store.cookie_header(cookies)
     let prepared = match prepare_target(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         parsed.course_id,
         parsed.folder_id,
@@ -1768,7 +1747,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
         let first_fingerprint = target.fingerprint.clone()
         let next = match preflight(
-            lh.transport.clone_config(cfg.clone()),
             cookie.clone(),
             parsed.course_id,
             parsed.folder_id,
@@ -1793,7 +1771,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let characters = std.text.char_count(text.clone())
     match save_feedback(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         csrf_token.clone(),
         parsed.course_id,

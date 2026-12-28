@@ -5429,7 +5429,7 @@ priv fn run_success_json(
     ok_envelope(std.json.encode(data.finish()))
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -5486,7 +5486,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             is_sync,
         )
     }
-    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return run_error(opts.json_output, msg),
     }

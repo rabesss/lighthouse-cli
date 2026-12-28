@@ -152,7 +152,6 @@ pub fn wrap(course: u64, data: std.json.Value) -> std.json.Value {
 }
 
 pub fn fetch_single(
-    cfg: lh.transport.Config,
     path: str,
 ) -> RoleResult needs {
     lh.native.Native,
@@ -161,7 +160,7 @@ pub fn fetch_single(
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
@@ -176,7 +175,6 @@ pub fn fetch_single(
 }
 
 pub fn fetch_paged(
-    cfg: lh.transport.Config,
     path: str,
 ) -> RoleResult needs {
     lh.native.Native,
@@ -185,7 +183,7 @@ pub fn fetch_paged(
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
@@ -235,7 +233,6 @@ fn closed_at_utc(folder: std.json.Value) -> Option<str> needs { lh.native.Native
 }
 
 fn closed_folder_message(
-    cfg: lh.transport.Config,
     course: u64,
     folder_id: u64,
 ) -> Option<str> needs {
@@ -245,7 +242,7 @@ fn closed_folder_message(
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(_) => return .None,
     }
@@ -259,7 +256,6 @@ fn closed_folder_message(
 }
 
 pub fn fetch_assignment_history(
-    cfg: lh.transport.Config,
     course: u64,
     folder_id: u64,
 ) -> RoleResult needs {
@@ -270,7 +266,7 @@ pub fn fetch_assignment_history(
     std.sys.Stdio,
 } {
     let path = "${API_LE_PATH}/${course}/dropbox/folders/${folder_id}/submissions/mysubmissions/"
-    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
@@ -278,7 +274,7 @@ pub fn fetch_assignment_history(
         .Ok(v) => v,
         .Err(msg) => {
             if msg == lh.api.permission_message() {
-                let closed = closed_folder_message(lh.transport.clone_config(cfg), course, folder_id)
+                let closed = closed_folder_message(course, folder_id)
                 if closed is .Some(closed_message) {
                     return .Err(closed_message)
                 }

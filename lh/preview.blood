@@ -1675,7 +1675,7 @@ priv fn load_for_guarded(p: PreviewArgs) -> u8 needs {
     return preview_fail(p.json_output, "refused", PREVIEW_GENERIC_ERROR.clone())
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -1733,9 +1733,9 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return run_abandon(parsed)
     }
     if parsed.operation == "reconcile" {
-        return p_reconcile_workflow(parsed, cfg)
+        return p_reconcile_workflow(parsed)
     }
-    return p_run_operation(parsed, cfg)
+    return p_run_operation(parsed)
 }
 
 
@@ -3214,12 +3214,11 @@ pub enum POutcome {
 }
 
 pub struct PClient {
-    pub cfg: lh.transport.Config
     pub cookies: lh.store.CookieSet
     pub has_cookies: bool
 }
 
-pub fn p_client_open(cfg: lh.transport.Config) -> PClient needs {
+pub fn p_client_open() -> PClient needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -3232,12 +3231,10 @@ pub fn p_client_open(cfg: lh.transport.Config) -> PClient needs {
     }
     match lh.store.read_session(lh.transport.lighthouse_origin()) {
         .Ok(secret) => PClient {
-            cfg: lh.transport.clone_config(cfg),
             cookies: secret.cookies,
             has_cookies: true,
         },
         _ => PClient {
-            cfg: lh.transport.clone_config(cfg),
             cookies: empty,
             has_cookies: false,
         },
@@ -3331,7 +3328,6 @@ pub fn p_http_send(
     let cookie = lh.store.cookie_header(client.cookies.clone())
     let cap = if max_body < 16777216 { max_body } else { 16777216 }
     let response = lh.transport.http_send(
-        lh.transport.clone_config(client.cfg),
         method,
         origin,
         path,
@@ -5722,7 +5718,7 @@ priv fn p_restore_or_abandon(
     save_preview_cursor(course_id, quiz_id, abandoned)
 }
 
-pub fn p_reconcile_workflow(p: PreviewArgs, cfg: lh.transport.Config) -> u8 needs {
+pub fn p_reconcile_workflow(p: PreviewArgs) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -5749,7 +5745,7 @@ pub fn p_reconcile_workflow(p: PreviewArgs, cfg: lh.transport.Config) -> u8 need
     if !is_unresolved_start(state.clone()) {
         return preview_fail(p.json_output, "refused", PREVIEW_RECONCILE_SCOPE.clone())
     }
-    let client = p_client_open(lh.transport.clone_config(cfg.clone()))
+    let client = p_client_open()
     let actor = match p_actor(client.clone()) {
         .Ok(value) => value,
         .Err(err) => return p_valid_err_outcome(p.json_output, err),
@@ -5845,7 +5841,7 @@ pub fn p_reconcile_workflow(p: PreviewArgs, cfg: lh.transport.Config) -> u8 need
     }
 }
 
-pub fn p_run_operation(p: PreviewArgs, cfg: lh.transport.Config) -> u8 needs {
+pub fn p_run_operation(p: PreviewArgs) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -5892,7 +5888,7 @@ pub fn p_run_operation(p: PreviewArgs, cfg: lh.transport.Config) -> u8 needs {
             return preview_fail(p.json_output, "refused", PREVIEW_UNCERTAIN_WRITE.clone())
         }
     }
-    let client = p_client_open(lh.transport.clone_config(cfg.clone()))
+    let client = p_client_open()
     let actor = match p_actor(client.clone()) {
         .Ok(value) => value,
         .Err(err) => return p_valid_err_outcome(p.json_output, err),

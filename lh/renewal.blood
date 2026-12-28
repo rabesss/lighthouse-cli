@@ -523,13 +523,12 @@ priv fn login_redirect(location: str) -> bool {
     false
 }
 
-priv fn probe_candidate(cfg: lh.transport.Config, cookies: lh.store.CookieSet) -> CookieProbe needs {
+priv fn probe_candidate(cookies: lh.store.CookieSet) -> CookieProbe needs {
     lh.native.Native,
 } {
     let origin = lh.transport.lighthouse_origin()
     let cookie = lh.store.cookie_header(cookies)
     let response = lh.transport.http_get(
-        lh.transport.clone_config(cfg),
         origin,
         "/d2l/api/lp/1.47/users/whoami",
         cookie,
@@ -568,7 +567,6 @@ priv fn probe_candidate(cfg: lh.transport.Config, cookies: lh.store.CookieSet) -
 }
 
 pub fn renew(
-    cfg: lh.transport.Config,
     automatic: bool,
     explicit_username: str,
     explicit_password: str,
@@ -581,7 +579,6 @@ pub fn renew(
     std.sys.Stdio,
 } {
     renew_internal(
-        cfg,
         automatic,
         explicit_username,
         explicit_password,
@@ -593,7 +590,6 @@ pub fn renew(
 
 pub fn renew_observed(
     observed_cookies: lh.store.CookieSet,
-    cfg: lh.transport.Config,
 ) -> RenewalOutcome needs {
     lh.native.Native,
     std.sys.Env,
@@ -602,7 +598,6 @@ pub fn renew_observed(
     std.sys.Stdio,
 } {
     renew_internal(
-        cfg,
         true,
         "",
         "",
@@ -613,7 +608,6 @@ pub fn renew_observed(
 }
 
 priv fn renew_internal(
-    cfg: lh.transport.Config,
     automatic: bool,
     explicit_username: str,
     explicit_password: str,
@@ -677,7 +671,7 @@ priv fn renew_internal(
             if current_read is .Ok(stored_session) {
                 let current = stored_session.cookies.clone()
                 if !same_cookie_set(current.clone(), seen.clone()) {
-                    match probe_candidate(lh.transport.clone_config(cfg.clone()), current.clone()) {
+                    match probe_candidate(current.clone()) {
                         .Valid => {
                             lh.store.release_sign_in_lock(fd)
                             return .Ok(current)
@@ -769,7 +763,6 @@ priv fn renew_internal(
         std.sys.Stdio.eprintln(RENEWAL_NOTICE)
     }
     let login_outcome = lh.sso.login_stored(
-        lh.transport.clone_config(cfg.clone()),
         username.clone(),
         password.clone(),
         secret,
@@ -809,7 +802,6 @@ priv fn renew_internal(
             }
             let cookie = lh.store.cookie_header(cookies.clone())
             let probe = lh.transport.http_get(
-                lh.transport.clone_config(cfg),
                 origin,
                 "/d2l/api/lp/1.47/users/whoami",
                 cookie,

@@ -1242,7 +1242,6 @@ priv fn valid_quiz_settings(quiz: std.json.Value) -> bool {
 }
 
 priv fn fetch_summary(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -1252,7 +1251,6 @@ priv fn fetch_summary(
     let headers = "Upgrade-Insecure-Requests: 1\r\nCache-Control: max-age=0\r\n"
     let empty = Vec.new<u8>()
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "GET",
         lh.transport.lighthouse_origin(),
         path,
@@ -3881,7 +3879,6 @@ priv enum PageFetch {
 }
 
 priv fn fetch_page(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
     headers: str,
@@ -3890,7 +3887,6 @@ priv fn fetch_page(
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let empty = Vec.new<u8>()
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "GET",
         lh.transport.lighthouse_origin(),
         path,
@@ -5110,12 +5106,11 @@ pub fn timer_output_value(timer: Option<LearnerTimer>) -> std.json.Value needs {
 }
 
 priv fn follow_pre_ok(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
     headers: str,
 ) -> Option<Vec<u8>> needs { lh.native.Native, std.sys.Clock } {
-    match fetch_page(cfg, api, path, headers) {
+    match fetch_page(api, path, headers) {
         .Ok(value) => .Some(value.body),
         _ => .None,
     }
@@ -5302,7 +5297,7 @@ pub enum PageWhoResult {
     Failure(str, str)
 }
 
-pub fn open_readonly_api(cfg: lh.transport.Config) -> lh.api.OpenResult needs {
+pub fn open_readonly_api() -> lh.api.OpenResult needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -5310,19 +5305,17 @@ pub fn open_readonly_api(cfg: lh.transport.Config) -> lh.api.OpenResult needs {
     let origin = lh.transport.lighthouse_origin()
     match lh.store.read_session(origin) {
         .Ok(secret) => .Ok(lh.api.Api {
-            cfg: lh.transport.clone_config(cfg),
             cookies: secret.cookies,
         }),
         _ => .Err(SESSION_EXPIRED_MESSAGE.clone()),
     }
 }
 
-pub fn page_whoami(cfg: lh.transport.Config, api: lh.api.Api) -> PageWhoResult needs {
+pub fn page_whoami(api: lh.api.Api) -> PageWhoResult needs {
     lh.native.Native,
 } {
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let response = lh.transport.http_get(
-        lh.transport.clone_config(cfg),
         lh.transport.lighthouse_origin(),
         WHOAMI_PATH.clone(),
         cookie,
@@ -5396,7 +5389,6 @@ pub enum PageDetailFetch {
 }
 
 pub fn fetch_page_detail(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
     headers: str,
@@ -5404,7 +5396,6 @@ pub fn fetch_page_detail(
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let empty = Vec.new<u8>()
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "GET",
         lh.transport.lighthouse_origin(),
         path,
@@ -5481,7 +5472,6 @@ pub enum ImagesContextResult {
 }
 
 pub fn read_images_context(
-    cfg: lh.transport.Config,
     course_id: u64,
     quiz_id: u64,
 ) -> ImagesContextResult needs {
@@ -5500,12 +5490,12 @@ pub fn read_images_context(
     if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
         return .Failure("validation".clone(), TIME_UP_MESSAGE.clone())
     }
-    let api = match open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+    let api = match open_readonly_api() {
         .Ok(value) => value,
         .Err(message) => return .Failure(attempt_error_code(message.clone()), message),
     }
     let cookie_header = lh.store.cookie_header(api.cookies.clone())
-    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+    let actor = match page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => return .Failure(code, message),
     }
@@ -5530,7 +5520,6 @@ pub fn read_images_context(
     }
     let headers = document_headers(paths.1.clone(), true)
     let body = match fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api,
         paths.0.clone(),
         headers,
@@ -6401,7 +6390,6 @@ pub enum FetchWriteResult {
 }
 
 pub fn fetch_write_page_without_protection(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -6413,7 +6401,6 @@ pub fn fetch_write_page_without_protection(
     }
     let headers = document_headers(paths.1.clone(), true)
     let body = match fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api,
         paths.0,
         headers,
@@ -6457,14 +6444,12 @@ pub fn fetch_write_page_without_protection(
 }
 
 pub fn fetch_write_page(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
     cursor: LearnerCursor,
 ) -> FetchWriteResult needs { lh.native.Native } {
     match fetch_write_page_without_protection(
-        lh.transport.clone_config(cfg),
         api,
         course_id,
         quiz_id,
@@ -6481,7 +6466,6 @@ pub fn fetch_write_page(
 }
 
 pub fn readback_body_for_view(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -6493,7 +6477,6 @@ pub fn readback_body_for_view(
     }
     let headers = document_headers(paths.1.clone(), true)
     match fetch_page_detail(
-        lh.transport.clone_config(cfg),
         api,
         paths.0,
         headers,
@@ -6504,7 +6487,6 @@ pub fn readback_body_for_view(
 }
 
 pub fn post_page_reply(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
     fields: Vec<lh.html.Field>,
@@ -6519,7 +6501,6 @@ pub fn post_page_reply(
     let headers = learner_form_headers(boundary.clone(), referer_path.clone())
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "POST",
         lh.transport.lighthouse_origin(),
         path,
@@ -6599,7 +6580,7 @@ pub fn verify_login_redirect(location: str) -> bool {
 }
 
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -6613,28 +6594,28 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     if args.len() >= 3 && args[2] == "start" {
-        return run_start(args, cfg)
+        return run_start(args)
     }
     if args.len() >= 3 && args[2] == "page" {
-        return run_page(args, cfg)
+        return run_page(args)
     }
     if args.len() >= 3 && args[2] == "answer" {
-        return lh.attempt_answer.run_answer(args, cfg)
+        return lh.attempt_answer.run_answer(args)
     }
     if args.len() >= 3 && args[2] == "next" {
-        return lh.attempt_next.run_next(args, cfg)
+        return lh.attempt_next.run_next(args)
     }
     if args.len() >= 3 && args[2] == "previous" {
-        return lh.attempt_previous.run_previous(args, cfg)
+        return lh.attempt_previous.run_previous(args)
     }
     if args.len() >= 3 && args[2] == "forget" {
         return lh.attempt_forget.run_forget(args)
     }
     if args.len() >= 3 && args[2] == "verify" {
-        return lh.attempt_verify.run(args, cfg)
+        return lh.attempt_verify.run(args)
     }
     if args.len() >= 3 && args[2] == "status" {
-        return run_status(args, cfg)
+        return run_status(args)
     }
     return usage_failure(
         args,
@@ -6654,7 +6635,7 @@ priv fn status_timer_unknown(cursor: LearnerCursor, mut doc: std.json.ObjectBuil
     }
 }
 
-priv fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_status(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -6779,7 +6760,7 @@ priv fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     0
 }
 
-priv fn run_page(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_page(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -6872,7 +6853,7 @@ priv fn run_page(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
         return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
     }
-    let api = match open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+    let api = match open_readonly_api() {
         .Ok(value) => value,
         .Err(message) => return attempt_failure(
             attempt_error_code(message.clone()),
@@ -6881,7 +6862,7 @@ priv fn run_page(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+    let actor = match page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => return attempt_failure(code, message, parsed.json_output, .None),
     }
@@ -6934,7 +6915,6 @@ priv fn run_page(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let referer_path = paths.1
     let headers = document_headers(referer_path, true)
     let body = match fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api,
         page_path,
         headers,
@@ -6991,7 +6971,7 @@ priv fn run_page(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     0
 }
 
-priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_start(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -7119,7 +7099,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.api.open() {
         .Ok(value) => value,
         .Err(message) => {
             return attempt_failure(
@@ -7130,7 +7110,7 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             )
         },
     }
-    let actor = match page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+    let actor = match page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => {
             return attempt_failure(code, message, parsed.json_output, .None)
@@ -7228,7 +7208,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .None => return attempt_failure("validation", SETTINGS_MESSAGE, parsed.json_output, .None),
     }
     let fetched = match fetch_summary(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         parsed.course_id,
         parsed.quiz_id,
@@ -7445,7 +7424,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let post_headers = learner_form_headers(boundary.clone(), summary_path.clone())
     let post_cookie = lh.store.cookie_header(api.cookies.clone())
     let post_response = lh.transport.http_send(
-        lh.transport.clone_config(cfg.clone()),
         "POST",
         lh.transport.lighthouse_origin(),
         post_path,
@@ -7478,7 +7456,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         resume,
     ) ?? return start_unknown_result(parsed.json_output)
     let outer = follow_pre_ok(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         outer_url.clone(),
         document_headers(summary_path.clone(), true),
@@ -7492,7 +7469,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         resume,
     ) ?? return start_unknown_result(parsed.json_output)
     let inner = follow_pre_ok(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         inner_url.clone(),
         document_headers(outer_url.clone(), false),
@@ -7506,7 +7482,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         resume,
     ) ?? return start_unknown_result(parsed.json_output)
     let process = follow_pre_ok(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         process_url.clone(),
         document_headers(inner_url.clone(), false),
@@ -7558,7 +7533,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let frame_path = attempt_frame_route(parsed.course_id, parsed.quiz_id, attempt_id, page)
     let frame = match fetch_page(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         frame_path.clone(),
         document_headers(inner_url.clone(), false),
@@ -7579,7 +7553,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return start_unknown_result(parsed.json_output)
     }
     let timer_response = match fetch_page(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         timer_route(parsed.course_id, parsed.quiz_id, attempt_id),
         document_headers(frame_path.clone(), false),
@@ -7636,7 +7609,6 @@ priv fn run_start(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let page_route = learner_page_route(parsed.course_id, parsed.quiz_id, attempt_id, page)
     let page_body = match fetch_page(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         page_route,
         document_headers(frame_path.clone(), false),

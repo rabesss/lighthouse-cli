@@ -763,7 +763,7 @@ priv fn canonical_pagination_url(url: str, base: Option<str>) -> Option<str> {
     .Some("${api_root}${url}")
 }
 
-priv fn fetch_json_once(cfg: lh.transport.Config, cookie: str, path: str) -> FetchValue needs {
+priv fn fetch_json_once(cookie: str, path: str) -> FetchValue needs {
     lh.native.Native,
     std.sys.Clock,
 } {
@@ -771,7 +771,6 @@ priv fn fetch_json_once(cfg: lh.transport.Config, cookie: str, path: str) -> Fet
     let attempts: u64 = 0
     while attempts < 4 {
         let response = lh.transport.http_get(
-            lh.transport.clone_config(cfg.clone()),
             origin,
             path.clone(),
             cookie.clone(),
@@ -831,7 +830,6 @@ priv fn fetch_json_once(cfg: lh.transport.Config, cookie: str, path: str) -> Fet
 }
 
 priv fn fetch_page_items(
-    cfg: lh.transport.Config,
     cookie: str,
     initial_path: str,
     items_key: str,
@@ -859,7 +857,6 @@ priv fn fetch_page_items(
         }
         let request_path = "${canonical[origin.len()..]}".clone()
         let page = match fetch_json_once(
-            lh.transport.clone_config(cfg),
             cookie.clone(),
             request_path,
         ) {
@@ -1181,13 +1178,12 @@ priv fn submission_type_refusal(code: Option<i64>) -> str {
 }
 
 priv fn fetch_folder_detail(
-    cfg: lh.transport.Config,
     cookie: str,
     course_id: u64,
     folder_id: u64,
 ) -> FolderDetail needs { lh.native.Native, std.sys.Clock } {
     let path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}"
-    let value = match fetch_json_once(lh.transport.clone_config(cfg), cookie.clone(), path) {
+    let value = match fetch_json_once(cookie.clone(), path) {
         .Ok(v) => v,
         .Err(_) => return .Default,
     }
@@ -1571,7 +1567,6 @@ priv fn post_failure_for_response(status: u64, headers: str) -> Failure {
 }
 
 priv fn post_submission(
-    cfg: lh.transport.Config,
     cookie: str,
     path: str,
     boundary: str,
@@ -1591,7 +1586,6 @@ priv fn post_submission(
     let total_len = base_len + file_size
     let extra_headers = "Content-Type: multipart/mixed; boundary=${boundary}\r\nContent-Length: ${total_len}\r\n"
     let response = lh.transport.http_send_file(
-        lh.transport.clone_config(cfg),
         "POST",
         origin,
         path.clone(),
@@ -1640,7 +1634,7 @@ priv fn post_submission(
     }
 }
 
-priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_submit(args: Args) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1680,7 +1674,6 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
     let cookie = lh.store.cookie_header(cookies)
 
     let catalog_items = match fetch_page_items(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         lh.api.ENROLLMENTS_PATH.clone(),
         "Items".clone(),
@@ -1700,7 +1693,6 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
         return submit_fail("validation", invalid_folder_selector_message(), json_output)
     }
     let folder_items = match fetch_page_items(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         "/d2l/api/le/1.93/${course_id}/dropbox/folders/",
         "Objects".clone(),
@@ -1716,7 +1708,6 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
     }
 
     let folder_detail = fetch_folder_detail(
-        lh.transport.clone_config(cfg.clone()),
         cookie.clone(),
         course_id,
         folder_id,
@@ -1842,7 +1833,6 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
     let file_size = st.len
     let post_path = "/d2l/api/le/1.93/${course_id}/dropbox/folders/${folder_id}/submissions/mysubmissions/"
     let result_value = match post_submission(
-        lh.transport.clone_config(cfg),
         cookie,
         post_path,
         boundary,
@@ -1882,7 +1872,7 @@ priv fn run_submit(args: Args, cfg: lh.transport.Config) -> u8 needs {
     0
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1900,7 +1890,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             return usage_failure(args)
         },
         .Ok(parsed) => {
-            return run_submit(parsed, cfg)
+            return run_submit(parsed)
         },
     }
 }

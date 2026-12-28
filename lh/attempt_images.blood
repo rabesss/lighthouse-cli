@@ -607,7 +607,6 @@ priv fn image_sniff(body: Vec<u8>, content_type: str) -> Option<str> {
 }
 
 priv fn load_image(
-    cfg: lh.transport.Config,
     cookie: str,
     src: Option<str>,
 ) -> ImageLoad needs { lh.native.Native } {
@@ -618,7 +617,6 @@ priv fn load_image(
         .Failed => return .Failed,
     }
     let response = lh.transport.http_get_binary(
-        lh.transport.clone_config(cfg),
         lh.transport.lighthouse_origin(),
         request_path,
         cookie,
@@ -667,7 +665,7 @@ priv fn image_suffix(media_type: str) -> str {
     ".webp".clone()
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -731,7 +729,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     defer lh.attempt.release_attempt_lock(lock_fd)
     let context = match lh.attempt.read_images_context(
-        lh.transport.clone_config(cfg.clone()),
         parsed.course_id,
         parsed.quiz_id,
     ) {
@@ -855,7 +852,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             entry.push("image", lh.attempt.uintv(image_number))
             entry.push("alt", lh.attempt.strv(alt.clone()))
             match load_image(
-                lh.transport.clone_config(cfg.clone()),
                 context.cookie_header.clone(),
                 src,
             ) {

@@ -1,17 +1,5 @@
 namespace lh.transport
 
-pub struct Route {
-    pub canonical: str
-    pub loopback: str
-}
-
-pub struct Config {
-    pub fixture_mode: bool
-    pub routes: Vec<Route>
-    pub routes_invalid: bool
-    pub ca_ready: bool
-}
-
 pub struct Response {
     pub status: u64
     pub headers: str
@@ -21,8 +9,6 @@ pub struct Response {
 pub enum HttpError {
     InvalidOrigin
     BadRequest
-    MissingRoute
-    FixtureConfig
     Tls
     Network
     BodyTooLarge
@@ -49,24 +35,6 @@ pub fn is_canonical_origin(origin: str) -> bool {
         origin == "https://autologon.microsoftazuread-sso.com"
 }
 
-pub fn production_config() -> Config {
-    Config {
-        fixture_mode: false,
-        routes: Vec.new(),
-        routes_invalid: false,
-        ca_ready: false,
-    }
-}
-
-pub fn clone_config(cfg: Config) -> Config {
-    Config {
-        fixture_mode: cfg.fixture_mode,
-        routes: cfg.routes.clone(),
-        routes_invalid: cfg.routes_invalid,
-        ca_ready: cfg.ca_ready,
-    }
-}
-
 fn valid_path(path: str) -> bool {
     if !path.starts_with("/") || path.contains("#") || path.contains(" ") {
         return false
@@ -79,17 +47,7 @@ fn valid_path(path: str) -> bool {
     true
 }
 
-fn route_loopback(cfg: Config, origin: str) -> Option<str> {
-    for route in cfg.routes {
-        if route.canonical == origin {
-            return .Some(route.loopback.clone())
-        }
-    }
-    .None
-}
-
 pub fn http_send(
-    cfg: Config,
     method: str,
     origin: str,
     path: str,
@@ -108,18 +66,7 @@ pub fn http_send(
     if !valid_path(path) {
         return .Err(.BadRequest)
     }
-    if cfg.routes_invalid {
-        return .Err(.FixtureConfig)
-    }
-    let url = if cfg.fixture_mode {
-        if !cfg.ca_ready {
-            return .Err(.FixtureConfig)
-        }
-        let loopback = route_loopback(cfg, origin) ?? return .Err(.MissingRoute)
-        "$loopback$path"
-    } else {
-        "$origin$path"
-    }
+    let url = "$origin$path"
     if max_body == 0 || max_body > 1073741824 {
         return .Err(.BadRequest)
     }
@@ -188,7 +135,6 @@ pub fn http_send(
 }
 
 pub fn http_send_file(
-    cfg: Config,
     method: str,
     origin: str,
     path: str,
@@ -210,18 +156,7 @@ pub fn http_send_file(
     if !valid_path(path) {
         return .Err(.BadRequest)
     }
-    if cfg.routes_invalid {
-        return .Err(.FixtureConfig)
-    }
-    let url = if cfg.fixture_mode {
-        if !cfg.ca_ready {
-            return .Err(.FixtureConfig)
-        }
-        let loopback = route_loopback(cfg, origin) ?? return .Err(.MissingRoute)
-        "$loopback$path"
-    } else {
-        "$origin$path"
-    }
+    let url = "$origin$path"
     if max_body == 0 || max_body > 1073741824 {
         return .Err(.BadRequest)
     }
@@ -298,7 +233,6 @@ pub fn http_send_file(
 }
 
 pub fn http_get(
-    cfg: Config,
     origin: str,
     path: str,
     cookie: str,
@@ -307,7 +241,6 @@ pub fn http_get(
 ) -> HttpResult needs { lh.native.Native } {
     let empty_body: Vec<u8> = Vec.new()
     http_send(
-        cfg,
         "GET",
         origin,
         path,
@@ -320,7 +253,6 @@ pub fn http_get(
 }
 
 pub fn http_get_binary(
-    cfg: Config,
     origin: str,
     path: str,
     cookie: str,
@@ -329,7 +261,6 @@ pub fn http_get_binary(
 ) -> HttpResult needs { lh.native.Native } {
     let empty_body: Vec<u8> = Vec.new()
     http_send(
-        cfg,
         "GET",
         origin,
         path,
@@ -349,8 +280,6 @@ pub fn failure_message(err: HttpError) -> str {
         .HeadersTooLarge => "Response headers exceeded the size limit.",
         .InvalidOrigin => "Invalid request origin.",
         .BadRequest => "Invalid request.",
-        .MissingRoute => "Test transport route is not configured.",
-        .FixtureConfig => "Test transport is not configured.",
         .FileRead => "Could not read file.",
         .SentNoReply => "Network error. Check your connection and try again.",
         .RequestFailed => "Network error. Check your connection and try again.",

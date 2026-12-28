@@ -13,7 +13,6 @@ it:
 | Qodo Merge | [`.pr_agent.toml`](.pr_agent.toml) + [`best_practices.md`](best_practices.md) |
 | Greptile | [`greptile.json`](greptile.json) (loads this file via `customContext`) |
 | Kilo Code (`kilo-code-bot`) | **this file** — read from the PR base branch; enable "Use REVIEW.md" in the Kilo dashboard |
-| Socket Security | [`socket.yml`](socket.yml) (supply-chain only) |
 | Pullfrog | [`AGENTS.md`](AGENTS.md) + Pullfrog dashboard |
 
 > Kilo reads this `REVIEW.md` from the PR **base** branch (so an unreviewed PR
@@ -72,8 +71,6 @@ Severity: **P0 / Critical** = block merge; **P1 / High** = must address;
 ## What NOT to flag (avoid false positives)
 
 - Passing `--totp` for `--mfa-method app` (offline TOTP) is correct.
-- `lighthouse_cli` and `lighthouse` in `tests/`: they are the last Python CLI,
-  unpacked by `scripts/setup-reference.sh` for the comparison.
 - Passwords, tokens and names in `tests/`: they are made up.
 
 ## Agent-Maintained Review Memory

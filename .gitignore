@@ -1,28 +1,3 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-*.egg
-dist/
-build/
-eggs/
-
-# Virtual environments
-.venv/
-venv/
-env/
-
-# The last Python CLI, unpacked for the comparison
-.reference/
-
-# Testing
-.pytest_cache/
-v/
-htmlcov/
-.coverage
-coverage.xml
-
 # Factory droid
 .factory/
 droid-wiki/

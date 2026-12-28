@@ -1,0 +1,258 @@
+namespace lh.tests
+
+test "download: dry-run plans nested topics child-first without writing" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let toc = "{\"Modules\":[{\"ModuleId\":1,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":101,\"Title\":\"First\",\"TypeIdentifier\":\"File\"},{\"TopicId\":102,\"Title\":\"Second\",\"TypeIdentifier\":\"File\"}],\"Modules\":[{\"ModuleId\":2,\"Title\":\"Sub 2\",\"Topics\":[{\"TopicId\":103,\"Title\":\"Nested\",\"TypeIdentifier\":\"File\"}],\"Modules\":[]}]}]}"
+        let enr = "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}}]}"
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        let out = "${t.path()}/out"
+        assert lh.cli.run(lh.test.args("content download 10 -o ${out} --dry-run --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":[{\"topic_id\":103,\"title\":\"Nested\",\"path\":\"Unit 1/Sub 2/Nested\"},{\"topic_id\":101,\"title\":\"First\",\"path\":\"Unit 1/First\"},{\"topic_id\":102,\"title\":\"Second\",\"path\":\"Unit 1/Second\"}]}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 2
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/content/toc"
+        assert lh.test.Script.request(1).url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/enrollments/myenrollments/"
+        assert !std.sys.Fs.exists(out)?
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        let out2 = "${t.path()}/out2"
+        assert lh.cli.run(lh.test.args("content download 10 -o ${out2} --dry-run")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Would download 3 files to ${out2}/Circuits-10/\n\n  [103] Nested\n  [101] First\n  [102] Second\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 2
+        assert !std.sys.Fs.exists(out2)?
+    }
+}
+
+test "download: symlinked course destination is refused without writing" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let out = "${t.path()}/out"
+        let real = "${out}/real"
+        std.sys.Fs.make_dir_all(real.clone())?
+        std.sys.Fs.write("${real}/marker.bin", std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink(real.clone(), "${out}/Path Guard-44501")?
+        let toc = "{\"Modules\":[{\"ModuleId\":1,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":101,\"Title\":\"Notes\",\"TypeIdentifier\":\"File\"}],\"Modules\":[]}]}"
+        let enr = "{\"Items\":[{\"OrgUnit\":{\"Id\":44501,\"Name\":\"Path Guard\",\"Code\":\"PG-1\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}}]}"
+
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        assert lh.cli.run(lh.test.args("content download 44501 -o ${out} --dry-run --json")) == 1
+        let doc = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"ok\":true")
+        assert doc.contains("\"course_id\":44501")
+        assert doc.contains("\"course_name\":\"Path Guard\"")
+        assert doc.contains("\"planned\":[]")
+        assert doc.contains("{\"error\":\"Course destination is a symlink; no files were written.\"}")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 2
+        assert std.sys.Fs.read_text("${real}/marker.bin")? == "keep"
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        assert lh.cli.run(lh.test.args("content download 44501 -o ${out} --dry-run")) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "  FAILED: Course destination is a symlink; no files were written.\n"
+        assert lh.test.Script.request_count() == 2
+        assert std.sys.Fs.read_text("${real}/marker.bin")? == "keep"
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        assert lh.cli.run(lh.test.args("content download 44501 -o ${out}")) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Course destination is a symlink; no files were written.\n"
+        assert lh.test.Script.request_count() == 2
+        assert std.sys.Fs.read_text("${real}/marker.bin")? == "keep"
+    }
+}
+
+test "download: sanitizes traversal and reserved names with collisions and manifest mode" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let toc = "{\"Modules\":[{\"ModuleId\":310,\"Title\":\"NUL\",\"Topics\":[{\"TopicId\":17101,\"Title\":\"json\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"},{\"TopicId\":17102,\"Title\":\"con\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"},{\"TopicId\":17103,\"Title\":\"com1\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"}],\"Modules\":[]},{\"ModuleId\":311,\"Title\":\"../../evil\",\"Topics\":[{\"TopicId\":17104,\"Title\":\"evil\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"}],\"Modules\":[]},{\"ModuleId\":312,\"Title\":\"Assignments\",\"Topics\":[{\"TopicId\":17105,\"Title\":\"safe\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"}],\"Modules\":[]},{\"ModuleId\":313,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":17106,\"Title\":\"secret title\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"},{\"TopicId\":17108,\"Title\":\"same-a\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"},{\"TopicId\":17109,\"Title\":\"same-b\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-04-01T00:00:00Z\"}],\"Modules\":[]}]}"
+        let enr = "{\"Items\":[{\"OrgUnit\":{\"Id\":44500,\"Name\":\"A/B:C?D  Course\",\"Code\":\"SAFE-1\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}}]}"
+        lh.test.Script.reply(200, "", toc)
+        lh.test.Script.reply(200, "", enr)
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\".lighthouse.json\"\r\n", "json-topic")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"con.pdf\"\r\n", "con-body")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"COM1.txt\"\r\n", "com1-body")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"../../escape.txt\"\r\n", "escape-body")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"safe.pdf\"\r\n", "safe-body")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"password=hunterabcdef.pdf\"\r\n", "secret-a")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"same.pdf\"\r\n", "same-a")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"same.pdf\"\r\n", "same-b")
+        let out = "${t.path()}/out"
+        std.sys.Fs.make_dir_all("${out}/A_B_C_D Course-44500/Unit 1")?
+        std.sys.Fs.write("${out}/A_B_C_D Course-44500/Unit 1/same.pdf", std.bytes.of_str("preexisting-unowned"))?
+        assert lh.cli.run(lh.test.args("content download 44500 -o ${out} --json")) == 0
+        let doc = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert doc.contains("{\"topic_id\":\"17101\",\"filename\":\"lighthouse.json\",\"size\":10,\"path\":\"_NUL/lighthouse.json\"}")
+        assert doc.contains("{\"topic_id\":\"17102\",\"filename\":\"_con.pdf\",\"size\":8,\"path\":\"_NUL/_con.pdf\"}")
+        assert doc.contains("{\"topic_id\":\"17103\",\"filename\":\"_COM1.txt\",\"size\":9,\"path\":\"_NUL/_COM1.txt\"}")
+        assert doc.contains("{\"topic_id\":\"17104\",\"filename\":\"_.._escape.txt\",\"size\":11,\"path\":\"_.._evil/_.._escape.txt\"}")
+        assert doc.contains("{\"topic_id\":\"17105\",\"filename\":\"safe.pdf\",\"size\":9,\"path\":\"_Content/Assignments/safe.pdf\"}")
+        assert doc.contains("{\"topic_id\":\"17106\",\"filename\":\"topic_17106\",\"size\":8,\"path\":\"Unit 1/topic_17106\"}")
+        assert doc.contains("{\"topic_id\":\"17108\",\"filename\":\"same--topic-17108.pdf\",\"size\":6,\"path\":\"Unit 1/same--topic-17108.pdf\"}")
+        assert doc.contains("{\"topic_id\":\"17109\",\"filename\":\"same--topic-17109.pdf\",\"size\":6,\"path\":\"Unit 1/same--topic-17109.pdf\"}")
+        assert doc.contains("\"errors\":[]")
+        assert err == "Warning: Topic path overlapped the reserved Assignments directory; moved under _Content.\n"
+        assert !doc.contains("hunterabcdef")
+        assert !err.contains("hunterabcdef")
+        assert !lh.test.leaks_cookie(doc)
+        assert !lh.test.leaks_cookie(err)
+        assert lh.test.Script.request_count() == 10
+        let dest = "${out}/A_B_C_D Course-44500"
+        assert std.sys.Fs.read_text("${dest}/_NUL/lighthouse.json")? == "json-topic"
+        assert std.sys.Fs.read_text("${dest}/_NUL/_con.pdf")? == "con-body"
+        assert std.sys.Fs.read_text("${dest}/_NUL/_COM1.txt")? == "com1-body"
+        assert std.sys.Fs.read_text("${dest}/_.._evil/_.._escape.txt")? == "escape-body"
+        assert std.sys.Fs.read_text("${dest}/_Content/Assignments/safe.pdf")? == "safe-body"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/topic_17106")? == "secret-a"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/same--topic-17108.pdf")? == "same-a"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/same--topic-17109.pdf")? == "same-b"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/same.pdf")? == "preexisting-unowned"
+        assert !std.sys.Fs.exists("${t.path()}/escape.txt")?
+        let manifest_path = "${dest}/.lh-manifest.json"
+        let manifest_stat = std.sys.Fs.lstat(manifest_path.clone())?
+        assert manifest_stat.kind is .File
+        assert (manifest_stat.mode & 511u16) == 384u16
+        let manifest = std.sys.Fs.read_text(manifest_path)?
+        assert manifest.contains("same--topic-17108.pdf")
+        assert manifest.contains("same--topic-17109.pdf")
+        assert !manifest.contains("hunterabcdef")
+        let file_stat = std.sys.Fs.lstat("${dest}/_NUL/lighthouse.json")?
+        assert file_stat.kind is .File
+        assert (file_stat.mode & 511u16) == 384u16
+    }
+}
+
+test "download: single file download then sync skip, update and orphan" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let toc = "{\"Modules\":[{\"ModuleId\":1,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":101,\"Title\":\"Lecture\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-01-01T00:00:00Z\"},{\"TopicId\":104,\"Title\":\"Extra\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-01-01T00:00:00Z\"}],\"Modules\":[]}]}"
+        let enr = "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}}]}"
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"Lecture%201.pdf\"\r\n", "lecture-bytes")
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"extra.txt\"\r\n", "extra-body")
+        let out = "${t.path()}/out"
+        assert lh.cli.run(lh.test.args("content download 10 -o ${out} --json")) == 0
+        let first = std.sys.Stdio.Capture.stdout_text()?
+        assert first.contains("{\"topic_id\":\"101\",\"filename\":\"Lecture 1.pdf\",\"size\":13,\"path\":\"Unit 1/Lecture 1.pdf\"}")
+        assert first.contains("{\"topic_id\":\"104\",\"filename\":\"extra.txt\",\"size\":10,\"path\":\"Unit 1/extra.txt\"}")
+        assert first.contains("\"errors\":[]")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 4
+        let dest = "${out}/Circuits-10"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/Lecture 1.pdf")? == "lecture-bytes"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/extra.txt")? == "extra-body"
+        let manifest_stat = std.sys.Fs.lstat("${dest}/.lh-manifest.json")?
+        assert (manifest_stat.mode & 511u16) == 384u16
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", toc.clone())
+        lh.test.Script.reply(200, "", enr.clone())
+        assert lh.cli.run(lh.test.args("content sync 10 -o ${out} --json")) == 0
+        let synced = std.sys.Stdio.Capture.stdout_text()?
+        assert lh.test.Script.request_count() == 2
+        assert synced.contains("\"downloaded\":[]")
+        assert synced.contains("\"skipped\":[{\"topic_id\":\"101\",\"filename\":\"Lecture 1.pdf\",\"path\":\"Unit 1/Lecture 1.pdf\"")
+        assert synced.contains("{\"topic_id\":\"104\",\"filename\":\"extra.txt\",\"path\":\"Unit 1/extra.txt\"")
+        assert synced.contains("\"updated\":[]")
+        assert synced.contains("\"orphaned\":[]")
+        assert synced.contains("\"errors\":[]")
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let toc_changed = "{\"Modules\":[{\"ModuleId\":1,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":101,\"Title\":\"Lecture\",\"TypeIdentifier\":\"File\",\"LastModifiedDate\":\"2026-02-02T00:00:00Z\"}],\"Modules\":[]}]}"
+        lh.test.Script.reply(200, "", toc_changed)
+        lh.test.Script.reply(200, "", enr)
+        lh.test.Script.reply(200, "Content-Disposition: attachment; filename=\"Lecture%201.pdf\"\r\n", "newer-bytes")
+        assert lh.cli.run(lh.test.args("content sync 10 -o ${out} --json")) == 0
+        let updated = std.sys.Stdio.Capture.stdout_text()?
+        assert lh.test.Script.request_count() == 3
+        assert updated.contains("\"downloaded\":[]")
+        assert updated.contains("\"skipped\":[]")
+        assert updated.contains("\"updated\":[{\"topic_id\":\"101\",\"filename\":\"Lecture 1.pdf\",\"path\":\"Unit 1/Lecture 1.pdf\"")
+        assert updated.contains("\"orphaned\":[{\"topic_id\":\"104\"")
+        assert updated.contains("\"errors\":[]")
+        assert std.sys.Fs.read_text("${dest}/Unit 1/Lecture 1.pdf")? == "newer-bytes"
+        assert std.sys.Fs.read_text("${dest}/Unit 1/extra.txt")? == "extra-body"
+    }
+}

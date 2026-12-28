@@ -630,7 +630,6 @@ priv enum VerifyResult {
 }
 
 priv fn verify_submission(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -640,7 +639,6 @@ priv fn verify_submission(
     let listing_path = "/d2l/lms/quizzing/user/quiz_submissions.d2l?ou=${course_id}&qi=${quiz_id}"
     let listing_headers = lh.attempt.document_headers("".clone(), true)
     let listing = match lh.attempt.fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         listing_path,
         listing_headers,
@@ -671,7 +669,6 @@ priv fn verify_submission(
     let receipt_headers = lh.attempt.document_headers(frame_path, false)
     let receipt_path = "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?qi=${quiz_id}&ai=${attempt_id}&isInPopup=0&isTimeUp=0&isprv=0&dnb=0&cfql=0&cft=&fromQB=0&d2l_body_type=1&ou=${course_id}"
     let receipt = match lh.attempt.fetch_page_detail(
-        lh.transport.clone_config(cfg),
         api,
         receipt_path,
         receipt_headers,
@@ -777,7 +774,7 @@ priv fn unanswered_listing(items: Vec<UnansweredItem>) -> str {
     out
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -924,7 +921,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         )
     }
-    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.attempt.open_readonly_api() {
         .Ok(value) => value,
         .Err(message) => return lh.attempt.attempt_failure(
             "session_expired",
@@ -933,7 +930,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let actor = match lh.attempt.page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+    let actor = match lh.attempt.page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => return lh.attempt.attempt_failure(code, message, parsed.json_output, .None),
     }
@@ -986,7 +983,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         )
     }
     let fetched = match lh.attempt.fetch_write_page(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         parsed.course_id,
         parsed.quiz_id,
@@ -1070,7 +1066,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let finish_path = "/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?dnb=0&cfql=0&fromQB=0&d2l_body_type=3&ou=${parsed.course_id}"
     let finish_reply = lh.attempt.post_page_reply(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         finish_path.clone(),
         finish_fields,
@@ -1096,7 +1091,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let confirm_path = "/d2l/lms/quizzing/user/attempt/quiz_confirm_submit_auto.d2l?qi=${parsed.quiz_id}&ai=${cursor.attempt_id}&isprv=&drc=&impcf=&dnb=0&cfql=0&btlp=${cursor.page}&fromQB=0&cft=&d2l_body_type=3&ou=${parsed.course_id}"
     let confirm_headers = lh.attempt.document_headers(finish_path.clone(), false)
     let confirm_body = match lh.attempt.fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         confirm_path,
         confirm_headers,
@@ -1163,7 +1157,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let rpc_bytes = std.bytes.of_str(rpc_text)
     let rpc_response = lh.transport.http_send(
-        lh.transport.clone_config(cfg.clone()),
         "POST",
         origin,
         rpc_path,
@@ -1191,7 +1184,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         )
     }
     let receipt = match verify_submission(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         parsed.course_id,
         parsed.quiz_id,

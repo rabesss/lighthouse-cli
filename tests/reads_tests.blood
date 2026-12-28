@@ -1,0 +1,371 @@
+namespace lh.tests
+
+test "reads: semester list JSON and human output" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "[{\"OrgUnitId\":200,\"Name\":\"Semester One\",\"Code\":\"S1\"},{\"OrgUnitId\":0,\"Name\":\"Ignored\"},{\"OrgUnitId\":201,\"Name\":\"Semester Two\",\"Code\":\"S2\"}]")
+        assert lh.cli.run(lh.test.args("semester list --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":[{\"OrgUnitId\":200,\"Name\":\"Semester One\",\"Code\":\"S1\"},{\"OrgUnitId\":201,\"Name\":\"Semester Two\",\"Code\":\"S2\"}]}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/le/manageCourses/api/mysemesters"
+
+        lh.test.Script.reply(200, "", "[{\"OrgUnitId\":200,\"Name\":\"Semester One\",\"Code\":\"S1\"}]")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("semester list")) == 0
+        let human = std.sys.Stdio.Capture.stdout_text()?
+        assert human.starts_with("\nSemesters\n")
+        assert human.contains("ID")
+        assert human.contains("Semester One")
+        assert human.contains("S1")
+    }
+}
+
+test "reads: semester list rejects an invalid shape" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{}")
+        assert lh.cli.run(lh.test.args("semester list --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"validation\"")
+        assert out.contains("Semester response has an invalid shape.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Semester response has an invalid shape.\n"
+        assert lh.test.Script.request_count() == 1
+    }
+}
+
+test "reads: course list maps tracked courses and filters semester" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let page = "{\"Items\":[{\"OrgUnit\":{\"Id\":101,\"Name\":\"Alpha\",\"Code\":\"A1\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}},{\"OrgUnit\":{\"Id\":102,\"Name\":\"Beta\",\"Code\":\"B2\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":false}}]}"
+        lh.test.Script.reply(200, "", page.clone())
+        lh.test.Script.reply(200, "", page.clone())
+        lh.test.Script.reply(200, "", page.clone())
+        lh.test.Script.reply(200, "", page.clone())
+        assert lh.cli.run(lh.test.args("config course add 101 --semester Sem1 --json")) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("course list --tracked --json")) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"ok\":true,\"data\":[{\"OrgUnitId\":101,\"Name\":\"Alpha\",\"Code\":\"A1\",\"IsActive\":true,\"semester\":\"Sem1\",\"semester_source\":\"config\"}]}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("course list --semester Sem1 --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == out
+        assert lh.test.Script.request_count() == 3
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("course list --semester Nope --json")) == 1
+        let missing = std.sys.Stdio.Capture.stdout_text()?
+        assert missing.contains("\"code\":\"validation\"")
+        assert missing.contains("No tracked courses mapped to the requested semester. Run: lh config course setup")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: No tracked courses mapped to the requested semester. Run: lh config course setup\n"
+        assert lh.test.Script.request_count() == 4
+    }
+}
+
+test "reads: course list without config reports missing tracking config" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Items\":[]}")
+        assert lh.cli.run(lh.test.args("course list --tracked --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"validation\"")
+        assert out.contains("No course config found. Run: lh config course setup")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: No course config found. Run: lh config course setup\n"
+        assert lh.test.Script.request_count() == 1
+    }
+}
+
+test "reads: content show projects safe titles and URLs" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Modules\":[{\"ModuleId\":5,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":11,\"Title\":\"Notes\",\"TypeIdentifier\":\"File\",\"Url\":\"https://lighthouse.manipal.edu/files/notes.pdf\"},{\"TopicId\":12,\"Title\":\"password=abc\",\"TypeIdentifier\":\"Link\",\"Url\":\"https://lighthouse.manipal.edu/x?token=secret\"}],\"Modules\":[]}]}")
+        assert lh.cli.run(lh.test.args("content show 10 --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"course_id\":10,\"modules\":[{\"ModuleId\":5,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":11,\"Title\":\"Notes\",\"TypeIdentifier\":\"File\",\"Url\":\"https://lighthouse.manipal.edu/files/notes.pdf\"},{\"TopicId\":12,\"Title\":\"\",\"TypeIdentifier\":\"Link\",\"Url\":null}],\"Modules\":[]}]}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 1
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/content/toc"
+    }
+}
+
+test "reads: content show renders a tree and handles empty and invalid shapes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Modules\":[{\"ModuleId\":5,\"Title\":\"Unit 1\",\"Topics\":[{\"TopicId\":11,\"Title\":\"Notes\",\"TypeIdentifier\":\"File\",\"Url\":\"\"},{\"TopicId\":12,\"Title\":\"Site\",\"TypeIdentifier\":\"Link\",\"Url\":\"https://example.com/\"}],\"Modules\":[]}]}")
+        assert lh.cli.run(lh.test.args("content show 10")) == 0
+        let tree = std.sys.Stdio.Capture.stdout_text()?
+        assert tree == "📁 Unit 1\n  📄 Notes  [id:11]\n  🔗 Site  [id:12]\n"
+
+        lh.test.Script.reply(200, "", "{\"Modules\":[]}")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("content show 10")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "No content found for this course.\n"
+
+        lh.test.Script.reply(200, "", "{\"Modules\":{}}")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("content show 10 --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"validation\"")
+        assert out.contains("Content response has an invalid shape.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Content response has an invalid shape.\n"
+    }
+}
+
+test "reads: foreign off-site pagination Next is rejected after one request" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":101,\"Name\":\"Alpha\",\"Code\":\"A1\",\"Type\":{\"Code\":\"Course Offering\"}}}],\"Next\":\"https://evil.example/next\"}")
+        assert lh.cli.run(lh.test.args("course list --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"network\"")
+        assert out.contains("Network error. Check your connection and try again.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Network error. Check your connection and try again.\n"
+        assert lh.test.Script.request_count() == 1
+        assert lh.test.Script.unexpected() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.clear_requests()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":101,\"Name\":\"Alpha\",\"Code\":\"A1\",\"Type\":{\"Code\":\"Course Offering\"}}}],\"Next\":\"https://login.microsoftonline.com/next\"}")
+        assert lh.cli.run(lh.test.args("course list --json")) == 1
+        let foreign = std.sys.Stdio.Capture.stdout_text()?
+        assert foreign.contains("\"code\":\"network\"")
+        assert foreign.contains("Network error. Check your connection and try again.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Network error. Check your connection and try again.\n"
+        assert lh.test.Script.request_count() == 1
+        assert lh.test.Script.unexpected() == 0
+    }
+}
+
+test "reads: same-origin pagination Next follows the resolved path" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":102,\"Name\":\"Beta\",\"Code\":\"B2\",\"Type\":{\"Code\":\"Course Offering\"}}}],\"Next\":\"https://lighthouse.manipal.edu/d2l/api/lp/1.47/enrollments/myenrollments/?next=1\"}")
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":101,\"Name\":\"Alpha\",\"Code\":\"A1\",\"Type\":{\"Code\":\"Course Offering\"}}}]}")
+        assert lh.cli.run(lh.test.args("course list --json")) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("{\"OrgUnitId\":101,\"Name\":\"Alpha\",\"Code\":\"A1\",\"IsActive\":true,\"semester\":\"\",\"semester_source\":\"unmapped\"}")
+        assert out.contains("{\"OrgUnitId\":102,\"Name\":\"Beta\",\"Code\":\"B2\",\"IsActive\":true,\"semester\":\"\",\"semester_source\":\"unmapped\"}")
+        assert out.find("\"OrgUnitId\":101")? < out.find("\"OrgUnitId\":102")?
+        assert lh.test.Script.request_count() == 2
+        assert lh.test.Script.request(1).url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/enrollments/myenrollments/?next=1"
+    }
+}
+
+test "reads: role leaf projects allowlisted fields and wraps JSON" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Objects\":[{\"SectionId\":5,\"Name\":\"Sec A\",\"Weight\":1000000000000000000,\"Instructor\":\"Ada\",\"Secret\":\"drop\"}]}")
+        assert lh.cli.run(lh.test.args("course sections 10 --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"course_id\":10,\"data\":[{\"SectionId\":5,\"Name\":\"Sec A\",\"Weight\":null}]}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 1
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/10/sections/mysections/"
+    }
+}
+
+test "reads: classlist renders JSON and rejects invalid ids" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "[{\"UserId\":7,\"DisplayName\":\"Ada\",\"Secret\":\"drop\"}]")
+        assert lh.cli.run(lh.test.args("classlist 10")) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"course_id\": 10")
+        assert out.contains("\"UserId\": 7")
+        assert out.contains("\"DisplayName\": \"Ada\"")
+        assert !out.contains("Secret")
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/classlist/"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("classlist 0")) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Invalid command arguments. See --help.")
+        assert lh.test.Script.request_count() == 1
+    }
+}
+
+test "reads: quiz collection renders JSON, human table and per-course warnings" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Objects\":[{\"QuizId\":44,\"Name\":\"Quiz One\",\"IsActive\":true}]}")
+        assert lh.cli.run(lh.test.args("quiz list 10 --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"course_id\":10,\"quizzes\":[{\"QuizId\":44,\"Name\":\"Quiz One\",\"IsActive\":true}]}}\n"
+
+        lh.test.Script.reply(200, "", "{\"Objects\":[{\"QuizId\":44,\"Name\":\"Quiz One\",\"IsActive\":true}]}")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("quiz list 10")) == 0
+        let human = std.sys.Stdio.Capture.stdout_text()?
+        assert human.starts_with("\nQuizzes – 10\n")
+        assert human.contains("Quiz One")
+        assert human.contains("ID")
+
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Alpha\",\"Code\":\"A1\",\"Type\":{\"Code\":\"Course Offering\"}}}]}")
+        lh.test.Script.reply(500, "", "")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("quiz list --json")) == 1
+        let data = std.sys.Stdio.Capture.stdout_text()?
+        assert data.contains("\"ok\":true")
+        assert data.contains("\"course_id\":10")
+        assert data.contains("\"error\":\"Remote server error (HTTP 500).\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Warning: failed to fetch quizzes: Remote server error (HTTP 500).\n"
+    }
+}

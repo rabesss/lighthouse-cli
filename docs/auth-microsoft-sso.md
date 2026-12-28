@@ -233,7 +233,7 @@ followed manually so the SAML body is never replayed to an untrusted target.
 ## Verification
 
 These checks were done on the real tenant with the Python CLI. `lh` is tested
-against local servers that replay the same pages.
+against scripted copies of the same pages.
 
 End-to-end on MAHE tenant (2026-05): `auth login --mfa-method sms` → `auth verify` → `auth status` reports valid session and all four D2L cookies.
 
