@@ -1082,14 +1082,11 @@ priv fn print_login_next_steps() needs { std.sys.Stdio } {
     emit_out("\nTry:\n  lh course list\n  lh assignment list <course>\n  lh content download <course>\n  lh --help\n")
 }
 
-priv fn enter_new_password(username: str) -> str needs {
+priv fn enter_new_password(username: str) -> HiddenRead needs {
     std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Signals,
 } {
     emit_err_line("Microsoft did not accept the saved password for $username. If you changed it, enter the new one.")
-    match read_hidden("Password (hidden): ") {
-        .Ok(value) => value,
-        _ => "",
-    }
+    read_hidden("Password (hidden): ")
 }
 
 // After a sign-in by hand, offers to make it the last one. The password and the
@@ -1363,9 +1360,14 @@ fn run_login(args: Vec<str>) -> u8 needs {
                     parsed.save_credentials || human_progress,
                 )
                 if human_progress && outcome is .Failed(category) && category == "credentials_rejected" {
-                    let password = enter_new_password(creds.username.clone())
-                    if !password.is_empty() {
-                        outcome = lh.renewal.renew(false, creds.username.clone(), password, true)
+                    match enter_new_password(creds.username.clone()) {
+                        .Ok(password) => {
+                            if !password.is_empty() {
+                                outcome = lh.renewal.renew(false, creds.username.clone(), password, true)
+                            }
+                        },
+                        .Interrupted => return auth_interrupted(false),
+                        _ => (),
                     }
                 }
                 match outcome {

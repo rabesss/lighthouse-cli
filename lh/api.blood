@@ -258,9 +258,9 @@ priv fn probe_whoami_signed_out(api: Api) -> bool needs { lh.native.Native } {
 }
 
 // Commands that change something call this before their first request. An ended
-// session is renewed here, so nothing they send is ever sent twice. If it cannot
-// be renewed, the command goes on and reports the ended session itself.
-pub fn renew_before_write() needs {
+// session is renewed here, so nothing they send is ever sent twice. False means the
+// session has ended and could not be renewed: the command must stop.
+pub fn renew_before_write() -> bool needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -268,19 +268,24 @@ pub fn renew_before_write() needs {
     std.sys.Stdio,
 } {
     if !lh.renewal.unattended_configured() {
-        return
+        return true
     }
     let outcome = match lh.store.read_session(lh.transport.lighthouse_origin()) {
         .Ok(secret) => {
             if !probe_whoami_signed_out(Api { cookies: secret.cookies.clone() }) {
-                return
+                return true
             }
             lh.renewal.renew_observed(secret.cookies)
         },
         _ => lh.renewal.renew(true, "", "", false),
     }
-    if outcome is .Failed(category) {
-        std.sys.Stdio.eprintln("Warning: ${lh.renewal.renewal_failure_message(category)}")
+    match outcome {
+        .Ok(_) => true,
+        .Unavailable => false,
+        .Failed(category) => {
+            std.sys.Stdio.eprintln("Warning: ${lh.renewal.renewal_failure_message(category)}")
+            false
+        },
     }
 }
 

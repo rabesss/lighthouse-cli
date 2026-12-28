@@ -345,11 +345,10 @@ test "quiz: if signing in again fails, nothing is sent to the quiz" {
         lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
         lh.test.Script.reply(200, "", sign_in_page())
         lh.test.Script.reply(200, "", ms_page("{\"pgid\":\"ConvergedSignIn\",\"sErrorCode\":\"50126\",\"urlPost\":\"/common/login\",\"sFT\":\"flow-2\",\"sCtx\":\"ctx-2\"}"))
-        lh.test.Script.reply(401, "", "")
         assert attempt("submit 10 20") == 1
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"session_expired\"")
         assert std.sys.Stdio.Capture.stderr_text()?.contains("automatic sign-in failed (credentials_rejected)")
         assert lh.test.Script.unexpected() == 0
-        assert lh.test.Script.request_count() == 5
+        assert lh.test.Script.request_count() == 4
     }
 }
