@@ -1,8 +1,0 @@
-{
-  "name": "lighthouse-cli",
-  "image": "mcr.microsoft.com/devcontainers/python:3.12-bookworm",
-  "postCreateCommand": "pip install -r requirements-dev.txt && pre-commit install",
-  "remoteEnv": {
-    "LH_SECRETS_PASSPHRASE": "${localEnv:LH_SECRETS_PASSPHRASE}"
-  }
-}

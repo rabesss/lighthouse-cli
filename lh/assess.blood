@@ -816,7 +816,7 @@ priv fn csrf_retry_delay_ms(attempt: u64, headers: str) -> u64 {
     fallback_secs * 1000
 }
 
-priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome needs {
+priv fn fetch_csrf_token(cookie: str) -> CsrfOutcome needs {
     std.sys.Clock,
     lh.native.Native,
 } {
@@ -824,7 +824,6 @@ priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome n
     let attempts: u64 = 0
     while attempts < 4 {
         let response = lh.transport.http_get_binary(
-            lh.transport.clone_config(cfg),
             origin,
             CSRF_HOME_PATH.clone(),
             cookie.clone(),
@@ -898,7 +897,6 @@ priv fn fetch_csrf_token(cfg: lh.transport.Config, cookie: str) -> CsrfOutcome n
 }
 
 priv fn post_quiz_create(
-    cfg: lh.transport.Config,
     cookie: str,
     csrf_token: str,
     course_id: u64,
@@ -910,7 +908,6 @@ priv fn post_quiz_create(
     let body = std.bytes.of_str(body_text)
     let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "POST",
         origin,
         path,
@@ -990,7 +987,7 @@ priv fn confirm_quiz_create(course_id: u64) -> ConfirmOutcome needs {
     .Declined
 }
 
-pub fn run_quiz_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run_quiz_create(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Env,
@@ -1088,7 +1085,7 @@ pub fn run_quiz_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         },
     }
     let cookie = lh.store.cookie_header(cookies)
-    let csrf_token = match fetch_csrf_token(lh.transport.clone_config(cfg.clone()), cookie.clone()) {
+    let csrf_token = match fetch_csrf_token(cookie.clone()) {
         .Ok(value) => value,
         .Err(failure) => {
             let details = course_failure_details(parsed.course_id)
@@ -1101,7 +1098,6 @@ pub fn run_quiz_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         },
     }
     let created = match post_quiz_create(
-        lh.transport.clone_config(cfg),
         cookie,
         csrf_token,
         parsed.course_id,
@@ -1298,7 +1294,6 @@ priv fn confirm_assignment_create(course_id: u64) -> ConfirmOutcome needs {
 }
 
 priv fn post_assignment_create(
-    cfg: lh.transport.Config,
     cookie: str,
     csrf_token: str,
     course_id: u64,
@@ -1310,7 +1305,6 @@ priv fn post_assignment_create(
     let body = std.bytes.of_str(body_text)
     let headers = "Content-Type: application/json\r\nX-Csrf-Token: ${csrf_token}\r\n"
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "POST",
         origin,
         path,
@@ -1355,7 +1349,7 @@ priv fn post_assignment_create(
     }
 }
 
-pub fn run_assignment_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run_assignment_create(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Env,
@@ -1462,7 +1456,7 @@ pub fn run_assignment_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 nee
         },
     }
     let cookie = lh.store.cookie_header(cookies)
-    let csrf_token = match fetch_csrf_token(lh.transport.clone_config(cfg.clone()), cookie.clone()) {
+    let csrf_token = match fetch_csrf_token(cookie.clone()) {
         .Ok(value) => value,
         .Err(failure) => {
             let details = course_failure_details(parsed.course_id)
@@ -1475,7 +1469,6 @@ pub fn run_assignment_create(args: Vec<str>, cfg: lh.transport.Config) -> u8 nee
         },
     }
     let created = match post_assignment_create(
-        lh.transport.clone_config(cfg),
         cookie,
         csrf_token,
         parsed.course_id,
@@ -1521,11 +1514,11 @@ pub enum CsrfBootstrap {
     Failed(str, str)
 }
 
-pub fn bootstrap_csrf(cfg: lh.transport.Config, cookie: str) -> CsrfBootstrap needs {
+pub fn bootstrap_csrf(cookie: str) -> CsrfBootstrap needs {
     std.sys.Clock,
     lh.native.Native,
 } {
-    match fetch_csrf_token(cfg, cookie) {
+    match fetch_csrf_token(cookie) {
         .Ok(token) => .Ok(token),
         .Err(failure) => .Failed(failure.code, failure.message),
     }

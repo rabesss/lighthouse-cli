@@ -41,11 +41,11 @@ is Microsoft Entra SSO over direct HTTPS requests; no browser is needed.
   valid with `--mfa-method app`. Voice calls and push approvals have no code:
   poll EndAuth without `AdditionalAuthData`. Resume a pending sign-in only when
   its saved method matches. Automatic sign-in is for reads only.
-- **Origin:** the normal build talks only to the built-in HTTPS origins. Test
-  overrides exist only in the `fixture` build.
+- **Origin:** `lh` talks only to the built-in HTTPS origins and has no option to
+  change them.
 - **Dependencies:** pin versions and checksums. Do not add unfamiliar packages.
-- **Tests:** change behavior and its comparison case together. Do not weaken a
-  case to make it pass; record a deliberate difference in `docs/decisions.md`.
+- **Tests:** change behavior and its test together. Do not weaken a test to
+  make it pass.
 
 ## Review guidelines
 

@@ -9,8 +9,7 @@ assessment creation and graded quiz changes are off unless an option asks for
 them.
 
 The cost: Blood is young and pinned to one version, and only Linux x86-64 is
-supported. The Python CLI (tag `python-final`) stays the reference: every tracked
-behavior is compared against it in CI.
+supported. The Python CLI stays at the tag `python-final`.
 
 ADRs 0001 to 0004 were written for the Python CLI. Their decisions still hold,
 except that sign-in no longer uses a browser at all, and the manifest is now

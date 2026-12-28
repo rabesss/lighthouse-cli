@@ -64,42 +64,42 @@ priv fn intv(n: u64) -> std.json.Value {
     std.json.Value.from_u64(n)
 }
 
-priv fn run_value(cfg: lh.transport.Config, path: str) -> lh.api.ValueResult needs {
+priv fn run_value(path: str) -> lh.api.ValueResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
     lh.api.get_value(mut api, path)
 }
 
-priv fn run_paged(cfg: lh.transport.Config, path: str, key: str) -> lh.api.ListResult needs {
+priv fn run_paged(path: str, key: str) -> lh.api.ListResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
     lh.api.get_paged(mut api, path, key)
 }
 
-pub fn semesters(cfg: lh.transport.Config) -> ReadResult needs {
+pub fn semesters() -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let value = match run_value(cfg, lh.api.SEMESTERS_PATH) {
+    let value = match run_value(lh.api.SEMESTERS_PATH) {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
@@ -129,14 +129,14 @@ pub fn semesters(cfg: lh.transport.Config) -> ReadResult needs {
     .Ok(list_value(out))
 }
 
-pub fn courses(cfg: lh.transport.Config, semester_filter: str, tracked_only: bool) -> ReadResult needs {
+pub fn courses(semester_filter: str, tracked_only: bool) -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg)) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
@@ -374,14 +374,14 @@ priv fn project_nodes(value: std.json.Value, depth: u64, mut count: u64, mut out
     }
 }
 
-pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult needs {
+pub fn content(course_selector: str) -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
@@ -389,7 +389,7 @@ pub fn content(cfg: lh.transport.Config, course_selector: str) -> ReadResult nee
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
-    let value = match run_value(cfg, "${API_LE}/${course}/content/toc") {
+    let value = match run_value("${API_LE}/${course}/content/toc") {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
@@ -455,7 +455,6 @@ pub fn collection_key(kind: str) -> str {
 }
 
 pub fn course_collection(
-    cfg: lh.transport.Config,
     course_selector: str,
     kind: str,
 ) -> CollectionResult needs {
@@ -465,7 +464,7 @@ pub fn course_collection(
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg, .None),
     };
@@ -498,7 +497,7 @@ pub fn course_collection(
         }
         let results = Vec.new<std.json.Value>()
         for course in list {
-            let data = match collection_for_course(cfg.clone(), course.id, kind.clone()) {
+            let data = match collection_for_course(course.id, kind.clone()) {
                 .Ok(v) => v,
                 .Err(msg) => {
                     let o = obj()
@@ -521,7 +520,7 @@ pub fn course_collection(
         .Ok(v) => v,
         .Err(msg) => return .Err(msg, .None),
     };
-    match collection_for_course(cfg, course, kind) {
+    match collection_for_course(course, kind) {
         .Ok(v) => .Ok(CollectionData {
             value: v,
             labels: Vec.new(),
@@ -656,7 +655,6 @@ struct GradeVal {
 }
 
 priv fn collection_for_course(
-    cfg: lh.transport.Config,
     course: u64,
     kind: str,
 ) -> ReadResult needs {
@@ -667,11 +665,11 @@ priv fn collection_for_course(
     std.sys.Stdio,
 } {
     if kind == "grades" {
-        let schema = match run_value(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/grades/") {
+        let schema = match run_value("${API_LE}/${course}/grades/") {
             .Ok(v) => v,
             .Err(msg) => return .Err(msg),
         };
-        let values = match run_paged(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/grades/values/myGradeValues/", "Objects") {
+        let values = match run_paged("${API_LE}/${course}/grades/values/myGradeValues/", "Objects") {
             .Ok(v) => v,
             .Err(msg) => return .Err(msg),
         };
@@ -754,16 +752,16 @@ priv fn collection_for_course(
         return .Ok(o.finish())
     }
     if kind == "announcements" {
-        return collection_announcements(lh.transport.clone_config(cfg), course)
+        return collection_announcements(course)
     }
     if kind == "events" {
-        return collection_events(lh.transport.clone_config(cfg), course)
+        return collection_events(course)
     }
     if kind == "quizzes" {
-        return collection_quizzes(lh.transport.clone_config(cfg), course)
+        return collection_quizzes(course)
     }
     if kind == "assignments" {
-        return collection_assignments(lh.transport.clone_config(cfg), course)
+        return collection_assignments(course)
     }
     .Err("Command failed.")
 }
@@ -866,14 +864,14 @@ priv fn project_announcement_attachments(value: std.json.Value) -> Vec<std.json.
     out
 }
 
-priv fn collection_announcements(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+priv fn collection_announcements(course: u64) -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let items = match run_paged(lh.transport.clone_config(cfg), "${API_LE}/${course}/news/", "Objects") {
+    let items = match run_paged("${API_LE}/${course}/news/", "Objects") {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
@@ -897,7 +895,7 @@ priv fn collection_announcements(cfg: lh.transport.Config, course: u64) -> ReadR
         if item.get_view("Body") is .Some(v) {
             has = true
             let raw = lh.display.rich_text_string(v.clone(), 64)
-            let safe = lh.display.safe_display_text_str(raw, "", 4096)
+            let safe = lh.display.body_text(raw, 4096)
             o.push("Body", strv(safe))
         }
         if item.get_view("CreatedDate") is .Some(v) {
@@ -945,14 +943,14 @@ priv fn calendar_identifier(value: std.json.Value) -> Option<std.json.Value> {
     .None
 }
 
-priv fn collection_events(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+priv fn collection_events(course: u64) -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let items = match run_paged(lh.transport.clone_config(cfg), "${API_LE}/${course}/calendar/events/", "Objects") {
+    let items = match run_paged("${API_LE}/${course}/calendar/events/", "Objects") {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
@@ -988,14 +986,14 @@ priv fn collection_events(cfg: lh.transport.Config, course: u64) -> ReadResult n
     .Ok(o.finish())
 }
 
-priv fn collection_quizzes(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+priv fn collection_quizzes(course: u64) -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let items = match run_paged(lh.transport.clone_config(cfg), "${API_LE}/${course}/quizzes/", "Objects") {
+    let items = match run_paged("${API_LE}/${course}/quizzes/", "Objects") {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
@@ -1068,14 +1066,14 @@ priv fn assignment_attachment_size(value_opt: Option<std.json.Value>) -> std.jso
     intv(0)
 }
 
-priv fn collection_assignments(cfg: lh.transport.Config, course: u64) -> ReadResult needs {
+priv fn collection_assignments(course: u64) -> ReadResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let folders = match run_paged(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/dropbox/folders/", "Objects") {
+    let folders = match run_paged("${API_LE}/${course}/dropbox/folders/", "Objects") {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     };
@@ -1111,7 +1109,7 @@ priv fn collection_assignments(cfg: lh.transport.Config, course: u64) -> ReadRes
         if folder.get_view("Attachments") is .Some(v) {
             attachment_items = v.to_owned()
         } else {
-            let detail = match run_value(lh.transport.clone_config(cfg.clone()), "${API_LE}/${course}/dropbox/folders/${folder_id}") {
+            let detail = match run_value("${API_LE}/${course}/dropbox/folders/${folder_id}") {
                 .Ok(v) => v,
                 .Err(msg) => return .Err(msg),
             };
@@ -1213,7 +1211,7 @@ priv fn collection_assignments(cfg: lh.transport.Config, course: u64) -> ReadRes
         if assignment_field(folder.clone(), detail_value.clone(), has_detail, "CustomInstructions") is .Some(v) {
             instr_raw = lh.display.rich_text_string(v, 64)
         }
-        let instr_safe = lh.display.safe_display_text_str(instr_raw, "", 4096)
+        let instr_safe = lh.display.body_text(instr_raw, 4096)
         let instr_val: std.json.Value = if instr_safe.is_empty() { .Null } else { strv(instr_safe.clone()) }
         let preview_short = if instr_safe.is_empty() {
             "".clone()
@@ -1294,11 +1292,8 @@ priv fn quiz_rich_text(value: std.json.Value) -> str {
         let current = current_item.0
         let depth = current_item.1
         if current.as_str() is .Some(text) {
-            if std.text.char_count(text.clone()) <= 4096 {
-                let stripped = lh.display.strip_tags_collapse(text.clone())
-                let safe = lh.display.safe_display_text_str(stripped, "", 4096)
-                if !safe.is_empty() { return safe }
-            }
+            let safe = lh.display.strip_html_text(text.clone())
+            if !safe.is_empty() { return safe }
             continue
         }
         if !current.is_object() || depth >= 16 { continue }
@@ -1316,14 +1311,14 @@ priv fn quiz_rich_text(value: std.json.Value) -> str {
     "".clone()
 }
 
-pub fn quiz_show(cfg: lh.transport.Config, course_selector: str, quiz_id: u64) -> QuizResult needs {
+pub fn quiz_show(course_selector: str, quiz_id: u64) -> QuizResult needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.api.open() {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg, .None),
     };
@@ -1331,7 +1326,7 @@ pub fn quiz_show(cfg: lh.transport.Config, course_selector: str, quiz_id: u64) -
         .Ok(v) => v,
         .Err(msg) => return .Err(msg, .None),
     };
-    let quiz = match run_value(cfg, "${API_LE}/${course}/quizzes/${quiz_id}") {
+    let quiz = match run_value("${API_LE}/${course}/quizzes/${quiz_id}") {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg, .Some(course)),
     };

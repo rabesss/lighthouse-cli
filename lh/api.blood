@@ -9,7 +9,6 @@ pub struct CourseHit {
 }
 
 pub struct Api {
-    pub cfg: lh.transport.Config
     pub cookies: lh.store.CookieSet
 }
 
@@ -64,7 +63,7 @@ pub fn permission_message() -> str {
     "Permission denied (HTTP 403)."
 }
 
-pub fn open(cfg: lh.transport.Config) -> OpenResult needs {
+pub fn open() -> OpenResult needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -80,7 +79,6 @@ pub fn open(cfg: lh.transport.Config) -> OpenResult needs {
     let read_result = lh.store.load_session_status(origin)
     match read_result {
         .Ok(secret) => return .Ok(Api {
-            cfg: lh.transport.clone_config(cfg),
             cookies: secret.cookies,
         }),
         .LegacyIgnored => {
@@ -94,9 +92,9 @@ pub fn open(cfg: lh.transport.Config) -> OpenResult needs {
     if !state.configured {
         return .Err(session_expired_message())
     }
-    let outcome = lh.renewal.renew(lh.transport.clone_config(cfg.clone()), true, "", "", false)
+    let outcome = lh.renewal.renew(true, "", "", false)
     match outcome {
-        .Ok(cookies) => .Ok(Api { cfg: lh.transport.clone_config(cfg), cookies: cookies }),
+        .Ok(cookies) => .Ok(Api { cookies: cookies }),
         .Unavailable => .Err(session_expired_message()),
         .Failed(category) => .Err(lh.renewal.renewal_failure_message(category)),
     }
@@ -228,7 +226,6 @@ priv fn probe_whoami_signed_out(api: Api) -> bool needs { lh.native.Native } {
     let origin = lh.transport.lighthouse_origin()
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let response = lh.transport.http_get(
-        lh.transport.clone_config(api.cfg),
         origin,
         "/d2l/api/lp/1.47/users/whoami",
         cookie,
@@ -262,7 +259,7 @@ priv fn try_renew(mut api: Api) -> bool needs {
     if !lh.renewal.unattended_configured() {
         return false
     }
-    let outcome = lh.renewal.renew(lh.transport.clone_config(api.cfg), true, "", "", false)
+    let outcome = lh.renewal.renew(true, "", "", false)
     match outcome {
         .Ok(cookies) => {
             api.cookies = cookies
@@ -323,7 +320,7 @@ priv enum ReadRecovery {
     Failed(str)
 }
 
-priv fn refresh_read_cookies(cfg: lh.transport.Config) -> ReadRecovery needs {
+priv fn refresh_read_cookies() -> ReadRecovery needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
@@ -367,7 +364,6 @@ priv fn recover_read_session(api: Api, browser_fallback: bool) -> ReadRecovery n
     if lh.renewal.unattended_configured() {
         let outcome = lh.renewal.renew_observed(
             api.cookies.clone(),
-            lh.transport.clone_config(api.cfg.clone()),
         )
         match outcome {
             .Ok(cookies) => return .Ok(cookies),
@@ -378,7 +374,7 @@ priv fn recover_read_session(api: Api, browser_fallback: bool) -> ReadRecovery n
     if !browser_fallback {
         return .Failed(session_expired_message())
     }
-    refresh_read_cookies(lh.transport.clone_config(api.cfg))
+    refresh_read_cookies()
 }
 
 pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
@@ -398,7 +394,6 @@ pub fn get_value(mut api: Api, raw_path: str) -> ValueResult needs {
     while attempts < 4 {
         let cookie = lh.store.cookie_header(api.cookies.clone())
         let response = lh.transport.http_get(
-            lh.transport.clone_config(api.cfg),
             origin,
             path.clone(),
             cookie,
@@ -578,7 +573,6 @@ pub fn get_raw(mut api: Api, raw_path: str, max_bytes: u64) -> RawResult needs {
     while attempts < 4 {
         let cookie = lh.store.cookie_header(api.cookies.clone())
         let response = lh.transport.http_get_binary(
-            lh.transport.clone_config(api.cfg),
             origin,
             path.clone(),
             cookie,

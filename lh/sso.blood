@@ -131,7 +131,6 @@ enum FetchResult {
 }
 
 struct Client {
-    cfg: lh.transport.Config
     jar: lh.cookie.Jar
 }
 
@@ -191,9 +190,8 @@ priv fn failed_config(message: str) -> ConfigResult {
     .Failed(message)
 }
 
-priv fn new_client(cfg: lh.transport.Config) -> Client {
+priv fn new_client() -> Client {
     Client {
-        cfg: lh.transport.clone_config(cfg),
         jar: lh.cookie.new_jar(),
     }
 }
@@ -224,9 +222,7 @@ priv fn fetch(
     extra_headers: str,
 ) -> FetchResult needs { lh.native.Native } {
     let cookie = lh.cookie.header_for(c.jar, target.origin, target.path)
-    let cfg = lh.transport.clone_config(c.cfg)
     let response = lh.transport.http_send(
-        cfg,
         method,
         target.origin.clone(),
         target.path.clone(),
@@ -1979,7 +1975,6 @@ priv fn post_with_d2l_redirects(
 }
 
 pub fn login(
-    cfg: lh.transport.Config,
     username: str,
     password: str,
     mfa_method: str,
@@ -2004,7 +1999,7 @@ pub fn login(
             if raw_result is .Ok(raw) {
                 let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms.")
                 if cli_method_for_auth_id(doc.auth_method_id.clone()) == mfa_method {
-                    let c = new_client(lh.transport.clone_config(cfg))
+                    let c = new_client()
                     restore_cookies(mut c.jar, doc.cookies.clone())
                     let outcome = complete_pending(mut c, doc, code)
                     return match outcome {
@@ -2016,7 +2011,7 @@ pub fn login(
         }
     }
     clear_pending_safe()
-    let c = new_client(cfg)
+    let c = new_client()
     let ms_url = initiate_saml(mut c) ?? return .Failed("Failed to redirect to Microsoft SSO.")
     let config = match get_ms_config(mut c, ms_url) {
         .Ok(value) => value,
@@ -2129,7 +2124,7 @@ priv fn complete_pending(mut c: Client, doc: PendingDoc, code: str) -> PendingOu
     }
 }
 
-pub fn verify_pending(cfg: lh.transport.Config, code: str) -> VerifyOutcome needs {
+pub fn verify_pending(code: str) -> VerifyOutcome needs {
     lh.native.Native,
     std.sys.Clock,
     std.sys.Env,
@@ -2145,7 +2140,7 @@ pub fn verify_pending(cfg: lh.transport.Config, code: str) -> VerifyOutcome need
         .Unsafe => return .Failed(store_error_message()),
     }
     let doc = std.json.decode<PendingDoc>(raw) ?? return .Failed("Pending MFA session is corrupted. Run: lh auth login --mfa-method sms")
-    let c = new_client(cfg)
+    let c = new_client()
     restore_cookies(mut c.jar, doc.cookies.clone())
     match complete_pending(mut c, doc, code) {
         .Success(cookies) => .Success(cookies),
@@ -2154,11 +2149,10 @@ pub fn verify_pending(cfg: lh.transport.Config, code: str) -> VerifyOutcome need
 }
 
 pub fn probe_methods(
-    cfg: lh.transport.Config,
     username: str,
     password: str,
 ) -> ProbeOutcome needs { lh.native.Native } {
-    let c = new_client(cfg)
+    let c = new_client()
     let ms_url = initiate_saml(mut c) ?? return .Failed("Failed to redirect to Microsoft SSO.")
     let config = match get_ms_config(mut c, ms_url) {
         .Ok(value) => value,
@@ -2344,7 +2338,6 @@ priv fn handle_stored_mfa(
 }
 
 pub fn login_stored(
-    cfg: lh.transport.Config,
     username: str,
     password: str,
     secret_b32: str,
@@ -2356,7 +2349,7 @@ pub fn login_stored(
     std.sys.Clock,
     std.sys.Stdio,
 } {
-    let client = new_client(cfg)
+    let client = new_client()
     let ms_url = initiate_saml(mut client) ?? return .Failed { message: "Failed to redirect to Microsoft SSO.", category: "network" }
     let config = match get_ms_config(mut client, ms_url) {
         .Ok(value) => value,

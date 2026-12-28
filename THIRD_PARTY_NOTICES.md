@@ -21,13 +21,6 @@ records grouped by first character into Blood string constants, with Blood
 lookup helpers added in `lh/html_entities.blood`. Python itself is not
 modified, bundled, or executed at runtime.
 
-Reproducible generation from the repository root with CPython 3.12:
-
-```bash
-python3 scripts/generate_html_entities.py
-python3 scripts/generate_html_entities.py --check
-```
-
 ### Python Software Foundation License Version 2
 
 PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2

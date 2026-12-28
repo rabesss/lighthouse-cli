@@ -19,8 +19,6 @@
 // keyring access and a few POSIX file-mode/time primitives. Application
 // decisions stay in Blood.
 
-static char *lh_ca_path = NULL;
-
 int lh_umask(uint32_t mode) {
     return (int)umask((mode_t)mode);
 }
@@ -160,22 +158,6 @@ int lh_sha256(const uint8_t *msg, size_t msg_len,
     unsigned int written = 0;
     int ok = EVP_Digest(msg, msg_len, out, &written, EVP_sha256(), NULL);
     return ok == 1 && written == 32 ? 1 : 0;
-}
-
-int lh_set_ca_file(const uint8_t *path, size_t n) {
-    if (!path || n == 0 || n > 4096 || memchr(path, 0, n) != NULL) return 0;
-    char *candidate = g_strndup((const char *)path, n);
-    GError *err = NULL;
-    GTlsDatabase *db = g_tls_file_database_new(candidate, &err);
-    if (!db) {
-        g_clear_error(&err);
-        g_free(candidate);
-        return 0;
-    }
-    g_object_unref(db);
-    g_free(lh_ca_path);
-    lh_ca_path = candidate;
-    return 1;
 }
 
 int lh_chmod_nofollow(const uint8_t *path, size_t n, uint32_t mode) {
@@ -362,17 +344,6 @@ static SoupSession *lh_session_new(guint secs) {
     SoupSession *session = soup_session_new();
     soup_session_set_proxy_resolver(session, NULL);
     soup_session_set_timeout(session, secs);
-    if (lh_ca_path) {
-        GError *err = NULL;
-        GTlsDatabase *trust = g_tls_file_database_new(lh_ca_path, &err);
-        if (!trust) {
-            g_clear_error(&err);
-            g_object_unref(session);
-            return NULL;
-        }
-        soup_session_set_tls_database(session, trust);
-        g_object_unref(trust);
-    }
     return session;
 }
 

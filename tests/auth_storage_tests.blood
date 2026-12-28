@@ -1,0 +1,515 @@
+namespace lh.tests
+
+test "auth: status without a session reports session_expired" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.cli.run(lh.test.args("auth status --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("\"ok\":false")
+        assert out.contains("session_expired")
+        assert out.contains("No cookies found")
+        assert err == "Error: No cookies found. Run: lh auth login\n"
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+test "auth: status verifies a seeded session and never prints cookie values" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Identifier\":123}")
+        assert lh.cli.run(lh.test.args("auth status --json")) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "{\"ok\":true,\"data\":{\"valid\":true,\"cookies\":[\"d2lSameSiteCanaryA\",\"d2lSameSiteCanaryB\",\"d2lSecureSessionVal\",\"d2lSessionVal\"],\"renewed\":false,\"unattended_login\":{\"configured\":false,\"blocked\":false}}}\n"
+        assert err == ""
+        assert !lh.test.leaks_cookie(out)
+        assert !lh.test.leaks_cookie(err)
+        assert lh.test.Script.request_count() == 1
+        let req = lh.test.Script.request(0)
+        assert req.method == "GET"
+        assert req.url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/users/whoami"
+        assert req.headers.contains("Cookie: d2lSameSiteCanaryA=SYNTH-A; d2lSameSiteCanaryB=SYNTH-B; d2lSecureSessionVal=SYNTH-SECURE; d2lSessionVal=SYNTH-SESSION\r\n")
+        assert lh.test.Script.unexpected() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.clear_requests()
+        lh.test.Script.reply(200, "", "{\"Identifier\":123}")
+        assert lh.cli.run(lh.test.args("auth status")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Session valid. Cookies: d2lSameSiteCanaryA, d2lSameSiteCanaryB, d2lSecureSessionVal, d2lSessionVal\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "auth: status invalid whoami reports session expired" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Identifier\":0}")
+        assert lh.cli.run(lh.test.args("auth status --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"session_expired\"")
+        assert out.contains("\"cookies\":[\"d2lSameSiteCanaryA\",\"d2lSameSiteCanaryB\",\"d2lSecureSessionVal\",\"d2lSessionVal\"]")
+        assert !lh.test.leaks_cookie(out)
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Session expired. Run: lh auth login\n"
+    }
+}
+
+test "auth: status distinguishes login redirects from unexpected redirects" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        lh.test.Script.reply(302, "Location: /d2l/login?target=%2Fd2l%2Fhome\r\n", "")
+        assert lh.cli.run(lh.test.args("auth status --json")) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"session_expired\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Session expired. Run: lh auth login\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(302, "Location: https://lighthouse.manipal.edu/other\r\n", "")
+        assert lh.cli.run(lh.test.args("auth status --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"network\"")
+        assert out.contains("The server returned an unexpected redirect.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: The server returned an unexpected redirect.\n"
+    }
+}
+
+test "auth: status reports rate limits, server errors and network failures" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+
+        lh.test.Script.reply(429, "", "")
+        assert lh.cli.run(lh.test.args("auth status")) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Rate limited (HTTP 429).\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(503, "", "")
+        assert lh.cli.run(lh.test.args("auth status")) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Remote server error (HTTP 503).\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.fail(-2)
+        assert lh.cli.run(lh.test.args("auth status --json")) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"network\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Network error. Check your connection and try again.\n"
+    }
+}
+
+test "auth: status refuses a symlinked config directory" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let real = "${t.path()}/real"
+        let link = "${t.path()}/link"
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.symlink(real, link)?
+        lh.test.begin(link)
+        assert lh.cli.run(lh.test.args("auth status --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"storage\"")
+        assert out.contains("\"message\":\"Command failed.\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Command failed.\n"
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+test "auth: import-session rejects malformed and foreign-origin input" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        let message = "Session import failed. Check the input origin, required cookies and encryption key source."
+        std.sys.Stdio.Capture.feed_text("{\"origin\":\"https://evil.example\"}")
+        assert lh.cli.run(lh.test.args("auth import-session --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"validation\"")
+        assert out.contains(message)
+        assert std.sys.Stdio.Capture.stderr_text()? == "${message}\n"
+        assert !std.sys.Fs.exists("${t.path()}/session.json")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("{\"origin\":\"https://lighthouse.manipal.edu\",\"cookies\":{\"d2lSameSiteCanaryA\":\"SYNTH-A\",\"d2lSameSiteCanaryB\":\"SYNTH-B\",\"d2lSecureSessionVal\":\"SYNTH-SECURE\",\"d2lSessionVal\":\"SYNTH-SESSION\",\"extra\":\"x\"}}")
+        assert lh.cli.run(lh.test.args("auth import-session")) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "${message}\n"
+        assert !std.sys.Fs.exists("${t.path()}/session.json")?
+    }
+}
+
+test "auth: import-session seals stdin cookies and status uses them" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        std.sys.Stdio.Capture.feed_text("{\"origin\":\"https://lighthouse.manipal.edu\",\"cookies\":{\"d2lSameSiteCanaryA\":\"SYNTH-A\",\"d2lSameSiteCanaryB\":\"SYNTH-B\",\"d2lSecureSessionVal\":\"SYNTH-SECURE\",\"d2lSessionVal\":\"SYNTH-SESSION\"}}")
+        assert lh.cli.run(lh.test.args("auth import-session")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Session sealed; authentication has not been verified.\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+        let sealed = std.text.from_utf8_lossy(std.sys.Fs.read("${t.path()}/session.json")?)
+        assert sealed.contains("\"purpose\":\"session\"")
+        assert !lh.test.leaks_cookie(sealed)
+
+        lh.test.Script.reply(200, "", "{\"Identifier\":123}")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("auth status")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Session valid. Cookies: d2lSameSiteCanaryA, d2lSameSiteCanaryB, d2lSecureSessionVal, d2lSessionVal\n"
+        assert lh.test.Script.request(0).headers.contains("d2lSessionVal=SYNTH-SESSION")
+    }
+}
+
+test "auth: import-session JSON result" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        std.sys.Stdio.Capture.feed_text("{\"origin\":\"https://lighthouse.manipal.edu\",\"cookies\":{\"d2lSameSiteCanaryA\":\"SYNTH-A\",\"d2lSameSiteCanaryB\":\"SYNTH-B\",\"d2lSecureSessionVal\":\"SYNTH-SECURE\",\"d2lSessionVal\":\"SYNTH-SESSION\"}}")
+        assert lh.cli.run(lh.test.args("auth import-session --json")) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"ok\":true,\"data\":{\"imported\":true,\"verified\":false}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert !lh.test.leaks_cookie(out)
+    }
+}
+
+test "auth: refresh extracts CDP cookies, seals them and verifies whoami" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        lh.test.Script.ws_reply("{\"result\":{\"cookies\":[{\"name\":\"d2lSameSiteCanaryA\",\"value\":\"NEW-A\",\"domain\":\"manipal.edu\"},{\"name\":\"d2lSameSiteCanaryB\",\"value\":\"NEW-B\",\"domain\":\"manipal.edu\"},{\"name\":\"d2lSecureSessionVal\",\"value\":\"NEW-SECURE\",\"domain\":\"lighthouse.manipal.edu\"},{\"name\":\"d2lSessionVal\",\"value\":\"NEW-SESSION\",\"domain\":\".manipal.edu\"}]}}", true)
+        lh.test.Script.reply(200, "Content-Type: application/json\r\n", "{\"webSocketDebuggerUrl\":\"ws://127.0.0.1:34165/devtools/browser/abc\"}")
+        lh.test.Script.reply(200, "", "{\"Identifier\":123}")
+        assert lh.cli.run(lh.test.args("auth refresh --json")) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"ok\":true,\"data\":{\"cookies\":[\"d2lSameSiteCanaryA\",\"d2lSameSiteCanaryB\",\"d2lSecureSessionVal\",\"d2lSessionVal\"]}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.ws_count() == 1
+        assert lh.test.Script.ws_url() == "ws://127.0.0.1:34165/devtools/browser/abc"
+        assert lh.test.Script.ws_request() == "{\"id\":1,\"method\":\"Storage.getCookies\"}"
+        assert lh.test.Script.request_count() == 3
+        assert lh.test.Script.request(0).url == "http://127.0.0.1:34165/json/version"
+        assert lh.test.Script.request(1).kind == "ws"
+        let probe = lh.test.Script.request(2)
+        assert probe.url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/users/whoami"
+        assert probe.headers.contains("d2lSameSiteCanaryA=NEW-A; d2lSameSiteCanaryB=NEW-B; d2lSecureSessionVal=NEW-SECURE; d2lSessionVal=NEW-SESSION\r\n")
+        let sealed = std.text.from_utf8_lossy(std.sys.Fs.read("${t.path()}/session.json")?)
+        assert !sealed.contains("NEW-A") && !sealed.contains("NEW-SESSION")
+    }
+}
+
+test "auth: refresh reports missing D2L cookies without sealing" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        lh.test.Script.ws_reply("{\"result\":{\"cookies\":[{\"name\":\"d2lSessionVal\",\"value\":\"ONLY\",\"domain\":\"manipal.edu\"}]}}", true)
+        lh.test.Script.reply(200, "Content-Type: application/json\r\n", "{\"webSocketDebuggerUrl\":\"ws://127.0.0.1:34165/devtools/browser/abc\"}")
+        assert lh.cli.run(lh.test.args("auth refresh --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"auth_failed\"")
+        assert out.contains("Browser session is missing required D2L cookies.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Browser session is missing required D2L cookies.\n"
+        assert !std.sys.Fs.exists("${t.path()}/session.json")?
+        assert lh.test.Script.request_count() == 2
+    }
+}
+
+test "auth: totp setup requires credentials and remove reports state" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        std.sys.Stdio.Capture.feed_text("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        assert lh.cli.run(lh.test.args("auth totp setup --json")) == 1
+        let missing = std.sys.Stdio.Capture.stdout_text()?
+        assert missing.contains("\"code\":\"validation\"")
+        assert missing.contains("No saved credentials. Run: lh auth login --save-credentials")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: No saved credentials. Run: lh auth login --save-credentials\n"
+
+        assert lh.store.seal_credentials("student", "secret", lh.transport.lighthouse_origin()) is .Ok
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        assert lh.cli.run(lh.test.args("auth totp setup --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"configured\":true}}\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("auth totp remove")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Stored authenticator removed.\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("auth totp remove --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"removed\":false}}\n"
+    }
+}
+
+test "auth: totp setup rejects an invalid secret" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.store.seal_credentials("student", "secret", lh.transport.lighthouse_origin()) is .Ok
+        std.sys.Stdio.Capture.feed_text("not base32!")
+        assert lh.cli.run(lh.test.args("auth totp setup --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"validation\"")
+        assert out.contains("The authenticator secret is not valid base32.")
+        assert !std.sys.Fs.exists("${t.path()}/authenticator.json")?
+    }
+}
+
+test "config: course tracking add list remove and reset" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.cli.run(lh.test.args("config course list")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "No courses tracked. Run: lh config course setup\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("config course list --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":[]}\n"
+
+        assert lh.test.seed_session()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":123,\"Name\":\"Intro to Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}}]}")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("config course add 123 --semester Sem1")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Tracking Intro to Circuits (123) -> Sem1\n"
+        assert lh.test.Script.request_count() == 1
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/enrollments/myenrollments/"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":123,\"Name\":\"Intro to Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}},\"Access\":{\"IsActive\":true}}]}")
+        assert lh.cli.run(lh.test.args("config course add 999 --json")) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Course not found in your enrollments. Run: lh course list")
+        assert lh.test.Script.request_count() == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("config course list")) == 0
+        let human = std.sys.Stdio.Capture.stdout_text()?
+        assert human.contains("Tracked Courses (1)")
+        assert human.contains("123")
+        assert human.contains("Intro to Circuits")
+        assert human.contains("Sem1")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("config course list --json")) == 0
+        let listed = std.sys.Stdio.Capture.stdout_text()?
+        assert listed.contains("\"id\":\"123\"")
+        assert listed.contains("\"name\":\"Intro to Circuits\"")
+        assert listed.contains("\"semester\":\"Sem1\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("config course remove 123")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Stopped tracking Intro to Circuits (123)\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("config course remove 123 --json")) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Course is not in your tracked courses.")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("config course reset")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Course tracking config cleared.\n"
+    }
+}
+
+test "config: course tracking refuses a symlinked config directory" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let real = "${t.path()}/real"
+        let link = "${t.path()}/link"
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.symlink(real, link)?
+        lh.test.begin(link)
+        assert lh.cli.run(lh.test.args("config course list --json")) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"storage\"")
+        assert out.contains("\"message\":\"Command failed.\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Command failed.\n"
+    }
+}

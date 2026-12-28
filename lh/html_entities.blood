@@ -9,8 +9,6 @@ namespace lh.html_entities
 // Python Software Foundation; All Rights Reserved.
 // Changes: mapping entries are grouped by first character and rewritten as
 // static Blood lookup tables; no Python code is executed at runtime.
-// Reproduce from the repository root with:
-//   python3 scripts/generate_html_entities.py
 // Each table starts and ends with '~' and stores name=codepoint[,codepoint] records.
 const ENTITY_TABLE_UPPER_A: str = "~AElig=198~AMP=38~Aacute=193~Abreve=258~Acirc=194~Acy=1040~Afr=120068~Agrave=192~Alpha=913~Amacr=256~And=10835~Aogon=260~Aopf=120120~ApplyFunction=8289~Aring=197~Ascr=119964~Assign=8788~Atilde=195~Auml=196~"
 const ENTITY_TABLE_UPPER_B: str = "~Backslash=8726~Barv=10983~Barwed=8966~Bcy=1041~Because=8757~Bernoullis=8492~Beta=914~Bfr=120069~Bopf=120121~Breve=728~Bscr=8492~Bumpeq=8782~"

@@ -1,8 +1,7 @@
 name: CI
 
-# "checks" and "comparison" are required checks in the protect-main ruleset;
-# rename them there too. No path filters: a skipped workflow leaves required
-# checks pending, and the secret scans cover docs as well.
+# "secrets" and "tests" are required checks in the protect-main ruleset;
+# rename them there too.
 on:
   push:
     branches: [main]
@@ -17,82 +16,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality:
-    name: checks
-    # Draft PRs wait for ready_for_review; a skipped job satisfies a required check.
-    if: ${{ !github.event.pull_request.draft }}
+  secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # full history for the gitleaks scan
-      - name: Git history secret scan
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+          fetch-depth: 0 # the scan covers the full history
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # pragma: allowlist secret
-          # Pinned so the rule-scoped allowlist in .gitleaks.toml keeps the
-          # semantics it was verified against.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Pinned: .gitleaks.toml was checked against this version.
           GITLEAKS_VERSION: "8.30.1"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Install the pinned tools
-        run: pip install -q -r requirements-dev.txt
-      - name: Working tree secret scan (audited baseline)
-        # Rejects any finding in git-tracked files that is not in the audited
-        # baseline and never writes the baseline (scripts/check_secrets.py).
-        run: python scripts/check_secrets.py
-      - name: Lint
-        run: ruff check .
-      - name: Coverage map
-        run: python tests/check_coverage.py
-      - name: Repository tests
-        run: pytest -q
 
-  native:
-    name: build and compare (${{ matrix.shard }}/6)
-    if: ${{ !github.event.pull_request.draft }}
+  tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - name: Install the native libraries
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends clang lld libc6-dev \
-            libsecret-1-dev libsoup-3.0-dev libxml2-dev libssl-dev glib-networking dbus
+            libsecret-1-dev libsoup-3.0-dev libxml2-dev libssl-dev glib-networking
       - name: Set up Blood
         run: bash scripts/setup-toolchain.sh "$RUNNER_TEMP/tc"
-      - name: Build lh and the test binary
+      - name: Build
         run: |
           bash scripts/build.sh "$RUNNER_TEMP/tc"
           "$RUNNER_TEMP/tc/lh" --version
-          bash scripts/build.sh "$RUNNER_TEMP/tc" fixture
-      - name: Unit tests
-        run: cd "$RUNNER_TEMP/tc/project-lh" && env -i HOME="$RUNNER_TEMP/tc" PATH=/usr/bin:/bin BLOOD_DAEMON=0 "$RUNNER_TEMP/tc/blood" test
-      - name: Set up the Python reference
-        run: bash scripts/setup-reference.sh
-      - name: Compare with the Python CLI
-        # Each case runs in its own network and user namespace.
-        run: |
-          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
-          python tests/run_all.py \
-            --native-bin "$RUNNER_TEMP/tc/lh-fixture" --shard ${{ matrix.shard }}/6 --jobs 6
-
-  comparison:
-    name: comparison
-    # One required check for all six parts.
-    if: ${{ always() && !github.event.pull_request.draft }}
-    needs: native
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - run: test "${{ needs.native.result }}" = success
+      - name: Test
+        run: bash scripts/build.sh "$RUNNER_TEMP/tc" test

@@ -1,0 +1,109 @@
+namespace lh.tests
+
+test "attempt: status reports absent and forget clears state without network" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        assert lh.cli.run(lh.test.args("student attempt status 10 20 --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"mode\":\"learner\",\"status\":\"absent\",\"course_id\":10,\"quiz_id\":20}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("student attempt status 10 20")) == 0
+        let human = std.sys.Stdio.Capture.stdout_text()?
+        assert human.contains("\"status\"")
+        assert human.contains("\"absent\"")
+        assert human.contains("\"course_id\"")
+        assert human.contains("10")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("student attempt forget 10 20 --json")) == 1
+        let cancelled = std.sys.Stdio.Capture.stdout_text()?
+        assert cancelled.contains("\"code\":\"cancelled\"")
+        assert cancelled.contains("Operation cancelled. Use --yes for non-interactive quiz attempt changes.")
+        assert cancelled.contains("\"cancelled\":true")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Operation cancelled. Use --yes for non-interactive quiz attempt changes.\n"
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("student attempt forget 10 20 --yes --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"mode\":\"learner\",\"course_id\":10,\"quiz_id\":20,\"forgotten\":false}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+test "attempt: start dry-run and opt-in guards make no network requests" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        assert lh.cli.run(lh.test.args("student attempt start 10 20 --dry-run --json")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"data\":{\"mode\":\"learner\",\"operation\":\"start\",\"course_id\":10,\"quiz_id\":20,\"dry_run\":true,\"options\":{}}}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("student attempt start 10 20 --json")) == 1
+        let cancelled = std.sys.Stdio.Capture.stdout_text()?
+        assert cancelled.contains("\"code\":\"cancelled\"")
+        assert cancelled.contains("Operation cancelled. Use --yes for non-interactive quiz attempt changes.")
+        assert cancelled.contains("\"cancelled\":true")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Operation cancelled. Use --yes for non-interactive quiz attempt changes.\n"
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("student attempt start 10 20 --yes --json")) == 1
+        let refused = std.sys.Stdio.Capture.stdout_text()?
+        assert refused.contains("\"code\":\"refused\"")
+        assert refused.contains("Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Refusing to change a graded attempt without --allow-real-graded-attempt. Pass --allow-real-graded-attempt to confirm this remote write.\n"
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+priv fn finish_reply(saved: str) -> Vec<u8> {
+    std.bytes.of_str("<script>function d2l_Onload() {\r\nD2L.WebComponentsReady.then(function() {\r\nUI.OnPageLoad().Trigger();\r\nparent.infoFrame.UpdateSaved(${saved});\r\nDoConfirmSubmitAuto(20,30,1,'',0);\r\n});\r\n}\r\n</script>")
+}
+
+test "attempt: the final save may only leave blank questions unsaved" {
+    let page = [101u64, 102, 103].to_vec()
+    let blank = [103u64].to_vec()
+    assert lh.attempt_submit.check_finish_reply(finish_reply("'101,102,103',''"), 20, 30, 1, page.clone(), blank.clone())
+    assert lh.attempt_submit.check_finish_reply(finish_reply("'101,102','103'"), 20, 30, 1, page.clone(), blank.clone())
+    assert !lh.attempt_submit.check_finish_reply(finish_reply("'101','102,103'"), 20, 30, 1, page.clone(), blank.clone())
+    assert !lh.attempt_submit.check_finish_reply(finish_reply("'101,999','103'"), 20, 30, 1, page.clone(), blank.clone())
+    assert !lh.attempt_submit.check_finish_reply(finish_reply("'101,102','103'"), 20, 31, 1, page, blank)
+}

@@ -708,6 +708,20 @@ pub fn safe_display_text_str(value: str, fallback: str, max_len: u64) -> str {
     compact
 }
 
+// Prose such as an announcement or a description: whitespace runs become one space,
+// unprintable characters are dropped and overlong text is shortened, never blanked.
+pub fn body_text(value: str, max_len: u64) -> str {
+    let out = ""
+    for c in value.chars() {
+        if std.text.is_whitespace(c) {
+            out.push(" ")
+        } else if char_is_printable(c) {
+            std.text.push_char(mut out, c)
+        }
+    }
+    short_text(collapse_whitespace(out), max_len)
+}
+
 pub fn safe_display_text(value: std.json.Value, fallback: str, max_len: u64) -> str {
     let text = value.as_str() ?? return fallback.clone()
     safe_display_text_str(text.clone(), fallback, max_len)
@@ -854,57 +868,8 @@ fn strip_tags(text: str) -> str {
     out
 }
 
-fn normalize_control_runs(text: str) -> str {
-    let out = ""
-    let run = false
-    for c in text.chars() {
-        if c == '\r' || c == '\n' || c == '\t' || c == 12 || c == 11 {
-            if !run {
-                out.push(" ")
-                run = true
-            }
-        } else {
-            std.text.push_char(mut out, c)
-            run = false
-        }
-    }
-    out
-}
-
-fn has_bad_control(text: str) -> bool {
-    for c in text.chars() {
-        if c == '\r' || c == '\n' || c == '\t' || c == 12 || c == 11 {
-            return true
-        }
-        if !char_is_printable(c) {
-            let is_ws = if std.text.Char.check(c) is .Some(ch) { std.text.is_whitespace(ch) } else { false }
-            if !is_ws { return true }
-        }
-    }
-    false
-}
-
-pub fn strip_tags_only(text: str) -> str {
-    strip_tags(text.clone())
-}
-
-pub fn strip_tags_collapse(text: str) -> str {
-    let stripped = strip_tags(text.clone())
-    collapse_whitespace(stripped)
-}
-
 pub fn strip_html_text(text: str) -> str {
-    if text.is_empty() || std.text.char_count(text.clone()) > 4096 {
-        return "".clone()
-    }
-    let without_tags = strip_tags(text.clone())
-    let spaced = normalize_control_runs(without_tags.clone())
-    let decoded = html_unescape(spaced.clone()).trim()
-    if has_bad_control(decoded.clone()) {
-        return "".clone()
-    }
-    let normalized = collapse_whitespace(decoded.clone())
-    safe_display_text_str(normalized, "", 4096)
+    body_text(html_unescape(strip_tags(text.clone())), 4096)
 }
 
 pub fn strip_html_value(value: std.json.Value) -> str {

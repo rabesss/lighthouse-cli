@@ -73,7 +73,7 @@ priv fn parse_verify_args(args: Vec<str>) -> VerifyParse {
     })
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -163,7 +163,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         ),
         .Ok(value) => value,
     }
-    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.attempt.open_readonly_api() {
         .Ok(value) => value,
         .Err(_) => return lh.attempt.attempt_failure(
             "session_expired",
@@ -172,7 +172,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let actor = match lh.attempt.page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+    let actor = match lh.attempt.page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => return lh.attempt.attempt_failure(
             code,
@@ -203,7 +203,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .None
     }
     match verify_submission(
-        lh.transport.clone_config(cfg.clone()),
         api,
         parsed.course_id,
         parsed.quiz_id,
@@ -241,7 +240,6 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 )
             }
             match read_learner_timer(
-                lh.transport.clone_config(cfg.clone()),
                 api,
                 parsed.course_id,
                 parsed.quiz_id,
@@ -329,7 +327,6 @@ priv enum SubmissionCheck {
 }
 
 priv fn verify_submission(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -339,7 +336,6 @@ priv fn verify_submission(
     let listing_path = "/d2l/lms/quizzing/user/quiz_submissions.d2l?ou=${course_id}&qi=${quiz_id}"
     let listing_headers = lh.attempt.document_headers("".clone(), true)
     let listing_body = match lh.attempt.fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         listing_path,
         listing_headers,
@@ -371,7 +367,6 @@ priv fn verify_submission(
     let receipt_headers = lh.attempt.document_headers(receipt_referer, true)
     let receipt_path = "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?qi=${quiz_id}&ai=${attempt_id}&isInPopup=0&isTimeUp=0&isprv=0&dnb=0&cfql=0&cft=&fromQB=0&d2l_body_type=1&ou=${course_id}"
     let receipt_body = match lh.attempt.fetch_page_detail(
-        lh.transport.clone_config(cfg),
         api,
         receipt_path,
         receipt_headers,
@@ -481,7 +476,6 @@ priv fn timer_route(course_id: u64, quiz_id: u64, attempt_id: u64) -> str {
 }
 
 priv fn fetch_timer_page(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     path: str,
     headers: str,
@@ -490,7 +484,6 @@ priv fn fetch_timer_page(
     let cookie = lh.store.cookie_header(api.cookies.clone())
     let empty = Vec.new<u8>()
     let response = lh.transport.http_send(
-        lh.transport.clone_config(cfg),
         "GET",
         lh.transport.lighthouse_origin(),
         path,
@@ -527,7 +520,6 @@ priv fn fetch_timer_page(
 }
 
 priv fn read_learner_timer(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -541,7 +533,6 @@ priv fn read_learner_timer(
     let headers = lh.attempt.document_headers(referer, true)
     let path = timer_route(course_id, quiz_id, attempt_id)
     let fetched = match fetch_timer_page(
-        lh.transport.clone_config(cfg),
         api,
         path,
         headers,

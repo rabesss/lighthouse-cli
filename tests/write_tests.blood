@@ -1,0 +1,375 @@
+namespace lh.tests
+
+test "write: submit requires a file, yes and opt-in before network" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let file = "${t.path()}/essay.txt"
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("hello"))?
+
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${t.path()}/missing.txt --yes --allow-real-submission --json")) == 1
+        let missing = std.sys.Stdio.Capture.stdout_text()?
+        assert missing.contains("\"ok\":false")
+        assert missing.contains("\"code\":\"validation\"")
+        assert missing.contains("\"message\":\"File not found.\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: File not found.\n"
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --json")) == 1
+        let no_yes = std.sys.Stdio.Capture.stdout_text()?
+        assert no_yes.contains("\"code\":\"refused\"")
+        assert no_yes.contains("Refusing to submit without --yes in non-interactive mode. Use --yes flag to confirm.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Refusing to submit without --yes in non-interactive mode. Use --yes flag to confirm.\n"
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --json")) == 1
+        let no_opt_in = std.sys.Stdio.Capture.stdout_text()?
+        assert no_opt_in.contains("\"code\":\"refused\"")
+        assert no_opt_in.contains("Refusing to submit without --allow-real-submission. Pass --allow-real-submission to confirm this remote write.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Refusing to submit without --allow-real-submission. Pass --allow-real-submission to confirm this remote write.\n"
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+test "write: submit dry-run resolves destination and refuses non-file assignments" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let file = "${t.path()}/essay.txt"
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("hello"))?
+        let enr = "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}}}]}"
+        let folders = "{\"Objects\":[{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":0}]}"
+        let detail = "{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":0}"
+        lh.test.Script.reply(200, "", enr.clone())
+        lh.test.Script.reply(200, "", folders.clone())
+        lh.test.Script.reply(200, "", detail.clone())
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --dry-run --json")) == 0
+        let doc = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"dry_run\":true")
+        assert doc.contains("\"course_id\":10")
+        assert doc.contains("\"course_name\":\"Circuits\"")
+        assert doc.contains("\"folder_id\":801")
+        assert doc.contains("\"folder_name\":\"Assignment 1\"")
+        assert doc.contains("\"folder_verified\":true")
+        assert doc.contains("\"file\":{\"name\":\"essay.txt\",\"size_bytes\":5}")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 3
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/enrollments/myenrollments/"
+        assert lh.test.Script.request(1).url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/dropbox/folders/"
+        assert lh.test.Script.request(2).url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/dropbox/folders/801"
+        assert lh.test.Script.request(0).kind == "http"
+        assert lh.test.Script.request(1).kind == "http"
+        assert lh.test.Script.request(2).kind == "http"
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", enr)
+        lh.test.Script.reply(200, "", folders)
+        lh.test.Script.reply(200, "", detail)
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --dry-run")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Would submit to 'Assignment 1' in 'Circuits'.\n  File: essay.txt (5 bytes)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 3
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}}}]}")
+        lh.test.Script.reply(200, "", "{\"Objects\":[{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":1}]}")
+        lh.test.Script.reply(200, "", "{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":1}")
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --allow-real-submission --json")) == 1
+        let refused = std.sys.Stdio.Capture.stdout_text()?
+        assert refused.contains("\"code\":\"refused\"")
+        assert refused.contains("This assignment takes a text submission, not a file. Nothing was submitted; enter the text on Brightspace.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: This assignment takes a text submission, not a file. Nothing was submitted; enter the text on Brightspace.\n"
+        assert lh.test.Script.request_count() == 3
+        assert lh.test.Script.request(2).url.ends_with("/dropbox/folders/801")
+    }
+}
+
+test "write: submit uploads once and does not retry a lost reply" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let file = "${t.path()}/essay.txt"
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("hello"))?
+        let enr = "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}}}]}"
+        let folders = "{\"Objects\":[{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":0}]}"
+        let detail = "{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":0}"
+        lh.test.Script.reply(200, "", enr.clone())
+        lh.test.Script.reply(200, "", folders.clone())
+        lh.test.Script.reply(200, "", detail.clone())
+        lh.test.Script.reply(200, "", "{\"submissionId\":9001,\"submittedAt\":\"2026-05-10T14:30:00Z\"}")
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --allow-real-submission --json")) == 0
+        let doc = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"ok\":true")
+        assert doc.contains("\"submission_id\":9001")
+        assert doc.contains("\"folder_id\":801")
+        assert doc.contains("\"folder_name\":\"Assignment 1\"")
+        assert doc.contains("\"course_id\":10")
+        assert doc.contains("\"course_name\":\"Circuits\"")
+        assert doc.contains("\"file\":{\"name\":\"essay.txt\",\"size_bytes\":5}")
+        assert doc.contains("\"submitted_at\":\"2026-05-10T14:30:00Z\"")
+        assert !lh.test.leaks_cookie(doc)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 4
+        let uploads: u64 = 0
+        let uploads_i: u64 = 0
+        while uploads_i < lh.test.Script.request_count() {
+            if lh.test.Script.request(uploads_i).kind == "upload" { uploads += 1 }
+            uploads_i += 1
+        }
+        assert uploads == 1
+        let upload = lh.test.Script.request(3)
+        assert upload.kind == "upload"
+        assert upload.method == "POST"
+        assert upload.url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/dropbox/folders/801/submissions/mysubmissions/"
+        assert upload.file_path.ends_with("/essay.txt")
+        assert upload.file_size == 5
+        assert upload.headers.contains("Content-Type: multipart/mixed; boundary=----lighthouseFormBoundary")
+        assert upload.headers.contains("Content-Length: ")
+        assert upload.headers.contains("Cookie: d2lSameSiteCanaryA=SYNTH-A; d2lSameSiteCanaryB=SYNTH-B; d2lSecureSessionVal=SYNTH-SECURE; d2lSessionVal=SYNTH-SESSION\r\n")
+        assert upload.prefix.contains("\"Text\": \"Submitted via lighthouse-cli: essay.txt\"")
+        assert upload.prefix.contains("\"Html\": \"<p>Submitted via lighthouse-cli: essay.txt</p>\"")
+        assert upload.prefix.contains("Content-Type: text/plain\r\nContent-Disposition: form-data; name=\"\"; filename=\"essay.txt\"\r\n\r\n")
+        assert upload.tail.starts_with("\r\n--")
+        assert upload.tail.ends_with("--\r\n")
+        assert upload.body == ""
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", enr.clone())
+        lh.test.Script.reply(200, "", folders.clone())
+        lh.test.Script.reply(200, "", detail.clone())
+        lh.test.Script.fail(-7)
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --allow-real-submission --json")) == 1
+        let unknown = std.sys.Stdio.Capture.stdout_text()?
+        assert unknown.contains("\"code\":\"unknown_outcome\"")
+        assert unknown.contains("Submission outcome is unknown because the connection ended before Lighthouse answered. Verify the assignment status before trying again.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Submission outcome is unknown because the connection ended before Lighthouse answered. Verify the assignment status before trying again.\n"
+        assert lh.test.Script.request_count() == 4
+        assert lh.test.Script.request(3).kind == "upload"
+        assert !lh.test.leaks_cookie(unknown)
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "", enr)
+        lh.test.Script.reply(200, "", folders)
+        lh.test.Script.reply(200, "", detail)
+        lh.test.Script.reply(500, "", "")
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --allow-real-submission --json")) == 1
+        let failed = std.sys.Stdio.Capture.stdout_text()?
+        assert failed.contains("\"code\":\"unknown_outcome\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Submission outcome is unknown because Lighthouse answered with an error (HTTP 500). Verify the assignment status before trying again.\n"
+        assert lh.test.Script.request_count() == 4
+    }
+}
+
+test "write: quiz and assignment create enforce yes and opt-in before network" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --name Midterm --json")) == 1
+        let cancelled = std.sys.Stdio.Capture.stdout_text()?
+        assert cancelled.contains("\"ok\":false")
+        assert cancelled.contains("\"code\":\"cancelled\"")
+        assert cancelled.contains("Creation cancelled. Use --yes for non-interactive creation.")
+        assert cancelled.contains("\"cancelled\":true")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Creation cancelled. Use --yes for non-interactive creation.\n"
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --name Midterm --yes --json")) == 1
+        let refused = std.sys.Stdio.Capture.stdout_text()?
+        assert refused.contains("\"code\":\"refused\"")
+        assert refused.contains("Refusing to create a quiz without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Refusing to create a quiz without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write.\n"
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("instructor assignment create 10 --name Essay --yes --json")) == 1
+        let assignment = std.sys.Stdio.Capture.stdout_text()?
+        assert assignment.contains("\"code\":\"refused\"")
+        assert assignment.contains("Refusing to create an assignment without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write.")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Refusing to create an assignment without --allow-real-assessment-create. Pass --allow-real-assessment-create to confirm this remote write.\n"
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+test "write: quiz create dry-run projects payload without network" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --name Midterm --layout one-way --attempts 2 --dry-run --json")) == 0
+        let one_way = std.sys.Stdio.Capture.stdout_text()?
+        assert one_way.contains("\"ok\":true")
+        assert one_way.contains("\"course_id\":10")
+        assert one_way.contains("\"dry_run\":true")
+        assert one_way.contains("\"operation\":\"create-quiz\"")
+        assert one_way.contains("\"Name\":\"Midterm\"")
+        assert one_way.contains("\"IsActive\":false")
+        assert one_way.contains("\"NumberOfAttemptsAllowed\":2")
+        assert one_way.contains("\"PreventMovingBackwards\":true")
+        assert one_way.contains("\"PagingTypeId\":1")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --name Midterm --layout all --dry-run --json")) == 0
+        let all = std.sys.Stdio.Capture.stdout_text()?
+        assert all.contains("\"Name\":\"Midterm\"")
+        assert all.contains("\"NumberOfAttemptsAllowed\":1")
+        assert all.contains("\"PreventMovingBackwards\":false")
+        assert all.contains("\"PagingTypeId\":0")
+        assert lh.test.Script.request_count() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --dry-run --json")) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"usage\"")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Error: Invalid command arguments. See --help.")
+        assert lh.test.Script.request_count() == 0
+    }
+}
+
+test "write: quiz create fetches CSRF from home and posts the payload" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        let home = "<html><body><script>localStorage.setItem('XSRF.Token', 'synthetic-csrf-Token_AbC123._~+/=-');</script></body></html>"
+        let created = "{\"QuizId\":555,\"Name\":\"Midterm\",\"IsActive\":false}"
+        lh.test.Script.reply(200, "Content-Type: text/html\r\n", home.clone())
+        lh.test.Script.reply(200, "Content-Type: application/json\r\n", created.clone())
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --name Midterm --yes --allow-real-assessment-create --json")) == 0
+        let doc = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("\"ok\":true")
+        assert doc.contains("\"course_id\":10")
+        assert doc.contains("\"QuizId\":555")
+        assert doc.contains("\"Name\":\"Midterm\"")
+        assert doc.contains("\"IsActive\":false")
+        assert !lh.test.leaks_cookie(doc)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert lh.test.Script.request_count() == 2
+        let csrf_req = lh.test.Script.request(0)
+        assert csrf_req.kind == "http"
+        assert csrf_req.method == "GET"
+        assert csrf_req.url == "https://lighthouse.manipal.edu/d2l/home"
+        assert csrf_req.headers.contains("Cookie: d2lSameSiteCanaryA=SYNTH-A; d2lSameSiteCanaryB=SYNTH-B; d2lSecureSessionVal=SYNTH-SECURE; d2lSessionVal=SYNTH-SESSION\r\n")
+        let post_req = lh.test.Script.request(1)
+        assert post_req.kind == "http"
+        assert post_req.method == "POST"
+        assert post_req.url == "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/quizzes/"
+        assert post_req.headers.contains("Content-Type: application/json\r\nX-Csrf-Token: synthetic-csrf-Token_AbC123._~+/=-\r\n")
+        assert post_req.headers.contains("Cookie: d2lSameSiteCanaryA=SYNTH-A; d2lSameSiteCanaryB=SYNTH-B; d2lSecureSessionVal=SYNTH-SECURE; d2lSessionVal=SYNTH-SESSION\r\n")
+        assert post_req.body.contains("\"Name\":\"Midterm\"")
+        assert post_req.body.contains("\"IsActive\":false")
+        assert post_req.body.contains("\"PreventMovingBackwards\":false")
+        assert post_req.body.contains("\"PagingTypeId\":0")
+        assert !lh.test.leaks_cookie(post_req.body)
+
+        lh.test.Script.clear_replies()
+        lh.test.Script.clear_requests()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        lh.test.Script.reply(200, "Content-Type: text/html\r\n", home)
+        lh.test.Script.reply(500, "", "")
+        assert lh.cli.run(lh.test.args("instructor quiz create 10 --name Midterm --yes --allow-real-assessment-create --json")) == 1
+        let failed = std.sys.Stdio.Capture.stdout_text()?
+        assert failed.contains("\"code\":\"unknown_outcome\"")
+        assert failed.contains("Write outcome unknown. Inspect the assessment before retrying.")
+        assert failed.contains("\"course_id\":10")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Write outcome unknown. Inspect the assessment before retrying.\n"
+        assert lh.test.Script.request_count() == 2
+    }
+}

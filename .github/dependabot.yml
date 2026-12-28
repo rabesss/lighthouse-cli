@@ -1,22 +1,8 @@
 version: 2
 updates:
-  - package-ecosystem: "pip"
-    directory: "/"
-    # The fixed package set of the last Python CLI; the comparison needs it unchanged.
-    exclude-paths:
-      - "tests/**"
-    # Monthly: each grouped PR runs CI, so weekly runs cost minutes for little
-    # gain. Security updates are not bound to this schedule.
-    schedule:
-      interval: "monthly"
-    # Burn-in: let new upstream releases settle for a week before proposing
-    # them, which filters most yanked/patch-on-patch churn.
-    cooldown:
-      default-days: 7
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
-    # github-actions supports only `default-days` (no semver-specific days).
     cooldown:
       default-days: 7

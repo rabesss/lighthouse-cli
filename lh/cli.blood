@@ -1096,7 +1096,6 @@ priv fn print_login_next_steps() needs { std.sys.Stdio, std.sys.Poll, std.sys.Si
 }
 
 priv fn persist_session(
-    cfg: lh.transport.Config,
     json_output: bool,
     cookies: lh.store.CookieSet,
     save_credentials: bool,
@@ -1132,7 +1131,6 @@ priv fn persist_session(
     }
     let cookie = lh.store.cookie_header(cookies.clone())
     let probe = lh.transport.http_get(
-        lh.transport.clone_config(cfg),
         origin,
         "/d2l/api/lp/1.47/users/whoami",
         cookie,
@@ -1198,7 +1196,7 @@ priv fn emit_login_success(json_output: bool, show_next_steps: bool) -> u8 needs
     0
 }
 
-fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+fn run_login(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1284,7 +1282,6 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .Match(_) => {
                 emit_err_line(lh.renewal.stored_notice())
                 let outcome = lh.renewal.renew(
-                    lh.transport.clone_config(cfg),
                     false,
                     creds.username.clone(),
                     creds.password.clone(),
@@ -1327,7 +1324,6 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         }
     }
     let outcome = lh.sso.login(
-        lh.transport.clone_config(cfg),
         creds.username.clone(),
         creds.password.clone(),
         method,
@@ -1338,7 +1334,6 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     )
     match outcome {
         .Success(cookies) => persist_session(
-            cfg,
             parsed.json_output,
             cookies,
             parsed.save_credentials,
@@ -1352,7 +1347,7 @@ fn run_login(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
 }
 
-fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+fn run_verify(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1383,14 +1378,14 @@ fn run_verify(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok => (),
         .Failed(code) => return code,
     }
-    let outcome = lh.sso.verify_pending(lh.transport.clone_config(cfg), code)
+    let outcome = lh.sso.verify_pending(code)
     match outcome {
-        .Success(cookies) => persist_session(cfg, parsed.json_output, cookies, false, "", "", false),
+        .Success(cookies) => persist_session(parsed.json_output, cookies, false, "", "", false),
         .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
     }
 }
 
-fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+fn run_mfa_methods(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1420,7 +1415,6 @@ fn run_mfa_methods(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Interrupted => return auth_interrupted(parsed.json_output),
     }
     let outcome = lh.sso.probe_methods(
-        lh.transport.clone_config(cfg),
         creds.username,
         creds.password,
     )
@@ -1502,7 +1496,6 @@ priv fn status_success_output(
 }
 
 priv fn run_status_renewal(
-    cfg: lh.transport.Config,
     json_output: bool,
     had_names: Vec<str>,
 ) -> u8 needs {
@@ -1512,7 +1505,7 @@ priv fn run_status_renewal(
     lh.native.Native,
     std.sys.Clock,
 } {
-    let outcome = lh.renewal.renew(lh.transport.clone_config(cfg.clone()), true, "", "", false)
+    let outcome = lh.renewal.renew(true, "", "", false)
     match outcome {
         .Unavailable => {
             let details = std.json.encode(StatusFailureDetails {
@@ -1555,7 +1548,6 @@ priv fn run_status_renewal(
             let origin = lh.transport.lighthouse_origin()
             let cookie = lh.store.cookie_header(cookies.clone())
             let probe = lh.transport.http_get(
-                lh.transport.clone_config(cfg),
                 origin,
                 "/d2l/api/lp/1.47/users/whoami",
                 cookie,
@@ -1590,7 +1582,6 @@ priv fn run_status_renewal(
 }
 
 priv fn persist_refresh(
-    cfg: lh.transport.Config,
     json_output: bool,
     cookies: lh.store.CookieSet,
 ) -> u8 needs {
@@ -1613,7 +1604,6 @@ priv fn persist_refresh(
     }
     let header = lh.store.cookie_header(cookies)
     let probe = lh.transport.http_get(
-        lh.transport.clone_config(cfg),
         origin,
         "/d2l/api/lp/1.47/users/whoami",
         header,
@@ -1643,7 +1633,7 @@ priv fn persist_refresh(
     0
 }
 
-fn run_refresh(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+fn run_refresh(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1678,7 +1668,7 @@ fn run_refresh(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let outcome = lh.refresh.extract_cookies(port)
     match outcome {
         .Failed(msg) => auth_failure(parsed.json_output, auth_failure_code(msg.clone()), msg),
-        .Ok(cookies) => persist_refresh(cfg, parsed.json_output, cookies),
+        .Ok(cookies) => persist_refresh(parsed.json_output, cookies),
     }
 }
 
@@ -1917,7 +1907,7 @@ priv fn human_table(columns: Vec<str>, rows: Vec<Vec<str>>) -> str {
     out
 }
 
-priv fn run_semester(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_semester(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
@@ -1936,7 +1926,7 @@ priv fn run_semester(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         .Ok(v) => v,
         .Invalid => return usage_error(args, 2, "lh semester list [--json]", "lh semester list", 2),
     }
-    let result = lh.reads.semesters(lh.transport.clone_config(cfg))
+    let result = lh.reads.semesters()
     if json_output {
         return emit_read_result(true, result, "{\"semesters\":[]}")
     }
@@ -2065,7 +2055,7 @@ priv fn setup_matches(course: lh.api.CourseHit, token: str) -> bool {
     lower_name.contains(lower_token.clone())
 }
 
-priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_config_course(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() <= 3 && has_help_flag(args, 2) {
@@ -2157,7 +2147,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             i += 1
         }
         if course.is_empty() { return usage_error(args,3,"lh config course add COURSE [--semester LABEL] [--json]","lh config course add",2) }
-        let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
+        let api = match lh.api.open() { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let needle = course.trim()
         let match_id = 0
@@ -2198,7 +2188,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
             .Ok(v) => v,
             .Invalid => return usage_error(args,3,"lh config course setup [--json]","lh config course setup",2),
         }
-        let api = match lh.api.open(lh.transport.clone_config(cfg.clone())) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
+        let api = match lh.api.open() { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let courses = match lh.api.enrolled_courses(mut api) { .Ok(v)=>v, .Err(msg)=>return read_failure(json_output,msg,courses_details) }
         let existing = lh.courseconf.load_entries()
         let reader = std.io.StdinLineReader.new(std.io.Options.default())
@@ -2311,7 +2301,7 @@ priv fn run_config_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs 
     usage_error(args, 2, "lh config course [OPTIONS] COMMAND [ARGS]...", "lh config course", 2)
 }
 
-priv fn run_config(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_config(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
@@ -2321,7 +2311,7 @@ priv fn run_config(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if args.len() < 2 || args[1] != "course" {
         return usage_error(args, 1, "lh config [OPTIONS] COMMAND [ARGS]...", "lh config", 2)
     }
-    run_config_course(args, cfg)
+    run_config_course(args)
 }
 
 priv fn parse_course_list(args: Vec<str>, from: u64) -> Option<(str, bool, bool)> {
@@ -2344,18 +2334,18 @@ priv fn parse_course_list(args: Vec<str>, from: u64) -> Option<(str, bool, bool)
     .Some((semester, tracked, json_output))
 }
 
-priv fn run_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_course(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() >= 2 {
         if args[1] == "sections" {
-            return run_role_leaf(args, 2, cfg, 1, "sections".clone(), "lh course sections COURSE [OPTIONS]".clone(), "lh course sections".clone())
+            return run_role_leaf(args, 2, 1, "sections".clone(), "lh course sections COURSE [OPTIONS]".clone(), "lh course sections".clone())
         }
         if args[1] == "group-categories" {
-            return run_role_leaf(args, 2, cfg, 1, "group_categories".clone(), "lh course group-categories COURSE [OPTIONS]".clone(), "lh course group-categories".clone())
+            return run_role_leaf(args, 2, 1, "group_categories".clone(), "lh course group-categories COURSE [OPTIONS]".clone(), "lh course group-categories".clone())
         }
         if args[1] == "groups" {
-            return run_role_leaf(args, 2, cfg, 2, "groups".clone(), "lh course groups COURSE CATEGORY [OPTIONS]".clone(), "lh course groups".clone())
+            return run_role_leaf(args, 2, 2, "groups".clone(), "lh course groups COURSE CATEGORY [OPTIONS]".clone(), "lh course groups".clone())
         }
     }
     if args.len() < 2 || args[1] != "list" {
@@ -2368,7 +2358,7 @@ priv fn run_course(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if has_help_flag(args, 2) { emit_out("Usage: lh course list [OPTIONS]\n\nOptions:\n  -s, --semester TEXT  Filter by semester label.\n  --tracked            Show only tracked courses.\n  --json               Output this command's JSON result.\n  --help               Show this message and exit.\n"); return 0 }
     let parsed = parse_course_list(args.clone(), 2)
     let (semester, tracked, json_output) = parsed ?? return usage_error(args, 2, "lh course list [OPTIONS]", "lh course list", 2)
-    let result = lh.reads.courses(lh.transport.clone_config(cfg), semester, tracked)
+    let result = lh.reads.courses(semester, tracked)
     if json_output { return emit_read_result(true, result, "{\"courses\":[]}") }
     match result {
         .Err(msg) => read_failure(false, msg, "{\"semesters\":[]}"),
@@ -2466,18 +2456,18 @@ priv fn render_content_nodes(value: std.json.Value, depth: u64, mut out: str) {
     }
 }
 
-priv fn run_content(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_content(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() >= 2 && (args[1] == "download" || args[1] == "sync") {
-        return lh.download.run(args, cfg)
+        return lh.download.run(args)
     }
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") { emit_out("Usage: lh content [OPTIONS] COMMAND [ARGS]...\n\nCommands:\n  show      Show the content tree for a course.\n  download  Download course content files.\n  sync      Incrementally sync new or changed files.\n\nOptions:\n  --help  Show this message and exit.\n"); return 0 }
     if args[1] != "show" { return usage_error(args,1,"lh content [OPTIONS] COMMAND [ARGS]...","lh content",2) }
     if has_help_flag(args,2) { emit_out("Usage: lh content show COURSE [--json]\n\n  Show the content tree for a course.\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n"); return 0 }
     let parsed = parse_one_course_json(args.clone(), 2) ?? return usage_error(args,2,"lh content show COURSE [--json]","lh content show",2)
     let (course, json_output) = parsed
-    let result = lh.reads.content(lh.transport.clone_config(cfg), course)
+    let result = lh.reads.content(course)
     match result {
         .Ok(value) => {
             if json_output {
@@ -2780,7 +2770,7 @@ priv fn render_collection_item(value: std.json.Value, kind: str, title: str, sin
     0
 }
 
-priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, title: str, collection_key: str, col_name: str) -> u8 needs {
+priv fn run_collection(args: Vec<str>, kind: str, title: str, collection_key: str, col_name: str) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     let group = args[0].clone()
@@ -2799,7 +2789,7 @@ priv fn run_collection(args: Vec<str>, cfg: lh.transport.Config, kind: str, titl
         else { return usage_error(args,2,"lh $group list [COURSE] [--json]","lh $group list",2) }
         i += 1
     }
-    let result = lh.reads.course_collection(lh.transport.clone_config(cfg), course.clone(), kind.clone())
+    let result = lh.reads.course_collection(course.clone(), kind.clone())
     match result {
         .Ok(data) => {
             if data.budget_error is .Some(budget_message) {
@@ -3195,7 +3185,6 @@ priv fn role_route_is_paged(route: str) -> bool {
 priv fn run_role_leaf(
     args: Vec<str>,
     from: u64,
-    cfg: lh.transport.Config,
     count: u64,
     route: str,
     usage: str,
@@ -3215,13 +3204,13 @@ priv fn run_role_leaf(
     let course = ids[0]
     let result = if route == "student_history" {
         let folder = ids[1]
-        lh.role.fetch_assignment_history(lh.transport.clone_config(cfg), course, folder)
+        lh.role.fetch_assignment_history(course, folder)
     } else if role_route_is_paged(route.clone()) {
         let path = role_path(route.clone(), ids.clone())
-        lh.role.fetch_paged(lh.transport.clone_config(cfg), path)
+        lh.role.fetch_paged(path)
     } else {
         let path = role_path(route.clone(), ids.clone())
-        lh.role.fetch_single(lh.transport.clone_config(cfg), path)
+        lh.role.fetch_single(path)
     }
     match result {
         .Ok(data) => {
@@ -3244,7 +3233,7 @@ priv fn run_role_leaf(
     }
 }
 
-priv fn run_assessment(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_assessment(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
@@ -3256,10 +3245,10 @@ priv fn run_assessment(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         if args.len() >= 3 {
             let leaf = args[2]
             if leaf == "list" {
-                return run_role_leaf(args, 3, cfg, 1, "quiz_list".clone(), "lh assessment quiz list COURSE [OPTIONS]".clone(), "lh assessment quiz list".clone())
+                return run_role_leaf(args, 3, 1, "quiz_list".clone(), "lh assessment quiz list COURSE [OPTIONS]".clone(), "lh assessment quiz list".clone())
             }
             if leaf == "show" {
-                return run_role_leaf(args, 3, cfg, 2, "quiz_show".clone(), "lh assessment quiz show COURSE QUIZ [OPTIONS]".clone(), "lh assessment quiz show".clone())
+                return run_role_leaf(args, 3, 2, "quiz_show".clone(), "lh assessment quiz show COURSE QUIZ [OPTIONS]".clone(), "lh assessment quiz show".clone())
             }
         }
         if args.len() == 2 || has_help_flag(args, 2) {
@@ -3272,10 +3261,10 @@ priv fn run_assessment(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         if args.len() >= 3 {
             let leaf = args[2]
             if leaf == "list" {
-                return run_role_leaf(args, 3, cfg, 1, "assignment_list".clone(), "lh assessment assignment list COURSE [OPTIONS]".clone(), "lh assessment assignment list".clone())
+                return run_role_leaf(args, 3, 1, "assignment_list".clone(), "lh assessment assignment list COURSE [OPTIONS]".clone(), "lh assessment assignment list".clone())
             }
             if leaf == "show" {
-                return run_role_leaf(args, 3, cfg, 2, "assignment_show".clone(), "lh assessment assignment show COURSE FOLDER [OPTIONS]".clone(), "lh assessment assignment show".clone())
+                return run_role_leaf(args, 3, 2, "assignment_show".clone(), "lh assessment assignment show COURSE FOLDER [OPTIONS]".clone(), "lh assessment assignment show".clone())
             }
         }
         if args.len() == 2 || has_help_flag(args, 2) {
@@ -3287,7 +3276,7 @@ priv fn run_assessment(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     return usage_error(args, 1, "lh assessment [OPTIONS] COMMAND [ARGS]...", "lh assessment", 2)
 }
 
-priv fn run_survey(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_survey(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
@@ -3296,15 +3285,15 @@ priv fn run_survey(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let sub = args[1]
     if sub == "list" {
-        return run_role_leaf(args, 2, cfg, 1, "survey_list".clone(), "lh survey list COURSE [OPTIONS]".clone(), "lh survey list".clone())
+        return run_role_leaf(args, 2, 1, "survey_list".clone(), "lh survey list COURSE [OPTIONS]".clone(), "lh survey list".clone())
     }
     if sub == "show" {
-        return run_role_leaf(args, 2, cfg, 2, "survey_show".clone(), "lh survey show COURSE SURVEY [OPTIONS]".clone(), "lh survey show".clone())
+        return run_role_leaf(args, 2, 2, "survey_show".clone(), "lh survey show COURSE SURVEY [OPTIONS]".clone(), "lh survey show".clone())
     }
     return usage_error(args, 1, "lh survey [OPTIONS] COMMAND [ARGS]...", "lh survey", 2)
 }
 
-priv fn run_checklist(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_checklist(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
@@ -3313,18 +3302,18 @@ priv fn run_checklist(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let sub = args[1]
     if sub == "list" {
-        return run_role_leaf(args, 2, cfg, 1, "checklist_list".clone(), "lh checklist list COURSE [OPTIONS]".clone(), "lh checklist list".clone())
+        return run_role_leaf(args, 2, 1, "checklist_list".clone(), "lh checklist list COURSE [OPTIONS]".clone(), "lh checklist list".clone())
     }
     if sub == "show" {
-        return run_role_leaf(args, 2, cfg, 2, "checklist_show".clone(), "lh checklist show COURSE CHECKLIST [OPTIONS]".clone(), "lh checklist show".clone())
+        return run_role_leaf(args, 2, 2, "checklist_show".clone(), "lh checklist show COURSE CHECKLIST [OPTIONS]".clone(), "lh checklist show".clone())
     }
     if sub == "items" {
-        return run_role_leaf(args, 2, cfg, 2, "checklist_items".clone(), "lh checklist items COURSE CHECKLIST [OPTIONS]".clone(), "lh checklist items".clone())
+        return run_role_leaf(args, 2, 2, "checklist_items".clone(), "lh checklist items COURSE CHECKLIST [OPTIONS]".clone(), "lh checklist items".clone())
     }
     return usage_error(args, 1, "lh checklist [OPTIONS] COMMAND [ARGS]...", "lh checklist", 2)
 }
 
-priv fn run_discussion(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_discussion(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
@@ -3333,31 +3322,31 @@ priv fn run_discussion(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let sub = args[1]
     if sub == "forums" {
-        return run_role_leaf(args, 2, cfg, 1, "discussion_forums".clone(), "lh discussion forums COURSE [OPTIONS]".clone(), "lh discussion forums".clone())
+        return run_role_leaf(args, 2, 1, "discussion_forums".clone(), "lh discussion forums COURSE [OPTIONS]".clone(), "lh discussion forums".clone())
     }
     if sub == "topics" {
-        return run_role_leaf(args, 2, cfg, 2, "discussion_topics".clone(), "lh discussion topics COURSE FORUM [OPTIONS]".clone(), "lh discussion topics".clone())
+        return run_role_leaf(args, 2, 2, "discussion_topics".clone(), "lh discussion topics COURSE FORUM [OPTIONS]".clone(), "lh discussion topics".clone())
     }
     if sub == "posts" {
-        return run_role_leaf(args, 2, cfg, 3, "discussion_posts".clone(), "lh discussion posts COURSE FORUM TOPIC [OPTIONS]".clone(), "lh discussion posts".clone())
+        return run_role_leaf(args, 2, 3, "discussion_posts".clone(), "lh discussion posts COURSE FORUM TOPIC [OPTIONS]".clone(), "lh discussion posts".clone())
     }
     if sub == "post" {
-        return run_role_leaf(args, 2, cfg, 4, "discussion_post".clone(), "lh discussion post COURSE FORUM TOPIC POST [OPTIONS]".clone(), "lh discussion post".clone())
+        return run_role_leaf(args, 2, 4, "discussion_post".clone(), "lh discussion post COURSE FORUM TOPIC POST [OPTIONS]".clone(), "lh discussion post".clone())
     }
     return usage_error(args, 1, "lh discussion [OPTIONS] COMMAND [ARGS]...", "lh discussion", 2)
 }
 
-priv fn run_classlist(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_classlist(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
         emit_out("Usage: lh classlist COURSE [OPTIONS]\n\nOptions:\n  --json  Output this command's JSON result.\n  --help  Show this message and exit.\n")
         return 0
     }
-    return run_role_leaf(args, 1, cfg, 1, "classlist".clone(), "lh classlist COURSE [OPTIONS]".clone(), "lh classlist".clone())
+    return run_role_leaf(args, 1, 1, "classlist".clone(), "lh classlist COURSE [OPTIONS]".clone(), "lh classlist".clone())
 }
 
-priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_instructor(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
     std.sys.Poll, std.sys.Signals,
 } {
@@ -3367,19 +3356,19 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let sub = args[1]
     if sub == "preview" {
-        return lh.preview.run(args, lh.transport.clone_config(cfg.clone()))
+        return lh.preview.run(args)
     }
     if sub == "quiz" {
         if args.len() >= 3 {
             let leaf = args[2]
             if leaf == "create" {
-                return lh.assess.run_quiz_create(args, lh.transport.clone_config(cfg.clone()))
+                return lh.assess.run_quiz_create(args)
             }
             if leaf == "questions" {
-                return run_role_leaf(args, 3, cfg, 2, "instructor_questions".clone(), "lh instructor quiz questions COURSE QUIZ [OPTIONS]".clone(), "lh instructor quiz questions".clone())
+                return run_role_leaf(args, 3, 2, "instructor_questions".clone(), "lh instructor quiz questions COURSE QUIZ [OPTIONS]".clone(), "lh instructor quiz questions".clone())
             }
             if leaf == "attempts" {
-                return run_role_leaf(args, 3, cfg, 2, "instructor_attempts".clone(), "lh instructor quiz attempts COURSE QUIZ [OPTIONS]".clone(), "lh instructor quiz attempts".clone())
+                return run_role_leaf(args, 3, 2, "instructor_attempts".clone(), "lh instructor quiz attempts COURSE QUIZ [OPTIONS]".clone(), "lh instructor quiz attempts".clone())
             }
         }
         if args.len() == 2 || has_help_flag(args, 2) {
@@ -3390,11 +3379,11 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     if sub == "assignment" {
         if args.len() >= 3 && args[2] == "create" {
-            return lh.assess.run_assignment_create(args, lh.transport.clone_config(cfg.clone()))
+            return lh.assess.run_assignment_create(args)
         }
         if args.len() >= 3 && args[2] == "feedback" {
             if args.len() >= 4 && args[3] == "draft" {
-                return lh.feedback.run(args, lh.transport.clone_config(cfg.clone()))
+                return lh.feedback.run(args)
             }
             if args.len() == 3 || has_help_flag(args, 3) {
                 emit_out(role_group_help("instructor assignment feedback".clone()))
@@ -3403,7 +3392,7 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             return usage_error(args, 3, "lh instructor assignment feedback [OPTIONS] COMMAND [ARGS]...", "lh instructor assignment feedback", 2)
         }
         if args.len() >= 3 && args[2] == "submissions" {
-            return run_role_leaf(args, 3, cfg, 2, "instructor_submissions".clone(), "lh instructor assignment submissions COURSE FOLDER [OPTIONS]".clone(), "lh instructor assignment submissions".clone())
+            return run_role_leaf(args, 3, 2, "instructor_submissions".clone(), "lh instructor assignment submissions COURSE FOLDER [OPTIONS]".clone(), "lh instructor assignment submissions".clone())
         }
         if args.len() == 2 || has_help_flag(args, 2) {
             emit_out(role_group_help("instructor assignment".clone()))
@@ -3414,7 +3403,7 @@ priv fn run_instructor(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     return usage_error(args, 1, "lh instructor [OPTIONS] COMMAND [ARGS]...", "lh instructor", 2)
 }
 
-priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_student(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
     std.sys.Poll, std.sys.Signals,
 } {
@@ -3429,10 +3418,10 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             return 0
         }
         if args.len() >= 3 && args[2] == "images" {
-            return lh.attempt_images.run(args, lh.transport.clone_config(cfg))
+            return lh.attempt_images.run(args)
         }
         if args.len() >= 3 && args[2] == "submit" {
-            return lh.attempt_submit.run(args, lh.transport.clone_config(cfg))
+            return lh.attempt_submit.run(args)
         }
         if args.len() >= 4 && has_help_flag(args, 3) {
             let action = args[2]
@@ -3441,11 +3430,11 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
                 return 0
             }
         }
-        return lh.attempt.run(args, lh.transport.clone_config(cfg))
+        return lh.attempt.run(args)
     }
     if sub == "assignment" {
         if args.len() >= 3 && args[2] == "history" {
-            return run_role_leaf(args, 3, cfg, 2, "student_history".clone(), "lh student assignment history COURSE FOLDER [OPTIONS]".clone(), "lh student assignment history".clone())
+            return run_role_leaf(args, 3, 2, "student_history".clone(), "lh student assignment history COURSE FOLDER [OPTIONS]".clone(), "lh student assignment history".clone())
         }
         if args.len() == 2 || has_help_flag(args, 2) {
             emit_out(role_group_help("student assignment".clone()))
@@ -3456,7 +3445,7 @@ priv fn run_student(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     return usage_error(args, 1, "lh student [OPTIONS] COMMAND [ARGS]...", "lh student", 2)
 }
 
-priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+priv fn run_quiz(args: Vec<str>) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, lh.native.Native, std.sys.Clock,
 } {
     if args.len() < 2 || (args.len() >= 2 && args[1] == "--help") {
@@ -3464,7 +3453,7 @@ priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     if args[1] == "list" {
-        return run_collection(args, cfg, "quizzes".clone(), "Quizzes".clone(), "quizzes".clone(), "Name".clone())
+        return run_collection(args, "quizzes".clone(), "Quizzes".clone(), "quizzes".clone(), "Name".clone())
     }
     if args[1] == "show" {
         if has_help_flag(args,2) {
@@ -3492,7 +3481,7 @@ priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             },
         }
         let selector = positionals[0].clone()
-        match lh.reads.quiz_show(lh.transport.clone_config(cfg), selector.clone(), quiz_id) {
+        match lh.reads.quiz_show(selector.clone(), quiz_id) {
             .Ok(value) => {
                 if json_output {
                     emit_out("${ok_envelope(std.json.encode(value.clone()))}\n")
@@ -3520,7 +3509,7 @@ priv fn run_quiz(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
 }
 
-pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -3544,19 +3533,19 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     if first == "auth" {
-        return run_auth(args, cfg)
+        return run_auth(args)
     }
     if first == "semester" {
-        return run_semester(args, cfg)
+        return run_semester(args)
     }
     if first == "course" {
-        return run_course(args, cfg)
+        return run_course(args)
     }
     if first == "config" {
-        return run_config(args, cfg)
+        return run_config(args)
     }
     if first == "content" {
-        return run_content(args, cfg)
+        return run_content(args)
     }
     if first == "download" || first == "sync" {
         let mapped = Vec.new<str>()
@@ -3567,7 +3556,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             mapped.push(args[i].clone())
             i += 1
         }
-        return run_content(mapped, cfg)
+        return run_content(mapped)
     }
     if first == "submit" {
         let mapped = Vec.new<str>()
@@ -3578,50 +3567,50 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             mapped.push(args[i].clone())
             i += 1
         }
-        return lh.submit.run(mapped, cfg)
+        return lh.submit.run(mapped)
     }
     if first == "grade" {
-        return run_collection(args, cfg, "grades".clone(), "Grades".clone(), "grades".clone(), "Item".clone())
+        return run_collection(args, "grades".clone(), "Grades".clone(), "grades".clone(), "Item".clone())
     }
     if first == "announcement" {
-        return run_collection(args, cfg, "announcements".clone(), "Announcements".clone(), "announcements".clone(), "Title".clone())
+        return run_collection(args, "announcements".clone(), "Announcements".clone(), "announcements".clone(), "Title".clone())
     }
     if first == "calendar" {
-        return run_collection(args, cfg, "events".clone(), "Calendar".clone(), "events".clone(), "Title".clone())
+        return run_collection(args, "events".clone(), "Calendar".clone(), "events".clone(), "Title".clone())
     }
     if first == "assignment" {
         if args.len() >= 2 && args[1] == "submit" {
-            return lh.submit.run(args, cfg)
+            return lh.submit.run(args)
         }
         if args.len() == 1 || (args.len() >= 2 && args[1] == "--help") {
             emit_out(lh.submit.assignment_help())
             return 0
         }
-        return run_collection(args, cfg, "assignments".clone(), "Assignments".clone(), "assignments".clone(), "Name".clone())
+        return run_collection(args, "assignments".clone(), "Assignments".clone(), "assignments".clone(), "Name".clone())
     }
     if first == "quiz" {
-        return run_quiz(args, cfg)
+        return run_quiz(args)
     }
     if first == "assessment" {
-        return run_assessment(args, cfg)
+        return run_assessment(args)
     }
     if first == "survey" {
-        return run_survey(args, cfg)
+        return run_survey(args)
     }
     if first == "checklist" {
-        return run_checklist(args, cfg)
+        return run_checklist(args)
     }
     if first == "discussion" {
-        return run_discussion(args, cfg)
+        return run_discussion(args)
     }
     if first == "classlist" {
-        return run_classlist(args, cfg)
+        return run_classlist(args)
     }
     if first == "instructor" {
-        return run_instructor(args, cfg)
+        return run_instructor(args)
     }
     if first == "student" {
-        return run_student(args, cfg)
+        return run_student(args)
     }
     if has_json_flag(args, 0) {
         emit_out("${fail_envelope("usage", "Invalid command arguments. See --help.")}\n")
@@ -3631,7 +3620,7 @@ pub fn run(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     1
 }
 
-fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+fn run_auth(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -3651,22 +3640,22 @@ fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         return 0
     }
     if sub == "status" {
-        return run_status(args, cfg)
+        return run_status(args)
     }
     if sub == "import-session" {
         return run_import(args)
     }
     if sub == "login" {
-        return run_login(args, cfg)
+        return run_login(args)
     }
     if sub == "verify" {
-        return run_verify(args, cfg)
+        return run_verify(args)
     }
     if sub == "mfa-methods" {
-        return run_mfa_methods(args, cfg)
+        return run_mfa_methods(args)
     }
     if sub == "refresh" {
-        return run_refresh(args, cfg)
+        return run_refresh(args)
     }
     if sub == "totp" {
         return run_totp(args)
@@ -3683,7 +3672,7 @@ fn run_auth(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     1
 }
 
-fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+fn run_status(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -3736,7 +3725,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let current_state = current_unattended()
     if found is .None {
         if current_state.configured {
-            return run_status_renewal(cfg, json_output, Vec.new())
+            return run_status_renewal(json_output, Vec.new())
         }
         let details = std.json.encode(StatusNoCookiesDetails {
             valid: false,
@@ -3752,7 +3741,6 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     let secret = found ?? return 1
     let header = lh.store.cookie_header(secret.cookies)
     let probe = lh.transport.http_get(
-        lh.transport.clone_config(cfg.clone()),
         origin,
         "/d2l/api/lp/1.47/users/whoami",
         header,
@@ -3811,7 +3799,7 @@ fn run_status(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             } else {
                 let state_now = current_unattended()
                 if state_now.configured {
-                    return run_status_renewal(cfg, json_output, names)
+                    return run_status_renewal(json_output, names)
                 }
                 let details = std.json.encode(StatusFailureDetails {
                     valid: false,

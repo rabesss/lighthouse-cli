@@ -207,7 +207,6 @@ priv fn planned_state_json(state: PlannedPageState) -> std.json.Value {
 }
 
 pub fn execute_page_change(
-    cfg: lh.transport.Config,
     api: lh.api.Api,
     course_id: u64,
     quiz_id: u64,
@@ -269,7 +268,6 @@ pub fn execute_page_change(
         .None => return .Failure("unknown_outcome".clone(), lh.attempt.ADVANCE_UNKNOWN_MESSAGE.clone(), true),
     }
     let reply = match lh.attempt.post_page_reply(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         post_path,
         fields,
@@ -308,7 +306,6 @@ pub fn execute_page_change(
     }
     let headers = lh.attempt.document_headers(paths.0.clone(), false)
     let body = match lh.attempt.fetch_page_detail(
-        lh.transport.clone_config(cfg.clone()),
         api,
         target_path,
         headers,
@@ -336,7 +333,7 @@ pub fn execute_page_change(
     .Ok(target_page)
 }
 
-pub fn run_next(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
+pub fn run_next(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     lh.native.Native,
     std.sys.Clock,
@@ -478,7 +475,7 @@ pub fn run_next(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     if cursor.status != "submitted" && lh.attempt.timer_is_up(cursor.timer.clone()) {
         return lh.attempt.attempt_failure("validation", lh.attempt.TIME_UP_MESSAGE, parsed.json_output, .None)
     }
-    let api = match lh.attempt.open_readonly_api(lh.transport.clone_config(cfg.clone())) {
+    let api = match lh.attempt.open_readonly_api() {
         .Ok(value) => value,
         .Err(message) => return lh.attempt.attempt_failure(
             lh.attempt.attempt_error_code(message.clone()),
@@ -487,7 +484,7 @@ pub fn run_next(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
             .None,
         ),
     }
-    let actor = match lh.attempt.page_whoami(lh.transport.clone_config(cfg.clone()), api.clone()) {
+    let actor = match lh.attempt.page_whoami(api.clone()) {
         .Ok(value) => value,
         .Failure(code, message) => return lh.attempt.attempt_failure(code, message, parsed.json_output, .None),
     }
@@ -540,7 +537,6 @@ pub fn run_next(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
         )
     }
     let fetched = match lh.attempt.fetch_write_page(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         parsed.course_id,
         parsed.quiz_id,
@@ -581,7 +577,6 @@ pub fn run_next(args: Vec<str>, cfg: lh.transport.Config) -> u8 needs {
     }
     let hit = lh.attempt.hit_generator(fetched.seed.clone())
     match execute_page_change(
-        lh.transport.clone_config(cfg.clone()),
         api.clone(),
         parsed.course_id,
         parsed.quiz_id,

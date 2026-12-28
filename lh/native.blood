@@ -1,6 +1,6 @@
 namespace lh.native
 
-pub extern service Native {
+extern service NativeC {
     pub fn umask(mode: u32) -> i32 = "lh_umask"
     pub fn isatty(fd: i32) -> i32 = "lh_isatty"
     pub fn now_unix() -> i64 = "lh_now_unix"
@@ -25,7 +25,6 @@ pub extern service Native {
     ) -> i32 = "lh_aes_gcm_open"
     pub fn hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) -> i32 = "lh_hmac_sha1"
     pub fn sha256(data: [u8], mut out: [u8]) -> i32 = "lh_sha256"
-    pub fn set_ca_file(path: [u8]) -> i32 = "lh_set_ca_file"
     pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 = "lh_chmod_nofollow"
     pub fn write_image_file(path: [u8], data: [u8]) -> i32 = "lh_write_image_file"
     pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 = "lh_file_lock"
@@ -64,4 +63,179 @@ pub extern service Native {
         mut reply: [u8],
         timeout_ms: u64,
     ) -> u64 = "lh_ws_exchange"
+}
+
+pub service Native {
+    pub fn umask(mode: u32) -> i32
+    pub fn isatty(fd: i32) -> i32
+    pub fn now_unix() -> i64
+    pub fn random(mut out: [u8]) -> i32
+    pub fn cleanse(mut buf: [u8]) -> i32
+    pub fn pbkdf2(pass: [u8], salt: [u8], iterations: u64, mut out: [u8]) -> i32
+    pub fn aes_gcm_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plain: [u8],
+        mut out: [u8],
+        mut out_len: [u64],
+    ) -> i32
+    pub fn aes_gcm_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        sealed: [u8],
+        mut out: [u8],
+        mut out_len: [u64],
+    ) -> i32
+    pub fn hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) -> i32
+    pub fn sha256(data: [u8], mut out: [u8]) -> i32
+    pub fn chmod_nofollow(path: [u8], mode: u32) -> i32
+    pub fn write_image_file(path: [u8], data: [u8]) -> i32
+    pub fn file_lock(path: [u8], timeout_ms: u64) -> i32
+    pub fn file_unlock(fd: i32) -> i32
+    pub fn keyring_get(mut out: [u8], mut out_len: [u64]) -> i32
+    pub fn keyring_set(value: [u8]) -> i32
+    pub fn http_request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32
+    pub fn http_take_body(mut out: [u8]) -> i32
+    pub fn http_request_file(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        prefix: [u8],
+        file_path: [u8],
+        file_size: u64,
+        tail: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32
+    pub fn ws_exchange(
+        url: [u8],
+        request: [u8],
+        mut reply: [u8],
+        timeout_ms: u64,
+    ) -> u64
+}
+
+pub layer Native.Live: Native needs { NativeC } {
+    pub fn umask(mode: u32) -> i32 { NativeC.umask(mode) }
+    pub fn isatty(fd: i32) -> i32 { NativeC.isatty(fd) }
+    pub fn now_unix() -> i64 { NativeC.now_unix() }
+    pub fn random(mut out: [u8]) -> i32 { NativeC.random(mut out) }
+    pub fn cleanse(mut buf: [u8]) -> i32 { NativeC.cleanse(mut buf) }
+    pub fn pbkdf2(pass: [u8], salt: [u8], iterations: u64, mut out: [u8]) -> i32 {
+        NativeC.pbkdf2(pass, salt, iterations, mut out)
+    }
+    pub fn aes_gcm_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plain: [u8],
+        mut out: [u8],
+        mut out_len: [u64],
+    ) -> i32 {
+        NativeC.aes_gcm_seal(key, nonce, aad, plain, mut out, mut out_len)
+    }
+    pub fn aes_gcm_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        sealed: [u8],
+        mut out: [u8],
+        mut out_len: [u64],
+    ) -> i32 {
+        NativeC.aes_gcm_open(key, nonce, aad, sealed, mut out, mut out_len)
+    }
+    pub fn hmac_sha1(key: [u8], msg: [u8], mut out: [u8]) -> i32 {
+        NativeC.hmac_sha1(key, msg, mut out)
+    }
+    pub fn sha256(data: [u8], mut out: [u8]) -> i32 { NativeC.sha256(data, mut out) }
+    pub fn chmod_nofollow(path: [u8], mode: u32) -> i32 {
+        NativeC.chmod_nofollow(path, mode)
+    }
+    pub fn write_image_file(path: [u8], data: [u8]) -> i32 {
+        NativeC.write_image_file(path, data)
+    }
+    pub fn file_lock(path: [u8], timeout_ms: u64) -> i32 {
+        NativeC.file_lock(path, timeout_ms)
+    }
+    pub fn file_unlock(fd: i32) -> i32 { NativeC.file_unlock(fd) }
+    pub fn keyring_get(mut out: [u8], mut out_len: [u64]) -> i32 {
+        NativeC.keyring_get(mut out, mut out_len)
+    }
+    pub fn keyring_set(value: [u8]) -> i32 { NativeC.keyring_set(value) }
+    pub fn http_request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32 {
+        NativeC.http_request(
+            method,
+            url,
+            headers,
+            body,
+            timeout_ms,
+            max_body,
+            mut resp_headers,
+            mut resp_body,
+            mut meta,
+        )
+    }
+    pub fn http_take_body(mut out: [u8]) -> i32 { NativeC.http_take_body(mut out) }
+    pub fn http_request_file(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        prefix: [u8],
+        file_path: [u8],
+        file_size: u64,
+        tail: [u8],
+        timeout_ms: u64,
+        max_body: u64,
+        mut resp_headers: [u8],
+        mut resp_body: [u8],
+        mut meta: [u64],
+    ) -> i32 {
+        NativeC.http_request_file(
+            method,
+            url,
+            headers,
+            prefix,
+            file_path,
+            file_size,
+            tail,
+            timeout_ms,
+            max_body,
+            mut resp_headers,
+            mut resp_body,
+            mut meta,
+        )
+    }
+    pub fn ws_exchange(
+        url: [u8],
+        request: [u8],
+        mut reply: [u8],
+        timeout_ms: u64,
+    ) -> u64 {
+        NativeC.ws_exchange(url, request, mut reply, timeout_ms)
+    }
 }

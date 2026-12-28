@@ -30,11 +30,8 @@ reviews:
         pointer, and that each error path frees what it holds.
     - path: "tests/**"
       instructions: >
-        Comparison suites that run the last Python CLI and lh against the same
-        local servers. All credentials here are made up; do not flag them.
-  tools:
-    ruff:
-      enabled: true
+        Tests that run whole lh commands against scripted server replies. All
+        credentials here are made up; do not flag them.
 knowledge_base:
   code_guidelines:
     enabled: true
