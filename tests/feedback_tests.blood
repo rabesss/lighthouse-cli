@@ -85,10 +85,12 @@ test "feedback: unconfirmed, published and existing feedback are left alone" {
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"cancelled\"")
         assert lh.test.Script.request_count() == 0
 
-        for submission in [submission_json(3, feedback_json("Done", true)), submission_json(2, feedback_json("Earlier", false))] {
+        let published = submission_json(3, feedback_json("Done", false))
+        let existing = submission_json(2, feedback_json("Earlier", false))
+        for attempt in [(published, "--yes --replace-draft"), (existing, "--yes")] {
             lh.test.begin(t.path())
-            script_checks(submission)
-            assert save_draft(t.path(), "--yes") == 1
+            script_checks(attempt.0)
+            assert save_draft(t.path(), attempt.1) == 1
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"refused\"")
             assert lh.test.Script.request_count() == 3
             assert lh.test.Script.request(2).method == "GET"

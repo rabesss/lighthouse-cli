@@ -1,0 +1,279 @@
+namespace lh.tests
+
+// `lh student attempt` from start to submit against made-up pages: course 10,
+// quiz 20, attempt 30, single-choice questions 101 (o1, o2) and 102 (o3, o4).
+
+const ATTEMPT_DIR: str = "/d2l/lms/quizzing/user/attempt"
+const START_QUERY: str = "?ou=10&isprv=&qi=20&cfql=0&dnb=0&fromQB=0&inProgress=0"
+
+priv fn protection_script() -> str {
+    "<script>var p = \"{\\\"_type\\\":\\\"func\\\",\\\"N\\\":\\\"D2L.LP.Web.Authentication.Xsrf.Init\\\",\\\"P\\\":[\\\"d2l_referrer\\\",\\\"madeuptoken\\\",42]}\";\nD2L.Serialization.JsonDeserializerMin.Deserialize([\"0123456789abcdef0123456789abcdef\",7,1,0]);</script>"
+}
+
+priv fn hidden(name: str, value: str) -> str {
+    "<input type=\"hidden\" name=\"${name}\" value='${value}'>"
+}
+
+priv fn form_state(control_map: str) -> str {
+    let fixed = "${hidden("d2l_controlMapPrev", "")}${hidden("d2l_action", "")}${hidden("d2l_actionparam", "")}"
+    let token = "${hidden("d2l_hitCode", "")}${hidden("d2l_referrer", "madeuptoken")}"
+    "${fixed}${token}${hidden("d2l_controlMap", control_map)}${hidden("d2l_state", "[{},[]]")}"
+}
+
+priv fn summary_page() -> str {
+    "<form>${form_state("[{},{}]")}<button type=\"button\">Start Quiz!</button></form><script>\nvar isImpersonatingRole = false;\nvar canTakeQuiz = true;\nvar startQuiz = true;\nvar continueQuiz = false;\nvar hasPass = false;\n</script>${protection_script()}"
+}
+
+priv fn meta(class_name: str, value: str) -> str {
+    "<div class=\"${class_name}\"><input type=\"hidden\" value=\"${value}\"></div>"
+}
+
+priv fn choice(n: u64, value: str, picked: str) -> str {
+    let checked = if value == picked { "checked" } else { "" }
+    "<input type=\"radio\" id=\"${value}\" name=\"tAtom${n}_1\" value=\"${value}\" ${checked}><label for=\"${value}\">Choice ${value}</label>"
+}
+
+priv fn question(n: u64, first: str, second: str, picked: str) -> str {
+    let saved = if picked.is_empty() { "false" } else { "true" }
+    let ids = "${meta("d2l-quiz-question-object-id", "10${n}")}${meta("d2l-quiz-question-autosave-question-num", "${n}")}${meta("d2l-quiz-question-autosave-page", "1")}"
+    let state = "${meta("d2l-quiz-question-autosave-tid", "${n}")}${meta("d2l-quiz-question-autosave-tvid", "1")}${meta("d2l-quiz-question-autosave-is-saved", saved)}"
+    "<div class=\"d2l-quiz-question-autosave-container\">${ids}${state}<div id=\"d2l_read_element_${n}\">Made-up prompt ${n}</div>${choice(n, first, picked.clone())}${choice(n, second, picked.clone())}</div>"
+}
+
+// The attempt's only page. `one` and `two` are the stored choices, "" for blank.
+priv fn quiz_page(one: str, two: str) -> str {
+    let flag_one: u64 = if one.is_empty() { 0 } else { 1 }
+    let flag_two: u64 = if two.is_empty() { 0 } else { 1 }
+    let route = "${hidden("ou", "10")}${hidden("qi", "20")}${hidden("ai", "30")}${hidden("pg", "1")}${hidden("isprv", "")}${hidden("QuizTabId", "")}"
+    let flags = "${hidden("z_count", "${flag_one + flag_two}")}${hidden("z_one", "${flag_one}")}${hidden("z_two", "${flag_two}")}"
+    let map = "[{\"hd_savedquestions\":[\"z_count\"],\"hdn_resp_101\":[\"z_one\"],\"hdn_resp_102\":[\"z_two\"]},{}]"
+    "<form>${route}${form_state(map)}${flags}${question(1, "o1", "o2", one)}${question(2, "o3", "o4", two)}</form><script>var quizAttemptSaveFetchEnabled = false;</script>${protection_script()}"
+}
+
+priv fn onload(calls: str) -> str {
+    "<script>function d2l_Onload() {\nD2L.WebComponentsReady.then(function() {\nUI.OnPageLoad().Trigger();\n${calls}\n});\n}</script>"
+}
+
+priv fn save_reply(qid: u64) -> str {
+    onload("parent.infoFrame.UpdateSaved('${qid}','');\nparent.pageFrame.UpdateSaved('${qid}','', '','true');")
+}
+
+priv fn finish_page(saved: str, unsaved: str) -> str {
+    onload("parent.infoFrame.UpdateSaved('${saved}','${unsaved}');\nDoConfirmSubmitAuto(20,30,1,'',0);")
+}
+
+priv fn confirm_page(second_blank: bool) -> str {
+    let warning = if second_blank {
+        "<p>You have 1 unanswered question.</p><a onclick=\"if (Events !== undefined) {Events.ClickQuestion.Raise(0,1,20,30,'q102');} return false;\">Question 2</a>"
+    } else {
+        ""
+    }
+    "<form>${hidden("d2l_referrer", "madeuptoken")}${hidden("HDN_isUsingRldb", "0")}${warning}<button type=\"button\">Submit Quiz</button></form>"
+}
+
+priv fn script_whoami() needs { lh.test.Script } {
+    lh.test.Script.reply(200, "", "{\"Identifier\":\"77\"}")
+}
+
+// The ten replies `attempt start` reads, ending in the page with `one`, `two`.
+priv fn script_start(one: str, two: str) needs { lh.test.Script } {
+    script_whoami()
+    lh.test.Script.reply(200, "", "{\"Name\":\"Made-up quiz\",\"SubmissionTimeLimit\":{\"IsEnforced\":false},\"PreventMovingBackwards\":false,\"AttemptsAllowed\":{\"IsUnlimited\":true}}")
+    lh.test.Script.reply(200, "", summary_page())
+    lh.test.Script.reply(302, "Location: ${ATTEMPT_DIR}/quiz_start_frame_auto.d2l${START_QUERY}\r\n", "")
+    lh.test.Script.reply(200, "", "<iframe src=\"${ATTEMPT_DIR}/quiz_start_iframe_2_auto.d2l${START_QUERY}\"></iframe>")
+    lh.test.Script.reply(200, "", "<iframe name=\"hiddenFrame\" src=\"${ATTEMPT_DIR}/quiz_start_process_auto.d2l${START_QUERY}\"></iframe>")
+    lh.test.Script.reply(200, "", "<script>\nparent.GoToAttemptQuizAuto(30, 1, 0);\n</script>")
+    let page_src = "${ATTEMPT_DIR}/quiz_attempt_page_auto.d2l?ou=10&isprv=&impcf=&pg=1&qi=20&ai=30&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=1&cft=&d2l_body_type=3"
+    let header_src = "${ATTEMPT_DIR}/quiz_attempt_top_auto.d2l?ou=10&isprv=&impcf=&qi=20&ai=30&dnb=0&cfql=0&fromQB=0&cft=&d2l_body_type=3"
+    lh.test.Script.reply(200, "", "<iframe name=\"pageFrame\" src=\"${page_src}\"></iframe><iframe name=\"headerFrame\" src=\"${header_src}\"></iframe>")
+    lh.test.Script.reply(200, "", "<script>\nvar quizId = 20;\nvar attemptTimeLoggingQuizId = 20;\nvar attemptTimeLoggingAttemptId = 30;\nvar isPreview = false;\nvar timeStartedTicks = 0;\nvar timeLimit = 0;\nvar enforceTimeLimit = false;\nvar hasAutoSubmit = false;\nvar timeExceeded = false;\nQuizAttemptViewState.showIncorrectOnly = false;\n</script>")
+    lh.test.Script.reply(200, "", quiz_page(one, two))
+}
+
+// Submit up to the confirmation page: whoami, page, last save, confirmation.
+priv fn script_confirm(one: str, two: str) needs { lh.test.Script } {
+    script_whoami()
+    lh.test.Script.reply(200, "", quiz_page(one.clone(), two.clone()))
+    let saved = if two.is_empty() { "101" } else { "101,102" }
+    let unsaved = if two.is_empty() { "102" } else { "" }
+    lh.test.Script.reply(200, "", finish_page(saved, unsaved))
+    lh.test.Script.reply(200, "", confirm_page(two.is_empty()))
+}
+
+// The final submit call, the submissions list and the receipt.
+priv fn script_receipt() needs { lh.test.Script } {
+    lh.test.Script.reply(200, "", "while(true){}{\"ResponseType\":0,\"IsResultMin\":false,\"RedirectUrl\":\"\",\"Result\":\"parent.QuizDone(20,30,'0','0','0','gotoSv','');\"}")
+    lh.test.Script.reply(200, "", "<table><tr><td><a href=\"/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?qi=20&ai=30&ou=10\">Attempt 1</a></td><td class=\"d_gn\">1 / 2 - 50 %</td></tr></table>")
+    lh.test.Script.reply(200, "", "<h2>Your work has been saved and submitted</h2>")
+}
+
+priv fn attempt(rest: str) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Tty, lh.native.Native,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    lh.cli.run(lh.test.args("student attempt ${rest} --yes --allow-real-graded-attempt --json"))
+}
+
+priv fn final_submits() -> u64 needs { lh.test.Script } {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < lh.test.Script.request_count() {
+        if lh.test.Script.request(i).url.contains("quiz_attempt_iframe_auto.d2lfile") {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+test "quiz: start, answer both questions and submit once" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+
+        script_start("", "")
+        assert attempt("start 10 20") == 0
+        let started = std.sys.Stdio.Capture.stdout_text()?
+        assert started.contains("\"attempt_id\":30")
+        assert !lh.test.leaks_cookie(started)
+        assert lh.test.Script.request_count() == 10
+
+        script_whoami()
+        lh.test.Script.reply(200, "", quiz_page("", ""))
+        lh.test.Script.reply(200, "", save_reply(101))
+        lh.test.Script.reply(200, "", quiz_page("o1", ""))
+        lh.test.Script.reply(200, "", save_reply(102))
+        lh.test.Script.reply(200, "", quiz_page("o1", "o3"))
+        assert attempt("answer 10 20 --answers {\"101\":\"o1\",\"102\":\"o3\"}") == 0
+        assert !lh.test.leaks_cookie(std.sys.Stdio.Capture.stdout_text()?)
+        assert lh.test.Script.request_count() == 16
+        let first = lh.test.Script.request(12)
+        assert first.method == "POST"
+        assert first.url.contains("/quiz_attempt_save_auto.d2l?")
+        assert first.body.contains("name=\"tAtom1_1\"\r\n\r\no1\r\n")
+        assert !first.body.contains("name=\"tAtom2_1\"")
+        let second = lh.test.Script.request(14)
+        assert second.method == "POST"
+        assert second.url == first.url
+        assert second.body.contains("name=\"tAtom2_1\"\r\n\r\no3\r\n")
+        assert lh.test.Script.request(13).method == "GET"
+        assert lh.test.Script.request(15).method == "GET"
+
+        script_confirm("o1", "o3")
+        script_receipt()
+        assert attempt("submit 10 20") == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"submitted\":true")
+        assert out.contains("\"score\":1.0,\"out_of\":2.0")
+        assert !lh.test.leaks_cookie(out)
+        assert lh.test.Script.request_count() == 23
+        assert lh.test.Script.unexpected() == 0
+        assert final_submits() == 1
+        let call = lh.test.Script.request(20)
+        assert call.method == "POST"
+        assert call.url.contains("quiz_attempt_iframe_auto.d2lfile")
+        assert call.body.starts_with("d2l_rf=ProcessQuizSubmission&")
+
+        let starts: u64 = 0
+        let i: u64 = 0
+        while i < 23 {
+            let request = lh.test.Script.request(i)
+            if request.method == "POST" && request.url.contains("/quiz_summary.d2l") {
+                starts += 1
+            }
+            i += 1
+        }
+        assert starts == 1
+    }
+}
+
+test "quiz: a blank question blocks submit unless allowed" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+
+        script_start("o1", "")
+        assert attempt("start 10 20") == 0
+        script_confirm("o1", "")
+        assert attempt("submit 10 20") == 1
+        let refused = std.sys.Stdio.Capture.stdout_text()?
+        assert refused.contains("\"code\":\"refused\"")
+        assert refused.contains("\"details\":{\"unanswered\":[{\"page\":1,\"question_id\":102,\"number\":2}]}")
+        assert lh.test.Script.request_count() == 14
+        assert final_submits() == 0
+
+        script_confirm("o1", "")
+        script_receipt()
+        assert attempt("submit 10 20 --allow-unanswered") == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"submitted\":true")
+        assert lh.test.Script.request_count() == 21
+        assert lh.test.Script.unexpected() == 0
+        assert final_submits() == 1
+    }
+}
+
+test "quiz: a lost final submit reply is never sent again" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+
+        script_start("o1", "o3")
+        assert attempt("start 10 20") == 0
+        script_confirm("o1", "o3")
+        lh.test.Script.fail(-2)
+        assert attempt("submit 10 20") == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"unknown_outcome\"")
+        assert lh.test.Script.request_count() == 15
+        assert final_submits() == 1
+
+        // A full second submit is on offer; only the account check may be read.
+        script_confirm("o1", "o3")
+        script_receipt()
+        assert attempt("submit 10 20") == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"refused\"")
+        assert lh.test.Script.request_count() == 16
+        assert lh.test.Script.unexpected() == 0
+        assert final_submits() == 1
+    }
+}
