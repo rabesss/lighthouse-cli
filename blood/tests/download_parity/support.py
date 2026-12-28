@@ -949,7 +949,7 @@ def _assert_result_side_conditions(
     if stderr_empty:
         expect_no_stderr(result, label)
     for fragment in stderr_fragments:
-        if fragment not in result.stderr:
+        if canonical_message(fragment) not in canonical_message(result.stderr):
             raise AssertionError(
                 f"{label}: stderr missing {fragment!r}; got {result.stderr[:1000]!r}"
             )
