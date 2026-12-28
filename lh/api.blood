@@ -55,6 +55,10 @@ pub fn session_expired_message() -> str {
     "Session expired. Run: lh auth login"
 }
 
+pub fn not_signed_in_message() -> str {
+    "You are not signed in. Run: lh auth login"
+}
+
 pub fn network_message() -> str {
     "Network error. Check your connection and try again."
 }
@@ -87,7 +91,11 @@ pub fn open() -> OpenResult needs {
         .Locked | .Corrupt | .Unsafe => {
             std.sys.Stdio.eprintln("Warning: ignoring unreadable stored cookies.")
         },
-        .Missing => (),
+        .Missing => {
+            if !state.configured {
+                return .Err(not_signed_in_message())
+            }
+        },
     }
     if !state.configured {
         return .Err(session_expired_message())
@@ -246,6 +254,33 @@ priv fn probe_whoami_signed_out(api: Api) -> bool needs { lh.native.Native } {
             }
             false
         },
+    }
+}
+
+// Commands that change something call this before their first request. An ended
+// session is renewed here, so nothing they send is ever sent twice. If it cannot
+// be renewed, the command goes on and reports the ended session itself.
+pub fn renew_before_write() needs {
+    lh.native.Native,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    if !lh.renewal.unattended_configured() {
+        return
+    }
+    let outcome = match lh.store.read_session(lh.transport.lighthouse_origin()) {
+        .Ok(secret) => {
+            if !probe_whoami_signed_out(Api { cookies: secret.cookies.clone() }) {
+                return
+            }
+            lh.renewal.renew_observed(secret.cookies)
+        },
+        _ => lh.renewal.renew(true, "", "", false),
+    }
+    if outcome is .Failed(category) {
+        std.sys.Stdio.eprintln("Warning: ${lh.renewal.renewal_failure_message(category)}")
     }
 }
 

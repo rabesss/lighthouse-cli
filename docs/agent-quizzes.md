@@ -28,8 +28,9 @@ The calling agent can repeat the quiz listing to discover newly visible
 teacher quizzes and wait for their start dates. There is no built-in watcher
 or scheduler. Recheck authentication when the quiz opens, especially after a
 long wait. A working session or configured
-[unattended sign-in](auth-unattended.md) is needed; attempt operations themselves
-never sign in automatically or replay writes.
+[unattended sign-in](auth-unattended.md) is needed. With automatic sign-in
+set up, each attempt command signs in again before its first request if the
+session has ended. Writes are never replayed.
 
 Before starting, check the quiz's dates, attempt allowance and time limit.
 An open attempt may resume instead of creating a new one:
@@ -156,8 +157,8 @@ checkpoint, not the current remote state. It contains no answer history.
 | `submitted` | Stop; use `verify` if a fresh receipt check is needed. |
 | `active` | Use `page` to read the saved answers before continuing. |
 
-For session expiry, authenticate separately with `auth login` (or the
-configured unattended read flow), then follow the checkpoint's recovery step.
+For session expiry, run the command again with automatic sign-in set
+up, or run `auth login`. Then follow the checkpoint's recovery step.
 When an auto-submit timer has expired, use `verify`; it can report that
 Brightspace is still processing the attempt. Stop on account mismatches or
 an unreadable checkpoint and inspect the remote attempt before recovery.

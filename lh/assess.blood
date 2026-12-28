@@ -775,6 +775,7 @@ priv fn load_session_for_write() -> SessionLoad needs {
     std.sys.Clock,
     std.sys.Stdio,
 } {
+    lh.api.renew_before_write()
     let origin = lh.transport.lighthouse_origin()
     match lh.store.load_session_status(origin) {
         .Ok(secret) => .Ok(secret.cookies),

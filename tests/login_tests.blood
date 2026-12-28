@@ -27,6 +27,26 @@ priv fn saved_session() -> bool needs { std.sys.Env, std.sys.Fs, lh.native.Nativ
     lh.store.read_session(lh.transport.lighthouse_origin()) is .Ok
 }
 
+// Saves a password and an authenticator, as the guided setup does.
+priv fn seed_automatic_sign_in() -> bool needs { std.sys.Env, std.sys.Fs, lh.native.Native } {
+    let origin = lh.transport.lighthouse_origin()
+    lh.store.seal_credentials("learner@example.edu", "made up&pass", origin) is .Ok &&
+        lh.store.seal_authenticator("learner@example.edu", "JBSWY3DPEHPK3PXP", 1, origin) is .Ok
+}
+
+// An ended session, then the eight replies of a sign-in that starts a new one.
+priv fn script_ended_session() needs { lh.test.Script } {
+    lh.test.Script.reply(401, "", "")
+    lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
+    lh.test.Script.reply(200, "", sign_in_page())
+    lh.test.Script.reply(200, "", ms_page("{\"urlPost\":\"/common/SAS/ProcessAuth\",\"urlBeginAuth\":\"/common/SAS/BeginAuth\",\"urlEndAuth\":\"/common/SAS/EndAuth\",\"sFT\":\"flow-2\",\"sCtx\":\"ctx-2\",\"sFTName\":\"flowToken\",\"arrUserProofs\":[{\"authMethodId\":\"PhoneAppOTP\",\"isDefault\":true}]}"))
+    lh.test.Script.reply(200, "", "{\"Success\":true,\"SessionId\":\"mfa-1\",\"FlowToken\":\"flow-3\",\"Ctx\":\"ctx-3\"}")
+    lh.test.Script.reply(200, "", "{\"Success\":true,\"FlowToken\":\"flow-4\",\"Ctx\":\"ctx-4\"}")
+    lh.test.Script.reply(200, "", saml_page("https://lighthouse.manipal.edu/d2l/lp/auth/saml/consume"))
+    lh.test.Script.reply(302, "Location: /d2l/home\r\nSet-Cookie: d2lSessionVal=NEW-SESSION; path=/; secure\r\nSet-Cookie: d2lSecureSessionVal=NEW-SECURE; path=/; secure\r\nSet-Cookie: d2lSameSiteCanaryA=NEW-A; path=/; secure\r\nSet-Cookie: d2lSameSiteCanaryB=NEW-B; path=/; secure\r\n", "")
+    lh.test.Script.reply(200, "", "{\"Identifier\":\"77\"}")
+}
+
 test "login: password and app code sign in, and the session is saved" {
     provide {
         std.sys.SystemFs,

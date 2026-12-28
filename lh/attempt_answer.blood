@@ -512,7 +512,7 @@ pub fn run_answer(args: Vec<str>) -> u8 needs {
             .None,
         )
     }
-    let api = match lh.attempt.open_readonly_api() {
+    let api = match lh.attempt.open_attempt_api() {
         .Ok(value) => value,
         .Err(message) => return lh.attempt.attempt_failure(
             "session_expired",

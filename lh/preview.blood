@@ -3222,7 +3222,10 @@ pub fn p_client_open() -> PClient needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
 } {
+    lh.api.renew_before_write()
     let empty = lh.store.CookieSet {
         a: "".clone(),
         b: "".clone(),

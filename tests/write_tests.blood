@@ -373,3 +373,37 @@ test "write: quiz create fetches CSRF from home and posts the payload" {
         assert lh.test.Script.request_count() == 2
     }
 }
+
+test "write: an ended session signs in again before an upload, which is sent once" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        assert seed_automatic_sign_in()
+        let file = "${t.path()}/essay.txt"
+        std.sys.Fs.write(file.clone(), std.bytes.of_str("hello"))?
+        script_ended_session()
+        lh.test.Script.reply(200, "", "{\"Items\":[{\"OrgUnit\":{\"Id\":10,\"Name\":\"Circuits\",\"Code\":\"EE101\",\"Type\":{\"Code\":\"Course Offering\"}}}]}")
+        lh.test.Script.reply(200, "", "{\"Objects\":[{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":0}]}")
+        lh.test.Script.reply(200, "", "{\"Id\":801,\"Name\":\"Assignment 1\",\"SubmissionType\":0}")
+        lh.test.Script.reply(200, "", "{\"submissionId\":9001,\"submittedAt\":\"2026-05-10T14:30:00Z\"}")
+        assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --allow-real-submission --json")) == 0
+        assert lh.test.Script.unexpected() == 0
+        assert lh.test.Script.request_count() == 13
+        let upload = lh.test.Script.request(12)
+        assert upload.kind == "upload"
+        assert upload.headers.contains("d2lSessionVal=NEW-SESSION")
+    }
+}

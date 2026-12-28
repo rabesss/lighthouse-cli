@@ -40,7 +40,9 @@ is Microsoft Entra SSO over direct HTTPS requests; no browser is needed.
   Authenticator codes (`PhoneAppOTP`) are made on the device, so `--totp` is
   valid with `--mfa-method app`. Voice calls and push approvals have no code:
   poll EndAuth without `AdditionalAuthData`. Resume a pending sign-in only when
-  its saved method matches. Automatic sign-in is for reads only.
+  its saved method matches. Automatic sign-in may run
+  before the first request of a command that changes something, never after a
+  write was sent.
 - **Origin:** `lh` talks only to the built-in HTTPS origins and has no option to
   change them.
 - **Dependencies:** pin versions and checksums. Do not add unfamiliar packages.

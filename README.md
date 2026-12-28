@@ -14,26 +14,19 @@ Coming from that version? See [Moving from the Python CLI](#moving-from-the-pyth
 
 ## Install
 
-Install the libraries `lh` links to:
-
 ```bash
-# Arch
-sudo pacman -S --needed clang lld glib2 glib-networking libsoup3 libsecret libxml2 openssl
-# Ubuntu 24.04
-sudo apt install clang lld libc6-dev libsoup-3.0-dev libsecret-1-dev libxml2-dev libssl-dev glib-networking
+git clone https://github.com/rabesss/lighthouse-cli
+cd lighthouse-cli
+bash scripts/install.sh
 ```
 
-Then build it. The first script downloads the pinned Blood compiler and checks
-its SHA-256; the build needs 6 GB of free disk space.
+The script checks the system packages and prints the one command to install any
+that are missing. Then it downloads the Blood compiler (pinned, SHA-256
+checked), builds `lh` and puts it in `~/.local/bin`. It needs 6 GB of free disk
+space. To update, run `git pull` and the script again.
 
-```bash
-bash scripts/setup-toolchain.sh ~/.cache/lh-toolchain
-bash scripts/build.sh ~/.cache/lh-toolchain
-install -Dm755 ~/.cache/lh-toolchain/lh ~/.local/bin/lh
-```
-
-Build on the system you run it on: Arch and Ubuntu ship different library
-versions.
+It works on Arch and Ubuntu 24.04. Build on the system you run it on, because
+library versions differ.
 
 ## Quick start
 
@@ -55,10 +48,14 @@ A course is its numeric ID or part of its name. If the name matches more than
 one course, `lh` lists them and exits 1. Run `lh COMMAND --help` for every
 option.
 
-Sign-in needs a place to keep its encryption key: the OS keyring, or a
-passphrase in `LH_SECRETS_PASSPHRASE`. For the second factor and scripts, see
-[Microsoft sign-in](docs/auth-microsoft-sso.md). To sign in without a person,
-see [unattended sign-in](docs/auth-unattended.md).
+`lh auth login` asks for your university email, password and a second factor. It
+then offers to set up automatic sign-in, so you are not asked again when
+Lighthouse signs you out, about every 5 days. See
+[automatic sign-in](docs/auth-unattended.md).
+
+Your sign-in is kept encrypted with a key from the system keyring. On a machine
+without one, set `LH_SECRETS_PASSPHRASE`. For scripts and other second factors,
+see [Microsoft sign-in](docs/auth-microsoft-sso.md).
 
 ## Output
 

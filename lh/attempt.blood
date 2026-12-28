@@ -5158,7 +5158,7 @@ priv fn start_success_data(
 
 pub fn attempt_error_code(message: str) -> str {
     let lowered = std.text.lower(message.clone())
-    if lowered.starts_with("session expired.") || lowered.starts_with("no cookies found.") {
+    if lowered.starts_with("session expired.") || lowered.starts_with("you are not signed in.") {
         return "session_expired"
     }
     if lowered.starts_with("permission denied (http 403)") {
@@ -5297,11 +5297,14 @@ pub enum PageWhoResult {
     Failure(str, str)
 }
 
-pub fn open_readonly_api() -> lh.api.OpenResult needs {
+pub fn open_attempt_api() -> lh.api.OpenResult needs {
     lh.native.Native,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
 } {
+    lh.api.renew_before_write()
     let origin = lh.transport.lighthouse_origin()
     match lh.store.read_session(origin) {
         .Ok(secret) => .Ok(lh.api.Api {
@@ -5479,6 +5482,7 @@ pub fn read_images_context(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Stdio,
 } {
     let cursor = match load_learner_cursor(course_id, quiz_id) {
         .Absent => return .Failure("refused".clone(), NOT_OPEN_MESSAGE.clone()),
@@ -5490,7 +5494,7 @@ pub fn read_images_context(
     if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
         return .Failure("validation".clone(), TIME_UP_MESSAGE.clone())
     }
-    let api = match open_readonly_api() {
+    let api = match open_attempt_api() {
         .Ok(value) => value,
         .Err(message) => return .Failure(attempt_error_code(message.clone()), message),
     }
@@ -6853,7 +6857,7 @@ priv fn run_page(args: Vec<str>) -> u8 needs {
     if cursor.status != "submitted" && timer_is_up(cursor.timer.clone()) {
         return attempt_failure("validation", TIME_UP_MESSAGE, parsed.json_output, .None)
     }
-    let api = match open_readonly_api() {
+    let api = match open_attempt_api() {
         .Ok(value) => value,
         .Err(message) => return attempt_failure(
             attempt_error_code(message.clone()),
@@ -7099,6 +7103,7 @@ priv fn run_start(args: Vec<str>) -> u8 needs {
             .None,
         ),
     }
+    lh.api.renew_before_write()
     let api = match lh.api.open() {
         .Ok(value) => value,
         .Err(message) => {
