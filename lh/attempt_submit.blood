@@ -464,51 +464,25 @@ priv fn parse_confirmation(body: Vec<u8>, quiz_id: u64, attempt_id: u64, token: 
     .Ok(ConfirmData { rldb_use: rldb_use, unanswered: unanswered })
 }
 
-priv fn check_finish_reply(body: Vec<u8>, quiz_id: u64, attempt_id: u64, page: u64, page_qids: Vec<u64>) -> bool {
-    let calls = match lh.attempt_page.parse_onload_calls(body) {
-        .Some(value) => value,
-        .None => return false,
+priv fn all_in(ids: Vec<u64>, allowed: Vec<u64>) -> bool {
+    for id in ids {
+        if !allowed.contains(id) {
+            return false
+        }
     }
+    true
+}
+
+// Brightspace answers the last save with the saved and the unsaved question ids.
+// Only questions left blank may be unsaved.
+pub fn check_finish_reply(body: Vec<u8>, quiz_id: u64, attempt_id: u64, page: u64, page_qids: Vec<u64>, blank_qids: Vec<u64>) -> bool {
+    let calls = lh.attempt_page.parse_onload_calls(body) ?? return false
     if calls.len() != 2 {
         return false
     }
-    let first = calls[0].clone()
-    let second = calls[1].clone()
-    let prefix = "parent.infoFrame.UpdateSaved('"
-    let suffix = "','')"
-    if !first.starts_with(prefix.clone()) || !first.ends_with(suffix.clone()) {
-        return false
-    }
-    let ids_text = first[prefix.len()..first.len() - suffix.len()].clone()
-    let saved_ids = Vec.new<u64>()
-    if !ids_text.is_empty() {
-        for part in ids_text.split(",") {
-            let value = match digits_u64_range(part.clone(), 1, 18) {
-                .Some(v) => v,
-                .None => return false,
-            };
-            if value == 0 || value >= 1000000000000000000 {
-                return false
-            }
-            for existing in saved_ids.clone() {
-                if existing == value {
-                    return false
-                }
-            }
-            let mut_known = false
-            for qid in page_qids.clone() {
-                if qid == value {
-                    mut_known = true
-                }
-            }
-            if !mut_known {
-                return false
-            }
-            saved_ids.push(value)
-        }
-    }
-    let expected = "DoConfirmSubmitAuto(${quiz_id},${attempt_id},${page},'',0)"
-    second == expected
+    let ids = lh.attempt_page.parse_update_pair(calls[0].clone(), "parent.infoFrame.UpdateSaved('", "')") ?? return false
+    all_in(ids.0, page_qids) && all_in(ids.1, blank_qids) &&
+        calls[1] == "DoConfirmSubmitAuto(${quiz_id},${attempt_id},${page},'',0)"
 }
 
 priv fn enc_char_out(c: u8) -> Option<str> {
@@ -1003,7 +977,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let token = fetched.token.clone()
     let seed = fetched.seed.clone()
     let page_qids = Vec.new<u64>()
+    let blank_qids = Vec.new<u64>()
     for question in snap.questions.clone() {
+        if question.current.len() == 0 || question.current.contains("") {
+            blank_qids.push(question.qid)
+        }
         page_qids.push(question.qid)
     }
     let finish_gen = lh.attempt.hit_generator(seed.clone())
@@ -1080,7 +1058,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
             .None,
         ),
     }
-    if !check_finish_reply(finish_body, parsed.quiz_id, cursor.attempt_id, cursor.page, page_qids.clone()) {
+    if !check_finish_reply(finish_body, parsed.quiz_id, cursor.attempt_id, cursor.page, page_qids.clone(), blank_qids) {
         return lh.attempt.attempt_failure(
             "unknown_outcome",
             SUBMIT_UNKNOWN_MESSAGE.clone(),
