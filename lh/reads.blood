@@ -895,7 +895,7 @@ priv fn collection_announcements(course: u64) -> ReadResult needs {
         if item.get_view("Body") is .Some(v) {
             has = true
             let raw = lh.display.rich_text_string(v.clone(), 64)
-            let safe = lh.display.safe_display_text_str(raw, "", 4096)
+            let safe = lh.display.body_text(raw, 4096)
             o.push("Body", strv(safe))
         }
         if item.get_view("CreatedDate") is .Some(v) {
@@ -1211,7 +1211,7 @@ priv fn collection_assignments(course: u64) -> ReadResult needs {
         if assignment_field(folder.clone(), detail_value.clone(), has_detail, "CustomInstructions") is .Some(v) {
             instr_raw = lh.display.rich_text_string(v, 64)
         }
-        let instr_safe = lh.display.safe_display_text_str(instr_raw, "", 4096)
+        let instr_safe = lh.display.body_text(instr_raw, 4096)
         let instr_val: std.json.Value = if instr_safe.is_empty() { .Null } else { strv(instr_safe.clone()) }
         let preview_short = if instr_safe.is_empty() {
             "".clone()
@@ -1292,11 +1292,8 @@ priv fn quiz_rich_text(value: std.json.Value) -> str {
         let current = current_item.0
         let depth = current_item.1
         if current.as_str() is .Some(text) {
-            if std.text.char_count(text.clone()) <= 4096 {
-                let stripped = lh.display.strip_tags_collapse(text.clone())
-                let safe = lh.display.safe_display_text_str(stripped, "", 4096)
-                if !safe.is_empty() { return safe }
-            }
+            let safe = lh.display.strip_html_text(text.clone())
+            if !safe.is_empty() { return safe }
             continue
         }
         if !current.is_object() || depth >= 16 { continue }

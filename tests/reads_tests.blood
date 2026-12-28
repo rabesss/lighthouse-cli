@@ -369,3 +369,10 @@ test "reads: quiz collection renders JSON, human table and per-course warnings" 
         assert std.sys.Stdio.Capture.stderr_text()? == "Warning: failed to fetch quizzes: Remote server error (HTTP 500).\n"
     }
 }
+
+test "display: prose keeps its words across line breaks, entities and length limits" {
+    assert lh.display.body_text("Exam on Friday.\r\n\tPassword: ask the desk.\n", 4096) == "Exam on Friday. Password: ask the desk."
+    assert lh.display.body_text("abcdef", 4) == "abc…"
+    assert lh.display.body_text("a\u{1b}[31mb", 4096) == "a[31mb"
+    assert lh.display.strip_html_text("<p>Read&#160;this.</p>\n<p>Then <b>that</b>.</p>") == "Read this. Then that."
+}
