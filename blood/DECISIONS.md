@@ -1497,3 +1497,19 @@ cancellation and malformed rejection before prompt/network, TTY decline and
 cancel prompts on stderr, next/previous TTY acceptance page changes, and
 submit cancellation plus final/graded warnings. Coverage credits ATT-12 and
 ATT-19 (152 done / 2 blocked / 5 not started / 159).
+
+## Final comparison run, 2026-12-28
+
+- Recovery hints now name the new `lh` commands (D-04). `canonical_message()`
+  had hidden the old names; `Result` in `auth_parity/harness.py` now rejects
+  them on the native side.
+- Native: 544/544 cases on Ubuntu 24.04 and on Arch. DL-08 passed on the rerun
+  after two test-side expectations stopped requiring the old command name; the
+  `lh` sources did not change between the two runs.
+- Reference: use Python 3.12 and Click 8.1.8 for the comparison. Click 8.4 and
+  later no longer print the stray prompt space on stdout, and Click 8.2 and
+  later exit 2 for bare groups, so newer versions fail the Python side of 12
+  prompt and help cases. With 8.1.8 the only reference failures left are
+  CLI-01-lazy-preview-attempt-gap and the two empty-password diagnostics.
+- The packages are distro specific: Ubuntu 24.04 links libxml2.so.2 and
+  libcrypto.so.3, current Arch links libxml2.so.16 and libcrypto.so.4.
