@@ -7,8 +7,8 @@ Audience: users and agents when commands fail with auth errors after previously 
 - Any command exits 1 with a session/auth error.
 - A read that used to work fails with "Permission denied (HTTP 403)". D2L
   answers some reads of an expired session with 403. Reads on the built-in
-  connection check `whoami` and report an expired session instead; dry runs
-  and writes still show the 403, so confirm with
+  connection check `whoami` and report an expired session instead; writes
+  and the reads just before them can still show the 403, so confirm with
   `lh auth status --json`.
 - `lh auth status --json` reports missing or stale cookies
   (`d2lSecureSessionVal` and friends).

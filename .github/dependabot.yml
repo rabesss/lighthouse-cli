@@ -1,9 +1,10 @@
 version: 2
-# tests/requirements-reference*.txt is not listed: it is the fixed package set of
-# the last Python CLI, which the comparison needs unchanged.
 updates:
   - package-ecosystem: "pip"
     directory: "/"
+    # The fixed package set of the last Python CLI; the comparison needs it unchanged.
+    exclude-paths:
+      - "tests/**"
     # Monthly: each grouped PR runs CI, so weekly runs cost minutes for little
     # gain. Security updates are not bound to this schedule.
     schedule:

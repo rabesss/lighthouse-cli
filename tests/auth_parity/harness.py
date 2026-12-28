@@ -39,7 +39,7 @@ REF_DEPS = Path("/tmp/lh-ref-deps")
 REF_WS_DEPS = Path(os.environ.get("LH_REF_WS_DEPS", "/tmp/lh-ref-ws-deps"))
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # The last Python release, unpacked by scripts/setup-reference.sh.
-REFERENCE_ROOT = Path(os.environ.get("LH_REFERENCE_ROOT", REPO_ROOT / ".reference"))
+REFERENCE_ROOT = Path(os.environ.get("LH_REFERENCE_ROOT", REPO_ROOT / ".reference")).resolve()
 
 CANONICAL_ORIGINS = (
     "https://lighthouse.manipal.edu",

@@ -13,6 +13,6 @@ git cat-file -e "$commit^{commit}" 2>/dev/null ||
 rm -rf .reference
 mkdir .reference
 git archive "$commit" lighthouse_cli | tar x -C .reference
-"$python" -m pip install -q --target /tmp/lh-ref-deps -r tests/requirements-reference.txt
-"$python" -m pip install -q --target /tmp/lh-ref-ws-deps -r tests/requirements-reference-ws.txt
+"$python" -m pip install -q --upgrade --target /tmp/lh-ref-deps -r tests/requirements-reference.txt
+"$python" -m pip install -q --upgrade --target /tmp/lh-ref-ws-deps -r tests/requirements-reference-ws.txt
 echo "The reference is ready in .reference"

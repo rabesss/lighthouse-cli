@@ -8,7 +8,7 @@ review rules are in [`REVIEW.md`](REVIEW.md); build and test commands are in
 
 `lh` is a native Linux x86-64 command-line tool for the D2L Brightspace LMS at
 `lighthouse.manipal.edu`, written in Blood 0.0.23 with a small C layer. Sign-in
-is Microsoft Entra SSO over plain HTTP; no browser is needed.
+is Microsoft Entra SSO over direct HTTPS requests; no browser is needed.
 
 ## Architecture
 
