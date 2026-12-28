@@ -979,9 +979,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let page_qids = Vec.new<u64>()
     let blank_qids = Vec.new<u64>()
     for question in snap.questions.clone() {
-        if question.current.len() == 0 || question.current.contains("") {
-            blank_qids.push(question.qid)
+        let blank = true
+        for value in question.current.clone() {
+            if !value.is_empty() { blank = false }
         }
+        if blank { blank_qids.push(question.qid) }
         page_qids.push(question.qid)
     }
     let finish_gen = lh.attempt.hit_generator(seed.clone())

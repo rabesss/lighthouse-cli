@@ -1556,11 +1556,8 @@ priv fn post_failure_for_response(status: u64, headers: str) -> Failure {
     if status == 429 {
         return request_failure("rate_limited", rate_limited_message())
     }
-    if status == 500 {
-        return request_failure("network", "Remote server error (HTTP 500).")
-    }
     if status >= 500 {
-        return request_failure("network", "Remote server error (HTTP ${status}).")
+        return request_failure("unknown_outcome", "Submission outcome is unknown because Lighthouse answered with an error (HTTP ${status}). Verify the assignment status before trying again.")
     }
     let failure = lookup_http_failure(status)
     failure

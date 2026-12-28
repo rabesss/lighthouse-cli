@@ -348,8 +348,9 @@ Rules:
 ### Timed attempts
 
 - The server deadline is saved with the clock difference to the server. The
-  countdown may end slightly early, never late. After time is up, page, answer,
-  next, previous, submit, images and start are refused locally.
+  countdown may end slightly early, never late. After time is up on a
+  quiz that submits itself, page, answer, next, previous, submit, images and
+  start are refused; `start` checks the sign-in first.
 - `attempt verify` picks up extra time. A timed write with an unknown result
   points to `verify`.
 - If the quiz settings say there is a limit but the timer page says there is

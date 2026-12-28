@@ -376,3 +376,12 @@ test "display: prose keeps its words across line breaks, entities and length lim
     assert lh.display.body_text("a\u{1b}[31mb", 4096) == "a[31mb"
     assert lh.display.strip_html_text("<p>Read&#160;this.</p>\n<p>Then <b>that</b>.</p>") == "Read this. Then that."
 }
+
+test "display: course records keep written text but still filter labels" {
+    let raw = "{\"Name\":\"password=hunter2\",\"Message\":{\"Text\":\"Room code:\\nask me\",\"Html\":\"\"}}"
+    let value = std.json.Value.parse(raw)?
+    match lh.role.project(value) {
+        .Ok(v) => { assert std.json.encode(v) == "{\"Name\":\"\",\"Message\":{\"Text\":\"Room code: ask me\",\"Html\":\"\"}}" },
+        _ => { assert false },
+    }
+}

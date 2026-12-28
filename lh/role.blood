@@ -72,7 +72,7 @@ fn project_walk(item: std.json.Value, depth: u64, remaining: i64) -> ProjectWalk
             }
         },
         .Str { value } => {
-            let safe = lh.display.body_text(value, 65536)
+            let safe = lh.display.safe_display_text_str(value, "", 65536)
             .Ok(.Str { value: safe }, left)
         },
         .List { items } => {
@@ -107,6 +107,13 @@ fn project_walk(item: std.json.Value, depth: u64, remaining: i64) -> ProjectWalk
                 let key = keys.get(i)
                 if allowed_field(key.clone()) {
                     let child = values.get(i)
+                    // The text people wrote, as opposed to names, labels and links.
+                    if (key == "Text" || key == "Html") && child.as_str() is .Some(prose) {
+                        out.push(key.clone(), .Str { value: lh.display.body_text(prose.clone(), 65536) })
+                        rem -= 1
+                        i += 1
+                        continue
+                    }
                     match project_walk(child.clone(), depth + 1, rem) {
                         .Ok(v, r) => {
                             out.push(key.clone(), v.clone())

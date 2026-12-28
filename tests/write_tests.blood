@@ -209,9 +209,8 @@ test "write: submit uploads once and does not retry a lost reply" {
         lh.test.Script.reply(500, "", "")
         assert lh.cli.run(lh.test.args("submit 10 801 -f ${file} --yes --allow-real-submission --json")) == 1
         let failed = std.sys.Stdio.Capture.stdout_text()?
-        assert failed.contains("\"code\":\"network\"")
-        assert failed.contains("Remote server error (HTTP 500).")
-        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Remote server error (HTTP 500).\n"
+        assert failed.contains("\"code\":\"unknown_outcome\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Submission outcome is unknown because Lighthouse answered with an error (HTTP 500). Verify the assignment status before trying again.\n"
         assert lh.test.Script.request_count() == 4
     }
 }
