@@ -13,6 +13,9 @@ eggs/
 venv/
 env/
 
+# The last Python CLI, unpacked for the comparison
+.reference/
+
 # Testing
 .pytest_cache/
 v/

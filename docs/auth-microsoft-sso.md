@@ -1,15 +1,16 @@
 # Microsoft SSO authentication
 
-How `lighthouse auth login` works for the MAHE tenant (`lighthouse.manipal.edu` → Azure AD SAML).
+How `lh auth login` works for the MAHE tenant (`lighthouse.manipal.edu` → Azure AD SAML).
 
 ## Why this design
 
 **HTTP-first SSO** replays Microsoft’s real endpoints (`$Config`, SAS MFA, SAML ACS). That is fast, scriptable, and matches how tools like [saml2aws](https://github.com/Versent/saml2aws) authenticate Azure AD.
 
-**Headless Playwright is used only for the username “Next” step** on this tenant. Playwright fills `loginfmt`, clicks Next, exports cookies into the `requests` session, then closes. If the Playwright runtime or Chromium cannot start, the client warns on stderr and falls back to the mirrored HTTP sequence. Once Chromium launches, navigation/selector/page-shape failures remain clean errors rather than being hidden by the fallback.
+**No browser.** The Python CLI could run a headless browser for the username
+“Next” step. `lh` sends the same requests itself.
 
 **One interactive command for people, two resumable commands for automation.**
-In a terminal, `lighthouse auth login` keeps the same process alive while the
+In a terminal, `lh auth login` keeps the same process alive while the
 user chooses a registered method and enters the code or approves the request.
 For non-interactive SMS MFA, `login` then `verify` preserves the same
 `SessionId` / `FlowToken`; a second `login` would send a new code.
@@ -20,7 +21,7 @@ For non-interactive SMS MFA, `login` then `verify` preserves the same
 |------|-----------|-----|
 | D2L SAML init | HTTP | `GET /d2l/lp/auth/saml/login` → redirect to Microsoft |
 | Load login page, parse `$Config` | HTTP | Flow tokens (`sFT`, `sCtx`, `canary`, `urlPost`) |
-| Username “Next” | **Playwright** (optional `[auth]` extra) | Sets `esctx-*` cookies; HTTP mirror exists as fallback |
+| Username “Next” | HTTP | Sets `esctx-*` cookies |
 | Password | HTTP | `POST urlPost` with synced tokens |
 | Session-pull interstitial | HTTP | Re-POST echoed `oPostParams` to `urlPost` (see below) |
 | Start MFA (`BeginAuth`) | HTTP | Sends SMS or starts a voice/push approval; may save `mfa_pending.json` |
@@ -31,23 +32,12 @@ For non-interactive SMS MFA, `login` then `verify` preserves the same
 
 ## Commands
 
-### Install (Arch / PEP 668: use a venv)
-
-```bash
-cd lighthouse-cli
-python -m venv .venv
-source .venv/bin/activate
-pip install -U pip
-pip install -e '.[auth,credentials,dev]'
-playwright install chromium   # once, for username bootstrap
-```
-
-Environment (optional): `LIGHTHOUSE_USERNAME`, `LIGHTHOUSE_PASSWORD`, `LIGHTHOUSE_MFA_METHOD` (`auto` | `sms` | `app` | `call` | `push` | `choose`).
+Environment (optional): `LH_USERNAME`, `LH_PASSWORD`, `LH_MFA_METHOD` (`auto` | `sms` | `app` | `call` | `push` | `choose`).
 
 ### Interactive terminal (recommended for people)
 
 ```bash
-lighthouse auth login
+lh auth login
 ```
 
 After the password is accepted, Microsoft returns the verification methods
@@ -59,8 +49,8 @@ next commands.
 ### Inspect available methods without starting a challenge
 
 ```bash
-lighthouse auth mfa-methods            # human output
-lighthouse auth mfa-methods --json     # {"success": true, "page": "converged", "methods": [...]}
+lh auth mfa-methods            # human output
+lh auth mfa-methods --json     # {"ok": true, "data": {...}}
 ```
 
 Performs a real sign-in through the post-password stage and may submit a
@@ -83,11 +73,11 @@ code after the challenge. `call` and `push` are codeless and reject all
 ### SMS / WhatsApp (two-step — for agents, scripts, and recovery)
 
 ```bash
-lighthouse auth login --mfa-method sms
+lh auth login --mfa-method sms
 # Wait for: "Verification code sent."
 
-lighthouse auth verify 123456   # code from THAT message only
-lighthouse auth status
+lh auth verify 123456   # code from THAT message only
+lh auth status
 ```
 
 If verify fails after MFA succeeded but before cookies were saved, run **`auth verify` again once** before starting a new `login` (KMSI checkpoint may be saved in `mfa_pending.json`).
@@ -95,14 +85,14 @@ If verify fails after MFA succeeded but before cookies were saved, run **`auth v
 ### Pipe OTP after BeginAuth (same session)
 
 ```bash
-lighthouse auth login --mfa-method sms --totp -
+lh auth login --mfa-method sms --totp -
 # Type code when prompted (after "code sent")
 ```
 
 ### Offline Authenticator (app TOTP) — one step
 
 ```bash
-lighthouse auth login --mfa-method app --totp 123456
+lh auth login --mfa-method app --totp 123456
 ```
 
 `PhoneAppOTP` codes are generated on-device, so (unlike SMS) a pre-provided
@@ -113,8 +103,8 @@ stale SMS `mfa_pending.json`.
 ### Stored authenticator (app TOTP) — unattended
 
 ```bash
-lighthouse auth totp-setup        # once; secret from a hidden prompt or stdin
-lighthouse auth login             # no prompt
+lh auth totp setup        # once; secret from a hidden prompt or stdin
+lh auth login             # no prompt
 ```
 
 With saved credentials and a stored authenticator secret, `auth login`
@@ -128,9 +118,9 @@ breaker are in [auth-unattended.md](auth-unattended.md).
 ### Voice call — codeless approval
 
 ```bash
-lighthouse auth login --mfa-method call
+lh auth login --mfa-method call
 # Answer the phone and press #, then let the saved session poll:
-lighthouse auth verify ok
+lh auth verify ok
 ```
 
 `TwoWayVoice*` never submits `AdditionalAuthData`; `verify ok` is only the
@@ -139,9 +129,9 @@ mechanical trigger that resumes EndAuth polling for the approval.
 ### Push approval — codeless
 
 ```bash
-lighthouse auth login --mfa-method push
+lh auth login --mfa-method push
 # Start polling; stderr prints the number match when Microsoft returns it:
-lighthouse auth verify ok
+lh auth verify ok
 ```
 
 `PhoneAppNotification` never sends an `AdditionalAuthData` code. `verify ok`
@@ -151,9 +141,9 @@ window expires, start a fresh login challenge.
 
 ## MFA session file
 
-`~/.config/lighthouse-cli/mfa_pending.json` (mode `0600`) seals everything
-secret via `CredentialStore` (Fernet envelope; see README "Encryption key
-sources"). Sealed inside:
+`~/.config/lh/mfa_pending.json` (mode `0600`) seals everything
+secret with AES-256-GCM, using `LH_SECRETS_PASSPHRASE` or the OS keyring.
+Sealed inside:
 
 - Session cookies, `BeginAuth` response (`SessionId`, `FlowToken`, `Ctx`)
 - MFA config URLs and selected proof (`OneWaySMS`, etc.)
@@ -188,7 +178,7 @@ running the pre-change code against the live tenant: identical failure).
 
 The client detects the markers (`is_sso_reload_page`), re-POSTs the echoed
 params through the same bounded walk used everywhere else
-(`_MAX_SSO_RELOADS=2`, a conservative client-side safety cap), and the
+(at most 2 re-POSTs, a conservative client-side safety cap), and the
 flow recorder logs field **names only** — `oPostParams` echoes the password,
 so values never reach any log.
 
@@ -228,20 +218,22 @@ followed manually so the SAML body is never replayed to an untrusted target.
 |----------|---------|
 | Full-browser SSO for the whole flow | Slow, brittle for agents/CI; HTTP covers MFA and SAML. |
 | `auth login --totp CODE` for SMS | Starts a new `BeginAuth` and invalidates the code from the previous run. |
-| `pip install` into Arch system Python | PEP 668 / broken Playwright paths — use a project venv. |
 | Second `auth login` while waiting for OTP | Same as above: new SMS, old code useless. |
 
 ## Files
 
 | Path | Role |
 |------|------|
-| `lighthouse_cli/ms_auth.py` | SSO + MFA + SAML implementation |
-| `lighthouse_cli/auth.py` | CLI orchestration, credential store |
-| `lighthouse_cli/config.py` | `cookies.json`, `mfa_pending.json` |
-| `lighthouse_cli/session_renewal.py` | Unattended sign-in: lock, time-step reservation, breaker |
-| `lighthouse_cli/totp.py` | RFC 6238 code generation for the stored authenticator |
+| `lh/sso.blood` | SSO, MFA and SAML |
+| `lh/cli.blood` | `auth` commands |
+| `lh/store.blood` | Sealed `session.json`, `credentials.json`, `mfa_pending.json`, `authenticator.json` |
+| `lh/renewal.blood` | Unattended sign-in: lock, time-step reservation, breaker |
+| `lh/totp.blood` | RFC 6238 codes for the stored authenticator |
 
 ## Verification
+
+These checks were done on the real tenant with the Python CLI. `lh` is tested
+against local servers that replay the same pages.
 
 End-to-end on MAHE tenant (2026-05): `auth login --mfa-method sms` → `auth verify` → `auth status` reports valid session and all four D2L cookies.
 

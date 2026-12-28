@@ -1,6 +1,6 @@
 # Draft assignment feedback
 
-`lighthouse instructor assignment-feedback COURSE_ID FOLDER_ID USER_ID --file PATH [--replace-draft] [--yes] [--dry-run] [--json]`
+`lh instructor assignment feedback draft COURSE_ID FOLDER_ID USER_ID --file PATH [--replace-draft] [--yes] [--dry-run] [--json]`
 saves a draft comment on one learner's individual assignment submission
 (issue #35). This first slice is comment only: no score, graded symbol,
 rubric, attachment, group feedback or publishing.
@@ -47,7 +47,7 @@ synthetic course, assignment and test learner that you own:
    with the comment text intact, including line breaks and characters such as
    `<`, `&` and quotes.
 3. As the test learner, confirm that the submission page and
-   `lighthouse student assignment-history` show no feedback and no grade.
+   `lh student assignment history` show no feedback and no grade.
 4. Confirm that no grade is released and that an existing gradebook value for
    that learner is unchanged.
 5. If the command reports `"outcome": "unknown"` after a save that worked,

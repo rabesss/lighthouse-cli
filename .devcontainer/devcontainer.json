@@ -1,17 +1,8 @@
 {
   "name": "lighthouse-cli",
-  "image": "mcr.microsoft.com/devcontainers/python:3.11",
-  "postCreateCommand": "pip install -r requirements-dev.txt && pip install -e . --no-deps && pre-commit install",
-  "customizations": {
-    "vscode": {
-      "extensions": [
-        "charliermarsh.ruff",
-        "ms-python.mypy-type-checker",
-        "ms-python.python"
-      ]
-    }
-  },
+  "image": "mcr.microsoft.com/devcontainers/python:3.12-bookworm",
+  "postCreateCommand": "pip install -r requirements-dev.txt && pre-commit install",
   "remoteEnv": {
-    "LIGHTHOUSE_SECRETS_PASSPHRASE": "${localEnv:LIGHTHOUSE_SECRETS_PASSPHRASE}"
+    "LH_SECRETS_PASSPHRASE": "${localEnv:LH_SECRETS_PASSPHRASE}"
   }
 }

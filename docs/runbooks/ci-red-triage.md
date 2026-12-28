@@ -4,14 +4,14 @@ Audience: maintainers and agents reacting to a failed check on a PR or `main`.
 
 ## 1. Identify the failing job
 
-CI (`ci.yml`) has two jobs, `quality` and a `tests` matrix (3.10 with
-coverage, 3.13 without). Each step maps to one local command:
+CI (`ci.yml`) has a `checks` job and six `build and compare` jobs, which
+`comparison` sums up.
 
-| Step | Local reproduction |
+| Step | Local command |
 | --- | --- |
-| `quality`: secret scans | `python scripts/check_secrets.py` (working tree, rejecting) and `gitleaks git .` (history, uses `.gitleaks.toml`) |
-| `quality`: lint / types / layers / deps / complexity | `ruff check . && mypy && lint-imports && deptry . && xenon -a B -m C -b F -e "*/ms_auth.py" lighthouse_cli` |
-| `tests` | `pytest -q -n auto --cov`; policy tests alone: `pytest tests/test_repo_policies.py tests/test_secret_gate.py -q` |
+| `checks`: secret scans | `python scripts/check_secrets.py` (working tree) and `gitleaks git .` (history, uses `.gitleaks.toml`) |
+| `checks`: the rest | `ruff check . && python tests/check_coverage.py && pytest -q` |
+| `build and compare` | the commands in [CONTRIBUTING.md](../../CONTRIBUTING.md#build-and-test); add `--filter CASE` for the case named in the `failed:` lines of the log |
 
 CI skips draft PRs; it runs once the PR is marked ready.
 
@@ -19,14 +19,9 @@ CI skips draft PRs; it runs once the PR is marked ready.
 
 - **Lint** — run `ruff check . --fix`, review the result, commit. The code is
   not auto-formatted; keep edits in the style of the surrounding code.
-- **Types** — read the error; prefer real annotations or `cast` at API
-  boundaries. Never add blanket `# type: ignore`.
-- **Architecture (`lint-imports`)** — the import violates a layer in
-  `pyproject.toml`. Move the code, not the contract.
-- **Complexity (`xenon`)** — the average (`-a B`) or a module (`-m C`) rank
-  regressed. Extract helpers. `-b F` is the loosest block rank, so a single new
-  rank-F function is *not* caught by CI; reviewers must flag it. `ms_auth.py`
-  is excluded (known hotspot); do not widen the exclusion.
+- **Comparison:** `ref=fail` means the Python side broke: check Python 3.12 and
+  the pinned packages. `native=fail` means `lh` changed. Fix `lh`; change the
+  case only for a deliberate difference that is in `docs/decisions.md`.
 - **Secrets** — treat every finding as real until proven otherwise.
   - *Real leak:* revoke and rotate the credential first; then remove it from
     the file, and from history if it was pushed. Never "baseline" a real
@@ -40,12 +35,11 @@ CI skips draft PRs; it runs once the PR is marked ready.
     to turn CI green.
   - *Stale baseline* (gate reports "stale"): tracked lines moved. Refresh as
     above and confirm the diff only moves line numbers of audited entries.
-  - *False positive (gitleaks history):* add the narrowest rule-scoped
-    allowlist to `.gitleaks.toml`; never disable a rule or exclude whole
-    paths or history.
-- **Policies** — the repo lost a hygiene invariant (missing template, unpinned
-  dep, dropped `from __future__ import annotations`). Restore the invariant
-  rather than editing the test.
+  - *False positive (gitleaks history):* add the exact fingerprint to
+    `.gitleaksignore`; never disable a rule or exclude whole paths. The
+    fingerprints name commits, so merge PRs that add some with a merge commit.
+- **Policies:** a repository rule was broken (an unpinned package or action, a
+  missing file). Fix that rather than the test.
 
 ## 3. Escalation
 

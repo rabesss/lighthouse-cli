@@ -12,7 +12,7 @@ A clear description of the wrong behaviour (command, expected vs actual).
 **How to reproduce**
 
 ```console
-$ lighthouse <command> ...
+$ lh <command> ...
 ```
 
 Steps, flags, and the exit code. Redacted stderr is fine — **never paste real
@@ -21,8 +21,8 @@ SAML tokens.**
 
 **Environment**
 
-- lighthouse-cli version (`lighthouse --version`):
-- Python version:
+- `lh --version`:
+- Linux distribution:
 - OS:
 
 **Additional context**
