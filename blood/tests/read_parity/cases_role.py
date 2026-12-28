@@ -418,7 +418,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="QUIZ_403_SECRET",  # pragma: allowlist secret
+        body_secret="QUIZ_403_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -444,7 +444,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         label="RD-11 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUIZ_404_SECRET",  # pragma: allowlist secret
+        body_secret="QUIZ_404_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -456,7 +456,7 @@ def rd_11_role_quiz_detail(tc: TargetCase) -> dict[str, Any]:
         label="RD-11 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUIZ_500_SECRET",  # pragma: allowlist secret
+        body_secret="QUIZ_500_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
 
     # Projection depth limit (>16) maps to the fixed command failure.
@@ -822,7 +822,7 @@ def rd_13_role_assignment_detail(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="ASSIGN_403_SECRET",  # pragma: allowlist secret
+        body_secret="ASSIGN_403_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -1426,7 +1426,7 @@ def rd_16_groups(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="CATEGORIES_403_SECRET",  # pragma: allowlist secret
+        body_secret="CATEGORIES_403_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     install_routes(
         tc,
@@ -1674,7 +1674,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="SURVEY_DETAIL_403_SECRET",  # pragma: allowlist secret
+        body_secret="SURVEY_DETAIL_403_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -1686,7 +1686,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
         label="RD-17 detail 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SURVEY_DETAIL_404_SECRET",  # pragma: allowlist secret
+        body_secret="SURVEY_DETAIL_404_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -1698,7 +1698,7 @@ def rd_17_surveys(tc: TargetCase) -> dict[str, Any]:
         label="RD-17 detail 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SURVEY_DETAIL_500_SECRET",  # pragma: allowlist secret
+        body_secret="SURVEY_DETAIL_500_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
 
     bad_survey = "bad-SURVEY_ID_SENTINEL"
@@ -2772,7 +2772,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
         cookies=cookies,
         secrets=secrets,
         whoami=True,
-        body_secret="QUESTIONS_403_SECRET",  # pragma: allowlist secret
+        body_secret="QUESTIONS_403_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -2791,7 +2791,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
         label="RD-21 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUESTIONS_404_SECRET",  # pragma: allowlist secret
+        body_secret="QUESTIONS_404_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -2810,7 +2810,7 @@ def rd_21_instructor_quiz_questions(tc: TargetCase) -> dict[str, Any]:
         label="RD-21 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="QUESTIONS_500_SECRET",  # pragma: allowlist secret
+        body_secret="QUESTIONS_500_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
 
     deep: Any = "leaf"
@@ -3335,7 +3335,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
     )
     refusal_routes = {
         ("GET", submissions_path): text_reply(
-            "password=SUBMISSIONS_403_SECRET https://lighthouse.manipal.edu/private", status=403
+            "password=SUBMISSIONS_403_SECRET https://lighthouse.manipal.edu/private", status=403  # gitleaks:allow
         ),
         ("GET", folder_path): closed_folder,
         **_whoami_route(),
@@ -3405,7 +3405,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
         label="RD-23 404 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SUBMISSIONS_404_SECRET",  # pragma: allowlist secret
+        body_secret="SUBMISSIONS_404_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
     _assert_http_failure(
         tc,
@@ -3424,7 +3424,7 @@ def rd_23_instructor_assignment_submissions(tc: TargetCase) -> dict[str, Any]:
         label="RD-23 500 json",
         cookies=cookies,
         secrets=secrets,
-        body_secret="SUBMISSIONS_500_SECRET",  # pragma: allowlist secret
+        body_secret="SUBMISSIONS_500_SECRET",  # pragma: allowlist secret gitleaks:allow
     )
 
     bad_folder = "bad-SUBMISSIONS_FOLDER_SENTINEL"

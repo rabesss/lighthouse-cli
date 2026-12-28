@@ -23,10 +23,3 @@ condition = "AND"
 paths = ['''^\.secrets\.baseline$''']
 regexTarget = "line"
 regexes = ['''^\s*"hashed_secret": "[0-9a-f]{40}",?$''']
-
-[[rules.allowlists]]
-description = "Synthetic *_SECRET markers in the parity suites (asserted never to appear in output)"
-condition = "AND"
-paths = ['''^blood/tests/read_parity/cases_(reads|role)\.py$''']
-regexTarget = "secret"
-regexes = ['''^[A-Z0-9_]+_SECRET$''']

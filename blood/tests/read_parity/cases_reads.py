@@ -1507,7 +1507,7 @@ def rd_06_quiz_show(tc: TargetCase) -> dict[str, Any]:
         tc,
         {
             ("GET", missing_path): text_reply(
-                "password=QUIZ_404_SECRET https://lighthouse.manipal.edu/private", status=404
+                "password=QUIZ_404_SECRET https://lighthouse.manipal.edu/private", status=404  # gitleaks:allow
             )
         },
     )
