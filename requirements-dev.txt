@@ -44,7 +44,7 @@ pyyaml==6.0.3
     #   pre-commit
 requests==2.34.2
     # via detect-secrets
-ruff==0.17.2
+ruff==0.17.8
     # via -r requirements-dev.in
 urllib3==2.8.0
     # via requests
