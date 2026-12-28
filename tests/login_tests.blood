@@ -1,0 +1,156 @@
+namespace lh.tests
+
+const AUTHORIZE: str = "https://login.microsoftonline.com/common/saml2?SAMLRequest=made-up"
+
+priv fn ms_page(config: str) -> str {
+    "<html><script>$$Config=${config};</script></html>"
+}
+
+priv fn sign_in_page() -> str {
+    ms_page("{\"urlPost\":\"/common/login\",\"sFT\":\"flow-1\",\"sCtx\":\"ctx-1\",\"canary\":\"canary-1\"}")
+}
+
+priv fn saml_page(action: str) -> str {
+    "<html><form method=\"POST\" action=\"${action}\"><input type=\"hidden\" name=\"SAMLResponse\" value=\"c2FtbA==\"/></form></html>"
+}
+
+priv fn sign_in() -> u8 needs {
+    std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Tty, lh.native.Native,
+} {
+    std.sys.Env.Test.set("LH_USERNAME", "learner@example.edu")
+    std.sys.Env.Test.set("LH_PASSWORD", "made up&pass")
+    lh.cli.run(lh.test.args("auth login --mfa-method app --totp 123456 --json"))
+}
+
+priv fn saved_session() -> bool needs { std.sys.Env, std.sys.Fs, lh.native.Native } {
+    lh.store.read_session(lh.transport.lighthouse_origin()) is .Ok
+}
+
+test "login: password and app code sign in, and the session is saved" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
+        lh.test.Script.reply(200, "", sign_in_page())
+        lh.test.Script.reply(200, "", ms_page("{\"urlPost\":\"/common/SAS/ProcessAuth\",\"urlBeginAuth\":\"/common/SAS/BeginAuth\",\"urlEndAuth\":\"/common/SAS/EndAuth\",\"sFT\":\"flow-2\",\"sCtx\":\"ctx-2\",\"sFTName\":\"flowToken\",\"arrUserProofs\":[{\"authMethodId\":\"PhoneAppOTP\",\"isDefault\":true}]}"))
+        lh.test.Script.reply(200, "", "{\"Success\":true,\"SessionId\":\"mfa-1\",\"FlowToken\":\"flow-3\",\"Ctx\":\"ctx-3\"}")
+        lh.test.Script.reply(200, "", "{\"Success\":true,\"FlowToken\":\"flow-4\",\"Ctx\":\"ctx-4\"}")
+        lh.test.Script.reply(200, "", saml_page("https://lighthouse.manipal.edu/d2l/lp/auth/saml/consume"))
+        lh.test.Script.reply(302, "Location: /d2l/home\r\nSet-Cookie: d2lSessionVal=SYNTH-SESSION; path=/; secure\r\nSet-Cookie: d2lSecureSessionVal=SYNTH-SECURE; path=/; secure\r\nSet-Cookie: d2lSameSiteCanaryA=SYNTH-A; path=/; secure\r\nSet-Cookie: d2lSameSiteCanaryB=SYNTH-B; path=/; secure\r\n", "")
+        lh.test.Script.reply(200, "", "{\"Identifier\":\"77\",\"FirstName\":\"Made\",\"LastName\":\"Up\"}")
+        assert sign_in() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"ok\":true,")
+        assert !lh.test.leaks_cookie(out)
+        assert !out.contains("made up")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert saved_session()
+
+        assert lh.test.Script.request_count() == 8
+        assert lh.test.Script.unexpected() == 0
+        assert lh.test.Script.request(0).url == "https://lighthouse.manipal.edu/d2l/lp/auth/saml/login"
+        assert lh.test.Script.request(1).url == AUTHORIZE
+        let password = lh.test.Script.request(2)
+        assert password.method == "POST"
+        assert password.url == "https://login.microsoftonline.com/common/login"
+        assert password.body.contains("loginfmt=learner%40example.edu&")
+        assert password.body.contains("passwd=made+up%26pass&")
+        assert password.body.contains("flowToken=flow-1&")
+        assert lh.test.Script.request(3).url == "https://login.microsoftonline.com/common/SAS/BeginAuth"
+        let code = lh.test.Script.request(4)
+        assert code.url == "https://login.microsoftonline.com/common/SAS/EndAuth"
+        assert code.body == "{\"AuthMethodId\":\"PhoneAppOTP\",\"Method\":\"EndAuth\",\"ctx\":\"ctx-3\",\"flowToken\":\"flow-3\",\"SessionId\":\"mfa-1\",\"AdditionalAuthData\":\"123456\"}"
+        let process = lh.test.Script.request(5)
+        assert process.url == "https://login.microsoftonline.com/common/SAS/ProcessAuth"
+        assert process.body == "flowToken=flow-4&request=ctx-4"
+        let consume = lh.test.Script.request(6)
+        assert consume.url == "https://lighthouse.manipal.edu/d2l/lp/auth/saml/consume"
+        assert consume.body == "SAMLResponse=c2FtbA%3D%3D"
+        let whoami = lh.test.Script.request(7)
+        assert whoami.url == "https://lighthouse.manipal.edu/d2l/api/lp/1.47/users/whoami"
+        assert whoami.headers.contains("d2lSessionVal=SYNTH-SESSION")
+        let i: u64 = 3
+        while i < 8 {
+            assert !lh.test.Script.request(i).body.contains("made+up")
+            i += 1
+        }
+    }
+}
+
+test "login: a wrong password saves nothing and stops" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
+        lh.test.Script.reply(200, "", sign_in_page())
+        lh.test.Script.reply(200, "", ms_page("{\"pgid\":\"ConvergedSignIn\",\"sErrorCode\":\"50126\",\"urlPost\":\"/common/login\",\"sFT\":\"flow-2\",\"sCtx\":\"ctx-2\"}"))
+        assert sign_in() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"auth_failed\"")
+        assert !out.contains("made up")
+        assert !saved_session()
+        assert lh.test.Script.request_count() == 3
+        assert lh.test.Script.unexpected() == 0
+    }
+}
+
+test "login: other hosts never receive the password or the sign-in answer" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        lh.test.Script.reply(302, "Location: https://login.example.com/saml2\r\n", "")
+        assert sign_in() == 1
+        assert lh.test.Script.request_count() == 1
+
+        lh.test.begin(t.path())
+        lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
+        lh.test.Script.reply(200, "", ms_page("{\"urlPost\":\"https://login.example.com/common/login\",\"sFT\":\"flow-1\",\"sCtx\":\"ctx-1\"}"))
+        assert sign_in() == 1
+        assert lh.test.Script.request_count() == 2
+
+        lh.test.begin(t.path())
+        lh.test.Script.reply(302, "Location: ${AUTHORIZE}\r\n", "")
+        lh.test.Script.reply(200, "", sign_in_page())
+        lh.test.Script.reply(200, "", saml_page("https://lighthouse.example.com/d2l/lp/auth/saml/consume"))
+        assert sign_in() == 1
+        assert lh.test.Script.request_count() == 3
+        assert !saved_session()
+    }
+}

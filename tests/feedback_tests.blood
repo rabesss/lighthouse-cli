@@ -1,0 +1,134 @@
+namespace lh.tests
+
+const FOLDER_URL: str = "https://lighthouse.manipal.edu/d2l/api/le/1.93/10/dropbox/folders/801"
+
+priv fn feedback_json(text: str, graded: bool) -> str {
+    "{\"Score\":null,\"Feedback\":{\"Text\":\"${text}\",\"Html\":\"<p>${text}</p>\"},\"RubricAssessments\":[],\"IsGraded\":${graded},\"Files\":[],\"Links\":[],\"GradedSymbol\":null}"
+}
+
+priv fn submission_json(status: u64, feedback: str) -> str {
+    "[{\"Entity\":{\"EntityType\":\"User\",\"EntityId\":55},\"Status\":${status},\"Submissions\":[{\"Id\":1}],\"Feedback\":${feedback}}]"
+}
+
+priv fn script_checks(submission: str) needs { lh.test.Script } {
+    lh.test.Script.reply(200, "", "<script>localStorage.setItem('XSRF.Token', 'made-up-token');</script>")
+    lh.test.Script.reply(200, "", "{\"Id\":801,\"Name\":\"Essay\",\"GroupTypeId\":null}")
+    lh.test.Script.reply(200, "", submission)
+}
+
+priv fn save_draft(dir: str, flags: str) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
+    std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Tty, lh.native.Native,
+} {
+    lh.cli.run(lh.test.args("instructor assignment feedback draft 10 801 55 --file ${dir}/note.txt --json ${flags}"))
+}
+
+test "feedback: a draft is saved once and read back" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        std.sys.Fs.write("${t.path()}/note.txt", std.bytes.of_str("Good work"))?
+        script_checks(submission_json(1, "null"))
+        lh.test.Script.reply(200, "", "")
+        lh.test.Script.reply(200, "", feedback_json("Good work", false))
+        lh.test.Script.reply(200, "", submission_json(2, feedback_json("Good work", false)))
+        assert save_draft(t.path(), "--yes") == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"ok\":true")
+        assert out.contains("\"outcome\":\"saved-draft\",\"is_graded\":false")
+        assert !out.contains("Good work")
+        assert !lh.test.leaks_cookie(out)
+        assert lh.test.Script.request_count() == 6
+        assert lh.test.Script.unexpected() == 0
+        let post = lh.test.Script.request(3)
+        assert post.method == "POST"
+        assert post.url == "${FOLDER_URL}/feedback/user/55"
+        assert post.headers.contains("X-Csrf-Token: made-up-token\r\n")
+        assert post.body == "{\"Score\":null,\"Feedback\":{\"Text\":\"Good work\",\"Html\":\"<p>Good work</p>\"},\"RubricAssessments\":[],\"IsGraded\":false,\"GradedSymbol\":null}"
+        assert lh.test.Script.request(4).url == "${FOLDER_URL}/feedback/user/55"
+        assert lh.test.Script.request(5).url == "${FOLDER_URL}/submissions/user/55"
+    }
+}
+
+test "feedback: unconfirmed, published and existing feedback are left alone" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        std.sys.Fs.write("${t.path()}/note.txt", std.bytes.of_str("Good work"))?
+        assert save_draft(t.path(), "") == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"cancelled\"")
+        assert lh.test.Script.request_count() == 0
+
+        for submission in [submission_json(3, feedback_json("Done", true)), submission_json(2, feedback_json("Earlier", false))] {
+            lh.test.begin(t.path())
+            script_checks(submission)
+            assert save_draft(t.path(), "--yes") == 1
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"refused\"")
+            assert lh.test.Script.request_count() == 3
+            assert lh.test.Script.request(2).method == "GET"
+        }
+    }
+}
+
+test "feedback: a lost reply or a published readback is reported and never retried" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        std.sys.Fs.write("${t.path()}/note.txt", std.bytes.of_str("Good work"))?
+        script_checks(submission_json(1, "null"))
+        lh.test.Script.fail(-2)
+        assert save_draft(t.path(), "--yes") == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"unknown_outcome\"")
+        assert lh.test.Script.request_count() == 4
+        assert lh.test.Script.request(3).method == "POST"
+
+        lh.test.begin(t.path())
+        script_checks(submission_json(1, "null"))
+        lh.test.Script.reply(200, "", "")
+        lh.test.Script.reply(200, "", feedback_json("Good work", true))
+        assert save_draft(t.path(), "--yes") == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"unknown_outcome\"")
+        assert out.contains("shows this feedback as published")
+        assert lh.test.Script.request_count() == 5
+    }
+}
