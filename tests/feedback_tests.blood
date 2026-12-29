@@ -134,3 +134,50 @@ test "feedback: a lost reply or a published readback is reported and never retri
         assert lh.test.Script.request_count() == 5
     }
 }
+
+// Ctrl-C arrives as soon as the first watcher opens, during the checks.
+layer InterruptedChecks: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    let opened: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let watcher = std.sys.Signals.open(signals)?
+        let first = opened.with() { mut n => {
+            n += 1
+            n == 1
+        } }
+        if first { std.sys.Signals.Test.inject(std.sys.Signal.Int) }
+        watcher
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { std.sys.Signals.poll_fd(w) }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } { std.sys.Signals.try_recv(w)? }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } { std.sys.Signals.wait(w, timeout_ns)? }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+test "feedback: Ctrl-C during the checks sends nothing" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Signals.Test,
+        std.sys.Tty.Live,
+        lh.native.Native.Live,
+        lh.test.Native.Scripted,
+    } {
+        let t = std.test.TempDir.with_prefix("lh")?
+        defer std.test.TempDir.close_quiet(move t)
+        lh.test.begin(t.path())
+        assert lh.test.seed_session()
+        std.sys.Fs.write("${t.path()}/note.txt", std.bytes.of_str("Good work"))?
+        script_checks(submission_json(1, "null"))
+        let code = provide { InterruptedChecks } { save_draft(t.path(), "--yes") }
+        assert code == 1
+        assert lh.test.Script.request_count() == 3
+        assert lh.test.Script.request(2).method == "GET"
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"code\":\"cancelled\"")
+        assert out.contains("Nothing was sent.")
+    }
+}

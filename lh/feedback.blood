@@ -10,6 +10,7 @@ const TOO_LONG_MESSAGE: str = "The feedback is longer than 65536 characters."
 const INVALID_UTF8_MESSAGE: str = "The feedback file is not valid UTF-8."
 const CANCEL_MESSAGE: str = "Feedback cancelled. Use --yes for non-interactive saving."
 const PROMPT_CANCELLED_MESSAGE: str = "Feedback cancelled."
+const INTERRUPTED_MESSAGE: str = "Feedback cancelled. Nothing was sent."
 const FEEDBACK_CHANGED_MESSAGE: str = "The feedback changed while you were confirming. Nothing was sent; run the command again."
 const SESSION_EXPIRED_MESSAGE: str = "Session expired. Run: lh auth login"
 const HOST: str = "lighthouse.manipal.edu"
@@ -1497,9 +1498,14 @@ priv fn prepare_target(
         user_id,
         replace_draft,
     )
+    // Closing the watcher discards a Ctrl-C it still holds, so read it first.
+    let interrupted = guard_interrupted(guard)
     match guard {
         .Some(value) => { std.sys.Signals.close(move value) ?? () },
         .None => (),
+    }
+    if interrupted {
+        return .Failed("cancelled".clone(), INTERRUPTED_MESSAGE.clone())
     }
     match outcome {
         .Done(target) => .Done(PreparedTarget {
