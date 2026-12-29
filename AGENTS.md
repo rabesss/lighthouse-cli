@@ -23,6 +23,22 @@ is Microsoft Entra SSO over direct HTTPS requests; no browser is needed.
 - `lh/attempt*.blood`, `lh/preview*.blood`: quiz attempts and previews.
 - `lh/native.c`: library bindings only. No application decisions in C.
 
+## Working in Blood
+
+Use the [staged build commands](CONTRIBUTING.md#build-and-test), not
+`blood test` at the repo root. After setup, list a test file with
+`bash scripts/build.sh "$T" test --list attempt_tests.blood`. Drop `--list`
+to run it. Use the filename alone because staging flattens `lh/` and `tests/`.
+
+- Follow `blood guide naming`: snake_case files, functions and fields,
+  UpperCamel types and variants. Put command tests in `tests/*_tests.blood`;
+  small unit tests can live next to the function they exercise.
+- Keep helpers `priv` within their namespace. Mark exports `pub` explicitly:
+  unmarked definitions are public in Blood 0.0.23. The compiler checks
+  visibility, ownership and the services declared in `needs` and `provide`.
+- `lh/package.blood` limits FFI imports to `lh_*`. Keep the C interface in
+  `lh/native.blood`; the compiler does not enforce the bindings-only rule.
+
 ## Rules
 
 - **Secrets:** never print, log or put into an error a password, session cookie

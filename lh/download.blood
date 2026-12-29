@@ -1316,10 +1316,6 @@ priv fn mget(manifest: Manifest, key: str) -> Option<std.json.Value> {
     .None
 }
 
-priv fn mcontains(manifest: Manifest, key: str) -> bool {
-    mget(manifest, key) is .Some(dummy)
-}
-
 priv fn mset(mut manifest: Manifest, key: str, value: std.json.Value) {
     let i: u64 = 0
     while i < manifest.entries.len() {

@@ -39,9 +39,29 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends clang lld libc6-dev \
             libsecret-1-dev libsoup-3.0-dev libxml2-dev libssl-dev glib-networking
+      - name: Cache the Blood archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/lh-toolchain/blood-*-linux-x86_64.tar.gz
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-toolchain.sh') }}
       - name: Install lh
         run: |
           bash scripts/install.sh
           ~/.local/bin/lh --version
+      - name: Test toolchain setup and lint reporting
+        run: |
+          status=0
+          bash tests/ci.sh "" || status=$?
+          test "$status" -eq 2
+          archive_source="$RUNNER_TEMP/"$'toolchain\n'
+          ln -s "$HOME/.cache/lh-toolchain" "$archive_source"
+          TMPDIR=. bash tests/ci.sh "$archive_source"
+      - name: Check all definitions, including tests
+        run: bash scripts/build.sh ~/.cache/lh-toolchain check
       - name: Test
-        run: bash scripts/build.sh ~/.cache/lh-toolchain test
+        run: bash scripts/build.sh ~/.cache/lh-toolchain test --slowest 10
+      - name: Report lint and dead code
+        shell: bash
+        run: bash scripts/report-lint.sh ~/.cache/lh-toolchain | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Report production hotspots and code smells
+        run: bash scripts/build.sh ~/.cache/lh-toolchain map --hotspots --smells
