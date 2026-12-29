@@ -23,6 +23,9 @@ LE 1.93) and the RichText definition in `basic/conventions.html`:
 a graded state; otherwise, it's still in draft state"), and the learner's own
 `mysubmissions` read includes feedback only once it is published.
 
+Ctrl-C while the preflight runs stops the command before anything is sent. It
+normally reports `cancelled`, but the process can also end without a result.
+
 A network error, expired session, redirect, interrupt, a success status other than
 200, or any HTTP status other than 400, 403 and 404 after the POST was sent, or any readback that does not
 match, gives `"outcome": "unknown"` with exit 1. If the readback shows the
