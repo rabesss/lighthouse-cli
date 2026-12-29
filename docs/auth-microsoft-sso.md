@@ -232,8 +232,9 @@ followed manually so the SAML body is never replayed to an untrusted target.
 
 ## Verification
 
-These checks were done on the real tenant with the Python CLI. `lh` is tested
-against scripted copies of the same pages.
+The dated checks below were done on the real tenant with the Python CLI. `lh`
+signed in there on 2026-12-28, by hand and unattended. Its tests use scripted
+copies of the same pages.
 
 End-to-end on MAHE tenant (2026-05): `auth login --mfa-method sms` → `auth verify` → `auth status` reports valid session and all four D2L cookies.
 

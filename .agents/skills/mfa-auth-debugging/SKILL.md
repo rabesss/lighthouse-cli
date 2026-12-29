@@ -37,8 +37,8 @@ lh auth mfa-methods --json   # lists methods; real sign-in, stops before BeginAu
   through the post-password stage and may advance KMSI/session state, but it
   never calls BeginAuth, so no SMS/call/push is sent.
 - **Loop between KMSI/SAML pages**: the state machine lives in
-  `lh/sso.blood`; reproduce it with the pages in `tests/auth_parity/` before
-  touching logic.
+  `lh/sso.blood`; reproduce it with scripted replies in
+  `tests/login_tests.blood` before touching logic.
 - **Pending checkpoint mismatch**: `lh/store.blood` seals the pending state;
   a method mismatch must abort, not overwrite.
 
