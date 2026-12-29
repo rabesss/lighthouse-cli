@@ -45,9 +45,12 @@ bash scripts/build.sh "$T" lint --dead
 bash scripts/build.sh "$T" map --hotspots --smells
 ```
 
-`--dead` includes regular lint findings. Blood returns 1 for findings;
-CI summarizes them without blocking on existing warnings. Inspect the
-individual messages locally before changing code. The map covers production
+Blood 0.0.23 exits 0 for clean or advice-only lint reports and 1 for
+warnings. `--dead` includes regular lint findings and also exits 1 for
+unused definitions. CI treats these findings as advisory only when it gets
+a valid report. Compiler failures and invalid reports fail the job.
+Run `bash tests/ci.sh "$T"` after setup to check archive handling and lint
+reporting (requires `jq`). The map covers production
 sources only and reports callers, cyclomatic complexity and potential smells.
 CI requires a successful build, whole-package check, tests and valid reports.
 It also scans the Git history for secrets.

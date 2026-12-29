@@ -9,12 +9,18 @@ url=https://github.com/anomalyco/blood/releases/download/v$version/blood-$versio
 
 [ $# = 1 ] || { echo "usage: $0 <toolchain-root>" >&2; exit 2; }
 mkdir -p "$1"
-root=$(cd "$1" && pwd)
+cd -- "$1"
+root=$PWD
 work=$(mktemp -d "$root/.setup.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 archive=$root/${url##*/}
 verify() {
-    printf '%s  %s\n' "$sha256" "$1" | sha256sum -c --quiet
+    local digest
+    digest=$(sha256sum < "$1") || return 1
+    if [ "${digest%% *}" != "$sha256" ]; then
+        echo "error: Blood archive SHA-256 mismatch" >&2
+        return 1
+    fi
 }
 if [ ! -f "$archive" ] || ! verify "$archive"; then
     curl -fsSL --retry 3 -o "$work/blood.tar.gz" "$url"
@@ -23,9 +29,11 @@ if [ ! -f "$archive" ] || ! verify "$archive"; then
 fi
 mkdir "$work/x"
 tar xzf "$archive" -C "$work/x"
-binary=$(find "$work/x" -maxdepth 3 -type f -name blood -perm -u+x | head -1)
-[ -n "$binary" ] || { echo "error: no blood executable in the release" >&2; exit 1; }
-cp -a "$(dirname "$binary")"/. "$root"/
+if ! IFS= read -r -d '' binary < <(find "$work/x" -maxdepth 3 -type f -name blood -perm -u+x -print0 -quit); then
+    echo "error: no blood executable in the release" >&2
+    exit 1
+fi
+cp -a "${binary%/*}"/. "$root"/
 mkdir -p "$root/deps"
 ln -sfn /usr "$root/deps/usr"
 echo "Blood $version is ready in $root"

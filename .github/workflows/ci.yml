@@ -48,22 +48,14 @@ jobs:
         run: |
           bash scripts/install.sh
           ~/.local/bin/lh --version
+      - name: Test toolchain setup and lint reporting
+        run: bash tests/ci.sh ~/.cache/lh-toolchain
       - name: Check all definitions, including tests
         run: bash scripts/build.sh ~/.cache/lh-toolchain check
       - name: Test
         run: bash scripts/build.sh ~/.cache/lh-toolchain test --slowest 10
       - name: Report lint and dead code
         shell: bash
-        run: |
-          report="$RUNNER_TEMP/lint.json"
-          # Blood returns 1 for findings. Require a complete report even then.
-          bash scripts/build.sh ~/.cache/lh-toolchain lint --dead --json > "$report" || test "$?" -eq 1
-          jq -er '
-            select(.warnings != null and .advice != null and .dead.dead_count != null) |
-            "### Blood lint (advisory)",
-            "\(.warnings) warnings, \(.advice) suggestions, \(.dead.dead_count) potentially unused definitions.",
-            "",
-            (.findings | group_by(.rule)[] | "- `\(.[0].rule)`: \(length)")
-          ' "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/report-lint.sh ~/.cache/lh-toolchain | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Report production hotspots and code smells
         run: bash scripts/build.sh ~/.cache/lh-toolchain map --hotspots --smells
