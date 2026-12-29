@@ -8,9 +8,9 @@ sha256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a # pragma
 url=https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz
 
 [ $# = 1 ] || { echo "usage: $0 <toolchain-root>" >&2; exit 2; }
-mkdir -p "$1"
-cd -- "$1"
-root=$PWD
+mkdir -p -- "$1"
+root=$1
+[[ $root == /* ]] || root=$PWD/$root
 work=$(mktemp -d "$root/.setup.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 archive=$root/${url##*/}

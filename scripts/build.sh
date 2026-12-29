@@ -4,9 +4,13 @@ usage() {
     echo "usage: $0 <toolchain-root> [production|check|test|lint|map] [Blood arguments...]" >&2
     exit 2
 }
-[ "$#" -ge 1 ] || usage
+[ -n "${1:-}" ] || usage
+unset CDPATH
 src=$(cd "$(dirname "$0")/.." && pwd)
-root=$(cd "$1" && pwd)
+root=$1
+[[ $root == /* ]] || root=$PWD/$root
+cd -P -- "$root"
+root=$PWD
 mode=${2:-production}
 case "$mode" in
     production)
@@ -16,7 +20,6 @@ case "$mode" in
     check|test|lint|map) shift ;;
     *) usage ;;
 esac
-cd "$root"
 test "$(df --output=avail -B1 . | tail -1)" -ge 6442450944
 usr=$root/deps/usr
 lib=$usr/lib/x86_64-linux-gnu

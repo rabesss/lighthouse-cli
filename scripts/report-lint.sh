@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(dirname "$0")
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT
 
@@ -9,9 +9,11 @@ trap 'rm -f "$report"' EXIT
 status=0
 bash "$here/build.sh" "$1" lint --dead --json > "$report" || status=$?
 if (( status > 1 )) || ! jq -ers '
+    def counter: type == "number" and isfinite and . >= 0 and . == floor;
     select(length == 1) | .[0] |
-    select((.warnings | type) == "number" and (.advice | type) == "number"
-        and (.dead.dead_count | type) == "number" and (.findings | type) == "array") |
+    select((.warnings | counter) and (.advice | counter) and (.dead.dead_count | counter)
+        and (.findings | type) == "array" and (.findings | length) == .warnings + .advice
+        and all(.findings[]; .rule | type == "string" and test("\\A[a-z][a-z0-9_]*\\z"))) |
     "### Blood lint (advisory)",
     "\(.warnings) warnings, \(.advice) suggestions, \(.dead.dead_count) potentially unused definitions.",
     "",

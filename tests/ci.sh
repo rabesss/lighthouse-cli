@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-toolchain=$(cd "$1" && pwd)
+unset CDPATH
+toolchain=$1
+[[ $toolchain == /* ]] || toolchain=$PWD/$toolchain
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -15,13 +17,21 @@ cp "$toolchain/${url##*/}" "$2"
 SH
 chmod +x "$work/curl"
 export toolchain PATH="$work:$PATH"
-target=$work/$'with\nnewline'
-bash scripts/setup-toolchain.sh "$target"
+name=$'with\nnewline\n'
+target=$work/$name
+mkdir -p "$work/shadow/$name"
+setup=$PWD/scripts/setup-toolchain.sh
+(
+    cd "$work"
+    CDPATH="$work/shadow" bash "$setup" "$name"
+)
 test -x "$target/blood"
+test ! -e "$work/shadow/$name/blood"
 rm "$target/blood"
 printf '#!/bin/bash\nexit 99\n' > "$work/curl"
 bash scripts/setup-toolchain.sh "$target"
 test -x "$target/blood"
+bash scripts/build.sh "$target" test --list attempt_tests.blood
 for archive in "$target"/blood-*.tar.gz; do
     printf 'corrupt' > "$archive"
 done
@@ -48,6 +58,15 @@ for lint_status in 1 2; do
 done
 
 lint_status=1
+for finding in '{}' '{"rule":null}' '{"rule":""}' '{"rule":3}' '{"rule":"bad\nrule"}'; do
+    response=$(printf '{"warnings":1,"advice":0,"findings":[%s],"dead":{"dead_count":0}}' "$finding")
+    if bash "$work/report-lint.sh" "$target" > "$work/out" 2> "$work/err"; then
+        echo "Accepted an invalid finding: $finding" >&2
+        exit 1
+    fi
+    test ! -s "$work/out"
+done
+
 response='{"warnings":1,"advice":0,"findings":[{"rule":"unused_local"}],"dead":{"dead_count":0}}'
 bash "$work/report-lint.sh" "$target" > "$work/out"
 grep -q 'unused_local' "$work/out"
