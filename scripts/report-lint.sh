@@ -9,7 +9,8 @@ trap 'rm -f "$report"' EXIT
 status=0
 bash "$here/build.sh" "$1" lint --dead --json > "$report" || status=$?
 if (( status > 1 )) || ! jq -ers '
-    def counter: type == "number" and isfinite and . >= 0 and . == floor;
+    # Arithmetic can round a tiny fraction to zero while jq still prints it.
+    def counter: type == "number" and (tostring | test("\\A[0-9]+\\z"));
     select(length == 1) | .[0] |
     select((.warnings | counter) and (.advice | counter) and (.dead.dead_count | counter)
         and (.findings | type) == "array" and (.findings | length) == .warnings + .advice

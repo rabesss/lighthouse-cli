@@ -49,7 +49,13 @@ jobs:
           bash scripts/install.sh
           ~/.local/bin/lh --version
       - name: Test toolchain setup and lint reporting
-        run: bash tests/ci.sh ~/.cache/lh-toolchain
+        run: |
+          status=0
+          bash tests/ci.sh "" || status=$?
+          test "$status" -eq 2
+          archive_source="$RUNNER_TEMP/"$'toolchain\n'
+          ln -s "$HOME/.cache/lh-toolchain" "$archive_source"
+          TMPDIR=. bash tests/ci.sh "$archive_source"
       - name: Check all definitions, including tests
         run: bash scripts/build.sh ~/.cache/lh-toolchain check
       - name: Test
