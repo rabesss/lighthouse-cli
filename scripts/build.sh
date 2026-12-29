@@ -1,13 +1,20 @@
 #!/bin/bash
-# Usage: bash scripts/build.sh <toolchain-root> [production|test]
-# Builds <toolchain-root>/lh, or runs the Blood test suite in test mode.
 set -eu
+usage() {
+    echo "usage: $0 <toolchain-root> [production|check|test|lint|map] [Blood arguments...]" >&2
+    exit 2
+}
+[ "$#" -ge 1 ] || usage
 src=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$1" && pwd)
 mode=${2:-production}
 case "$mode" in
-    production|test) ;;
-    *) echo "usage: $0 <toolchain-root> [production|test]" >&2; exit 2 ;;
+    production)
+        [ "$#" -le 2 ] || usage
+        set -- build --dev -o "$root/lh"
+        ;;
+    check|test|lint|map) shift ;;
+    *) usage ;;
 esac
 cd "$root"
 test "$(df --output=avail -B1 . | tail -1)" -ge 6442450944
@@ -20,10 +27,9 @@ stage=$root/project-lh
 rm -rf "$stage"
 mkdir -p "$stage/include" "$stage/lib"
 cp "$src"/lh/*.blood "$src"/lh/native.c "$stage"/
-cp "$src"/lh/package.blood "$stage"/
-if [ "$mode" = test ]; then
-    cp "$src"/tests/*.blood "$stage"/
-fi
+case "$mode" in
+    check|test|lint) cp "$src"/tests/*.blood "$stage"/ ;;
+esac
 
 xml=$usr/include/libxml2
 test -d "$xml" || xml=/usr/include/libxml2
@@ -38,11 +44,6 @@ for name in gio-2.0 glib-2.0 gobject-2.0; do
 done
 
 cd "$stage"
-if [ "$mode" = test ]; then
-    exec env -i HOME="$root" PATH=/usr/bin:/bin BLOOD_CACHE_MAX_GB=1 \
-        BLOOD_DAEMON=0 BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1 \
-        taskset -c 0 "$root/blood" test
-fi
 exec env -i HOME="$root" PATH=/usr/bin:/bin BLOOD_CACHE_MAX_GB=1 \
     BLOOD_DAEMON=0 BLOOD_JOBS=1 BLOOD_THREADS=1 BLOOD_WORKERS=1 \
-    taskset -c 0 "$root/blood" build --dev -o "$root/lh"
+    taskset -c 0 "$root/blood" "$@"

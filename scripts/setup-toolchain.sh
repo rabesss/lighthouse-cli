@@ -10,12 +10,19 @@ url=https://github.com/anomalyco/blood/releases/download/v$version/blood-$versio
 [ $# = 1 ] || { echo "usage: $0 <toolchain-root>" >&2; exit 2; }
 mkdir -p "$1"
 root=$(cd "$1" && pwd)
-work=$(mktemp -d)
+work=$(mktemp -d "$root/.setup.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-curl -fsSL --retry 3 -o "$work/blood.tar.gz" "$url"
-echo "$sha256  $work/blood.tar.gz" | sha256sum -c --quiet
+archive=$root/${url##*/}
+verify() {
+    printf '%s  %s\n' "$sha256" "$1" | sha256sum -c --quiet
+}
+if [ ! -f "$archive" ] || ! verify "$archive"; then
+    curl -fsSL --retry 3 -o "$work/blood.tar.gz" "$url"
+    verify "$work/blood.tar.gz"
+    mv "$work/blood.tar.gz" "$archive"
+fi
 mkdir "$work/x"
-tar xzf "$work/blood.tar.gz" -C "$work/x"
+tar xzf "$archive" -C "$work/x"
 binary=$(find "$work/x" -maxdepth 3 -type f -name blood -perm -u+x | head -1)
 [ -n "$binary" ] || { echo "error: no blood executable in the release" >&2; exit 1; }
 cp -a "$(dirname "$binary")"/. "$root"/

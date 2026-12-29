@@ -39,9 +39,31 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends clang lld libc6-dev \
             libsecret-1-dev libsoup-3.0-dev libxml2-dev libssl-dev glib-networking
+      - name: Cache the Blood archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/lh-toolchain/blood-*-linux-x86_64.tar.gz
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-toolchain.sh') }}
       - name: Install lh
         run: |
           bash scripts/install.sh
           ~/.local/bin/lh --version
+      - name: Check all definitions, including tests
+        run: bash scripts/build.sh ~/.cache/lh-toolchain check
       - name: Test
-        run: bash scripts/build.sh ~/.cache/lh-toolchain test
+        run: bash scripts/build.sh ~/.cache/lh-toolchain test --slowest 10
+      - name: Report lint and dead code
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/lint.json"
+          # Blood returns 1 for findings. Require a complete report even then.
+          bash scripts/build.sh ~/.cache/lh-toolchain lint --dead --json > "$report" || test "$?" -eq 1
+          jq -er '
+            select(.warnings != null and .advice != null and .dead.dead_count != null) |
+            "### Blood lint (advisory)",
+            "\(.warnings) warnings, \(.advice) suggestions, \(.dead.dead_count) potentially unused definitions.",
+            "",
+            (.findings | group_by(.rule)[] | "- `\(.[0].rule)`: \(length)")
+          ' "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Report production hotspots and code smells
+        run: bash scripts/build.sh ~/.cache/lh-toolchain map --hotspots --smells

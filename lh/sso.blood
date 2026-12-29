@@ -186,10 +186,6 @@ priv fn sso_failure_message(code: Option<u64>) -> str {
     generic_error()
 }
 
-priv fn failed_config(message: str) -> ConfigResult {
-    .Failed(message)
-}
-
 priv fn new_client() -> Client {
     Client {
         jar: lh.cookie.new_jar(),

@@ -9,17 +9,48 @@
 
 ## Build and test
 
-`bash scripts/install.sh` names any missing system package.
+`bash scripts/install.sh` names any missing system package. It also prepares
+the toolchain. To build without installing `lh` into your PATH:
 
 ```sh
-T=~/.cache/lh-toolchain
-bash scripts/setup-toolchain.sh $T
-bash scripts/build.sh $T          # builds $T/lh
-bash scripts/build.sh $T test     # runs the tests
+T=${XDG_CACHE_HOME:-$HOME/.cache}/lh-toolchain
+bash scripts/setup-toolchain.sh "$T"
+bash scripts/build.sh "$T"                    # builds $T/lh
+bash scripts/build.sh "$T" check              # checks even uncalled definitions
+bash scripts/build.sh "$T" test --slowest 10  # full suite with timings
 ```
 
-Tests use made-up data and never reach the network. CI runs the same commands
-and scans the history for secrets.
+Setup verifies the pinned archive's SHA-256 before extraction, even on a
+cache hit. CI caches only that archive, not the extracted toolchain or project.
+
+The wrapper stages `lh/`, native libraries and, for check, test and lint,
+`tests/` in one Blood package. Use **bare filenames**, not `tests/...`.
+Each invocation replaces `$T/project-lh`; run commands sharing a toolchain
+one at a time and edit only the original sources.
+
+```sh
+bash scripts/build.sh "$T" test --list attempt_tests.blood
+bash scripts/build.sh "$T" test attempt_tests.blood
+bash scripts/build.sh "$T" test -k 'the final save'
+```
+
+Use `tests/*_tests.blood` for command tests or inline `test` blocks for
+unit tests. Tests use made-up data and never reach the network.
+
+### Diagnostics
+
+```sh
+bash scripts/build.sh "$T" lint
+bash scripts/build.sh "$T" lint --dead
+bash scripts/build.sh "$T" map --hotspots --smells
+```
+
+`--dead` includes regular lint findings. Blood returns 1 for findings;
+CI summarizes them without blocking on existing warnings. Inspect the
+individual messages locally before changing code. The map covers production
+sources only and reports callers, cyclomatic complexity and potential smells.
+CI requires a successful build, whole-package check, tests and valid reports.
+It also scans the Git history for secrets.
 
 ## Pull requests
 

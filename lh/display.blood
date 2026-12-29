@@ -134,22 +134,6 @@ fn match_session(text: str, pos: u64, allow_id: bool, allow_empty: bool, allow_s
     .None
 }
 
-fn match_d2l_canary(text: str, pos: u64) -> Option<u64> {
-    let joined = match_joined(text, pos, ["d2l".clone(), "same".clone(), "site".clone(), "canary".clone()])
-    // match_joined requires a boundary after canary, so a/b suffixes are
-    // checked by joining a final part would not allow the optional suffix.
-    if joined is .Some(_) {
-        return joined
-    }
-    for suffix in ["canarya".clone(), "canaryb".clone()] {
-        let parts = ["d2l".clone(), "same".clone(), "site".clone(), suffix]
-        if match_joined(text, pos, parts) is .Some(end) {
-            return .Some(end)
-        }
-    }
-    .None
-}
-
 fn match_d2l_canary_loose(text: str, pos: u64) -> Option<u64> {
     // Match optional a/b suffix by inspecting the character immediately after
     // the base literal sequence.
