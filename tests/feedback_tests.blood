@@ -136,7 +136,7 @@ test "feedback: a lost reply or a published readback is reported and never retri
 }
 
 // Ctrl-C arrives as soon as the first watcher opens, during the checks.
-layer InterruptedChecks: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+priv layer Signals.InterruptedChecks: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
     let opened: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
     fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
         let watcher = std.sys.Signals.open(signals)?
@@ -172,7 +172,7 @@ test "feedback: Ctrl-C during the checks sends nothing" {
         assert lh.test.seed_session()
         std.sys.Fs.write("${t.path()}/note.txt", std.bytes.of_str("Good work"))?
         script_checks(submission_json(1, "null"))
-        let code = provide { InterruptedChecks } { save_draft(t.path(), "--yes") }
+        let code = provide { Signals.InterruptedChecks } { save_draft(t.path(), "--yes") }
         assert code == 1
         assert lh.test.Script.request_count() == 3
         assert lh.test.Script.request(2).method == "GET"
