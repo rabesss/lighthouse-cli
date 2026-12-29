@@ -7,9 +7,10 @@ Audience: users and agents when commands fail with auth errors after previously 
 - Any command exits 1 with a session/auth error.
 - A read that used to work fails with "Permission denied (HTTP 403)". D2L
   answers some reads of an expired session with 403. Reads on the built-in
-  connection check `whoami` and report an expired session instead; writes
-  and the reads just before them can still show the 403, so confirm with
-  `lh auth status --json`.
+  connection check `whoami` and report an expired session instead. With
+  automatic sign-in set up, commands that change something check it before
+  their first request. Otherwise they can still show the 403, so confirm
+  with `lh auth status --json`.
 - `lh auth status --json` reports missing or stale cookies
   (`d2lSecureSessionVal` and friends).
 
@@ -21,7 +22,7 @@ lh auth login --json      # fresh Microsoft SSO flow
 ```
 
 - With a stored authenticator (`"unattended_login": {"configured": true}`),
-  reads sign in again by themselves and `auth login` needs no prompt. If they
+  commands sign in again by themselves and `auth login` needs no prompt. If they
   fail with "automatic sign-in failed (<category>)", fix the cause for that
   category, then run `lh auth login` to clear the block. The category
   table is in [auth-unattended.md](../auth-unattended.md#when-automatic-sign-in-fails).

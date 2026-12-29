@@ -9,7 +9,6 @@ reviews:
     enabled: true
     drafts: false
   path_filters:
-    - "!.venv/**"
     - "!**/*.lock"
   path_instructions:
     - path: "lh/**/*.blood"
@@ -17,7 +16,9 @@ reviews:
         SECURITY (P0): flag any output or error text that can contain a
         password, session cookie (d2lSecureSessionVal, d2lSessionVal,
         d2lSameSiteCanaryA/B), TOTP/OTP code, or SAML token. Secrets reach disk
-        only through lh/store.blood. JSON (P0): with --json, stdout is exactly
+        only through lh/store.blood. Exception: guided setup in lh auth login
+        may show the one code Microsoft asks for, on stderr and only in a
+        terminal. JSON (P0): with --json, stdout is exactly
         one JSON document; everything else goes to stderr. WRITES (P0): a remote
         write is sent once; a sent write with no clear result is
         unknown_outcome. MFA (P1): SMS/WhatsApp codes are server-sent on

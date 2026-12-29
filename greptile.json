@@ -1,8 +1,8 @@
 {
   "strictness": 3,
   "commentTypes": ["logic", "syntax"],
-  "instructions": "Follow REVIEW.md and AGENTS.md at the repo root. P0: flag any output or error text that could leak a password, session cookie (d2lSecureSessionVal/d2lSessionVal/d2lSameSiteCanaryA/B), TOTP/OTP code, or SAML token; secrets reach disk only through lh/store.blood. P0: with --json, stdout must be exactly one JSON document; prompts and logs go to stderr. P0: a remote write is sent once; a sent write with no clear result is unknown_outcome. P1: SMS/WhatsApp codes are server-sent on BeginAuth so a literal --totp cannot match (use auth login then auth verify), while offline Authenticator PhoneAppOTP codes are valid pre-provided; resume a pending MFA session only when its saved method matches. P1: lh/native.c only binds libraries; check lengths and free resources on every error path. Do NOT flag passing --totp for --mfa-method app, or made-up credentials under tests/.",
-  "ignorePatterns": "docs/adr/**\n*.pyc",
+  "instructions": "Follow REVIEW.md and AGENTS.md at the repo root. P0: flag any output or error text that could leak a password, session cookie (d2lSecureSessionVal/d2lSessionVal/d2lSameSiteCanaryA/B), TOTP/OTP code, or SAML token; secrets reach disk only through lh/store.blood. Exception: guided setup in lh auth login may show the one code Microsoft asks for, on stderr and only in a terminal. P0: with --json, stdout must be exactly one JSON document; prompts and logs go to stderr. P0: a remote write is sent once; a sent write with no clear result is unknown_outcome. P1: SMS/WhatsApp codes are server-sent on BeginAuth so a literal --totp cannot match (use auth login then auth verify), while offline Authenticator PhoneAppOTP codes are valid pre-provided; resume a pending MFA session only when its saved method matches. P1: lh/native.c only binds libraries; check lengths and free resources on every error path. Do NOT flag passing --totp for --mfa-method app, or made-up credentials under tests/.",
+  "ignorePatterns": "docs/adr/**",
   "excludeAuthors": ["dependabot[bot]"],
   "customContext": {
     "files": [

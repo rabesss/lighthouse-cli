@@ -16,7 +16,7 @@ require_tests_review = true
 require_score_review = true
 extra_instructions = """\
 Native Linux CLI for the D2L Brightspace LMS, written in Blood with a small C layer (lh/). Enforce:
-P0: flag any output or error text that could leak a password, session cookie (d2lSecureSessionVal/d2lSessionVal/d2lSameSiteCanaryA/B), TOTP/OTP code, or SAML token; secrets reach disk only through lh/store.blood.
+P0: flag any output or error text that could leak a password, session cookie (d2lSecureSessionVal/d2lSessionVal/d2lSameSiteCanaryA/B), TOTP/OTP code, or SAML token; secrets reach disk only through lh/store.blood. Exception: guided setup in lh auth login may show the one code Microsoft asks for, on stderr and only in a terminal.
 P0: with --json, stdout must be exactly one JSON document; prompts and logs go to stderr.
 P0: a remote write is sent once; a sent write with no clear result is unknown_outcome.
 P1: SMS/WhatsApp codes are server-sent on BeginAuth so a literal --totp cannot match (use auth login then auth verify), while offline Authenticator PhoneAppOTP codes are valid pre-provided; resume a pending MFA session only when its saved method matches.
